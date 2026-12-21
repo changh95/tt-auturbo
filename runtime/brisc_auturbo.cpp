@@ -288,6 +288,40 @@ static void mcast_write(uint32_t dst, uint32_t src, uint32_t bytes) {
     AT_WAIT(noc_write_acks() - base >= expected, AT_FAM_MCAST, AT_SITE(0x07u), true);
 }
 
+static void at_sync_active() {
+    const uint32_t active = AT_MODEL_ACTIVE_TILES;
+    if (active <= 1u) {
+        return;
+    }
+    const volatile AuturboConfig *c = at_cfg();
+    if (!c->tile_idx) {
+        const uint32_t target = PHYS_RD32(AT_ACTIVE_BARRIER_TGT) + (active - 1u);
+        PHYS_WR32(AT_ACTIVE_BARRIER_TGT, target);
+        AT_WAIT(([&] {
+                    FENCE();
+                    return PHYS_RD32(AT_ACTIVE_BARRIER_CNT) == target;
+                }()),
+                AT_FAM_CROSS, AT_SITE(0x0Au), true);
+        const uint32_t next = PHYS_RD32(AT_ACTIVE_STEP_GO) + 1u;
+        PHYS_WR32(AT_ACTIVE_STEP_GO, next);
+        FENCE_L1();
+        mcast_write(AT_ACTIVE_STEP_GO, AT_ACTIVE_STEP_GO, 4u);
+    } else {
+        noc_wait_cmd_ready(NOC_ATOMIC_CMD_BUF);
+        noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_TARG_ADDR_LO), AT_ACTIVE_BARRIER_CNT);
+        noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_AT_LEN_BE), NOC_AT_INCR_GET | ((AT_ACTIVE_BARRIER_CNT >> 2) & 3u));
+        noc_trigger(NOC_ATOMIC_CMD_BUF);
+        noc_wait_cmd_accepted(NOC_ATOMIC_CMD_BUF);
+        const uint32_t next = PHYS_RD32(AT_ACTIVE_STEP_SEQ) + 1u;
+        PHYS_WR32(AT_ACTIVE_STEP_SEQ, next);
+        AT_WAIT(([&] {
+                    FENCE();
+                    return PHYS_RD32(AT_ACTIVE_STEP_GO) == next;
+                }()),
+                AT_FAM_CROSS, AT_SITE(0x0Bu), true);
+    }
+}
+
 static void at_sync() {
     const volatile AuturboConfig *c = at_cfg();
     const uint32_t tiles = c->num_tiles;
@@ -308,6 +342,8 @@ static void at_sync() {
         mcast_write(AT_STEP_GO_ADDR, AT_STEP_GO_ADDR, 4u);
     } else {
         noc_wait_cmd_ready(NOC_ATOMIC_CMD_BUF);
+        noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_TARG_ADDR_LO), AT_BARRIER_COUNT_ADDR);
+        noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_AT_LEN_BE), NOC_AT_INCR_GET | ((AT_BARRIER_COUNT_ADDR >> 2) & 3u));
         noc_trigger(NOC_ATOMIC_CMD_BUF);
         noc_wait_cmd_accepted(NOC_ATOMIC_CMD_BUF);
         const uint32_t next = PHYS_RD32(AT_STEP_SEQ_ADDR) + 1u;
@@ -610,17 +646,18 @@ extern "C" void *memset(void *dst, int c, unsigned int n) {
     const volatile AuturboConfig *c = at_cfg();
     const uint32_t tile = c->tile_idx;
     const uint32_t active = AT_MODEL_ACTIVE_TILES;
+    if (tile >= active) {
+        return;
+    }
 
-    // Broadcast model input from root tile 0 to all tiles once at inference entry.
-    if (c->num_tiles > 1u && active > 1u) {
-        if (!tile) {
+    if (AT_MODEL_SAVE_INPUT_RES_ADDR != 0u) {
+        if (!tile && active > 1u) {
             FENCE_L1();
             mcast_write(AT_MODEL_INPUT_L1_ADDR, AT_MODEL_INPUT_L1_ADDR, AT_MODEL_INPUT_BYTES);
         }
-        at_sync();
-    }
-
-    if (AT_MODEL_SAVE_INPUT_RES_ADDR != 0u && tile < active) {
+        if (active > 1u) {
+            at_sync_active();
+        }
         const auto *src = (const uint32_t *)AT_MODEL_INPUT_L1_ADDR;
         auto *dst = (uint32_t *)AT_MODEL_SAVE_INPUT_RES_ADDR;
         for (uint32_t i = 0u; i < AT_MODEL_INPUT_BYTES / 4u; ++i) {
@@ -629,26 +666,19 @@ extern "C" void *memset(void *dst, int c, unsigned int n) {
         FENCE_L1();
     }
 
+    // Compact BF16 staging buffer inside AT_SHARED_ADDR + 0x4000 (shared across layers).
+    const uint32_t compact_bf16_addr = AT_SHARED_ADDR + 0x4000u;
+    float *norm_buf = (float *)(AT_SHARED_ADDR + 0x6000u);
+
     for (uint32_t l = 0u; l < AT_MODEL_NUM_LAYERS; ++l) {
         const uint32_t lt0 = wall_clock();
         const AtLayerDesc &lyr = AT_MODEL_LAYERS[l];
-        const AtTileShard &sh = (tile < active) ? AT_MODEL_SHARDS[l][tile] : AtTileShard{0u, 0u, 0u, 0u, 0u};
+        const AtTileShard &sh = AT_MODEL_SHARDS[l][tile];
 
-        if (tile < active && sh.strip_count > 0u) {
+        // Tile 0 performs affine-folded pre-norm + BF16 packing ONCE, then broadcasts compact BF16 (2 B/elem).
+        if (!tile) {
             const float *in_f32 = (const float *)lyr.input_l1_addr;
-            float *norm_buf = (float *)(AT_SHARED_ADDR + 0x4000u);
-            uint16_t *x_tiled = (uint16_t *)AT_MODEL_X_TILED_ADDR;
-            const uint32_t k_tiles = lyr.k_padded / 16u;
-            const uint32_t nt = lyr.m_padded;
-
-            // Zero packed x_tiled [k_tiles][nt][16] BF16.
-            const uint32_t xt_words = (k_tiles * nt * 16u) / 2u;
-            uint32_t *xt_u32 = (uint32_t *)x_tiled;
-            for (uint32_t i = 0u; i < xt_words; ++i) {
-                xt_u32[i] = 0u;
-            }
-
-            // Optional affine-folded pre-norm + BF16 x_tiled packing.
+            uint16_t *compact = (uint16_t *)compact_bf16_addr;
             for (uint32_t r = 0u; r < lyr.m_logical; ++r) {
                 const float *row_in = in_f32 + r * lyr.k_logical;
                 const float *row_src = row_in;
@@ -660,9 +690,36 @@ extern "C" void *memset(void *dst, int c, unsigned int n) {
                     row_src = norm_buf;
                 }
                 for (uint32_t k = 0u; k < lyr.k_logical; ++k) {
+                    compact[r * lyr.k_logical + k] = at_pack_bf16(row_src[k]);
+                }
+            }
+            FENCE_L1();
+            if (active > 1u) {
+                const uint32_t compact_bytes = ((lyr.m_logical * lyr.k_logical * 2u) + 3u) & ~3u;
+                mcast_write(compact_bf16_addr, compact_bf16_addr, compact_bytes);
+            }
+        }
+        if (active > 1u) {
+            at_sync_active();
+        }
+
+        if (sh.strip_count > 0u) {
+            const uint16_t *compact = (const uint16_t *)compact_bf16_addr;
+            uint16_t *x_tiled = (uint16_t *)AT_MODEL_X_TILED_ADDR;
+            const uint32_t k_tiles = lyr.k_padded / 16u;
+            const uint32_t nt = lyr.m_padded;
+
+            // Scatter compact BF16 directly into pre-zeroed x_tiled [k_tiles][nt][16] BF16.
+            for (uint32_t r = 0u; r < lyr.m_logical; ++r) {
+                for (uint32_t k = 0u; k < lyr.k_logical; ++k) {
                     const uint32_t kt = k >> 4;
                     const uint32_t ki = k & 15u;
-                    x_tiled[(kt * nt + r) * 16u + ki] = at_pack_bf16(row_src[k]);
+                    x_tiled[(kt * nt + r) * 16u + ki] = compact[r * lyr.k_logical + k];
+                }
+                for (uint32_t k = lyr.k_logical; k < lyr.k_padded; ++k) {
+                    const uint32_t kt = k >> 4;
+                    const uint32_t ki = k & 15u;
+                    x_tiled[(kt * nt + r) * 16u + ki] = 0u;
                 }
             }
             FENCE_L1();
@@ -723,28 +780,28 @@ extern "C" void *memset(void *dst, int c, unsigned int n) {
             }
         }
 
-        // Collective gather barrier across all tiles (even inactive tiles participate -> zero deadlock).
-        if (c->num_tiles > 1u && active > 1u) {
-            at_sync();
-            // Broadcast assembled output to all tiles if a subsequent layer or residual needs it.
-            if (l + 1u < AT_MODEL_NUM_LAYERS || lyr.save_residual_l1_addr != 0u) {
-                const uint32_t out_bytes = lyr.m_logical * lyr.n_logical * 4u;
-                if (!tile) {
-                    FENCE_L1();
-                    mcast_write(lyr.output_l1_addr, lyr.output_l1_addr, out_bytes);
-                }
-                at_sync();
-            }
+        // Single active-tile gather barrier per layer (Tile 0 now holds assembled output for next layer's norm/pack!).
+        if (active > 1u) {
+            at_sync_active();
         }
 
-        if (lyr.save_residual_l1_addr != 0u && tile < active) {
-            const uint32_t words = lyr.m_logical * lyr.n_logical;
-            const auto *src = (const uint32_t *)lyr.output_l1_addr;
-            auto *dst = (uint32_t *)lyr.save_residual_l1_addr;
-            for (uint32_t i = 0u; i < words; ++i) {
-                dst[i] = src[i];
+        // Only broadcast assembled FP32 output if a future layer consumes it as a residual skip connection.
+        if (lyr.save_residual_l1_addr != 0u) {
+            const uint32_t out_bytes = lyr.m_logical * lyr.n_logical * 4u;
+            if (!tile) {
+                const auto *src = (const uint32_t *)lyr.output_l1_addr;
+                auto *dst = (uint32_t *)lyr.save_residual_l1_addr;
+                for (uint32_t i = 0u; i < out_bytes / 4u; ++i) {
+                    dst[i] = src[i];
+                }
+                FENCE_L1();
+                if (active > 1u) {
+                    mcast_write(lyr.save_residual_l1_addr, lyr.save_residual_l1_addr, out_bytes);
+                }
             }
-            FENCE_L1();
+            if (active > 1u) {
+                at_sync_active();
+            }
         }
 
         if (!tile && l < AT_MAX_PROFILE_LAYERS) {
@@ -764,6 +821,14 @@ extern "C" void brisc_main() {
     calibrate_waits();
     waypoint(0x11u);
     trisc_boot_all();
+    // Zero x_tiled scratch once at boot so per-layer inference only scatters active rows.
+    if (tile < AT_MODEL_ACTIVE_TILES) {
+        auto *xt = (uint32_t *)AT_MODEL_X_TILED_ADDR;
+        for (uint32_t i = 0u; i < AT_MODEL_X_TILED_BYTES / 4u; ++i) {
+            xt[i] = 0u;
+        }
+        FENCE_L1();
+    }
     waypoint(0x12u);
     at_sync();
     waypoint(0x10u);

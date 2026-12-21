@@ -73,6 +73,12 @@
 #define AT_ERROR_ADDR          (AT_CTRL_ADDR + 0x024u)
 #define AT_WAIT_CAL_ADDR       (AT_CTRL_ADDR + 0x040u)
 
+// Dedicated active-tile sub-grid barrier words (zeroed at boot).
+#define AT_ACTIVE_BARRIER_CNT  (AT_CTRL_ADDR + 0x060u)
+#define AT_ACTIVE_BARRIER_TGT  (AT_CTRL_ADDR + 0x064u)
+#define AT_ACTIVE_STEP_GO      (AT_CTRL_ADDR + 0x068u)
+#define AT_ACTIVE_STEP_SEQ     (AT_CTRL_ADDR + 0x06Cu)
+
 // Per-layer cycle profiling slots inside AT_CTRL_ADDR + 0x100 (up to 64 layers).
 #define AT_LAYER_CYCLES_ADDR   (AT_CTRL_ADDR + 0x100u)
 #define AT_MAX_PROFILE_LAYERS  64u

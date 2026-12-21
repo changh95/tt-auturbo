@@ -415,6 +415,7 @@ def schedule_graph(
             l1_pinned=wa.l1_pinned,
             has_activation=(g.activation != "NONE"),
             has_residual=(g.residual_tensor is not None),
+            has_pre_norm=(g.pre_norm != "NONE"),
         )
         total_compute_cyc += cost.compute_cycles
         total_dram_cyc += cost.dram_cycles

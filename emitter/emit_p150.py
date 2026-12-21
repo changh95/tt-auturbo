@@ -215,6 +215,7 @@ def generate_schedule_header(schedule: ATSchedule, spec: TargetSpec) -> str:
         f"static constexpr uint32_t AT_MODEL_OUTPUT_BYTES = {out_bytes}u;",
         f"static constexpr uint32_t AT_MODEL_OUTPUT_ELEMS = {last_lyr.m_logical * last_lyr.n_logical}u;",
         f"static constexpr uint32_t AT_MODEL_X_TILED_ADDR = 0x{x_tiled_addr:08x}u;",
+        f"static constexpr uint32_t AT_MODEL_X_TILED_BYTES = {scratch_map['scratch_x_tiled'].size}u;",
         f"static constexpr uint32_t AT_MODEL_STRIP_OUT_ADDR = 0x{strip_out_addr:08x}u;",
         f"static constexpr uint32_t AT_MODEL_SAVE_INPUT_RES_ADDR = 0x{save_in_res:08x}u;",
         "",
@@ -265,6 +266,7 @@ def generate_host_runner_cpp(schedule: ATSchedule) -> str:
 #include "third_party/tt_matvec.h"
 
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -540,6 +542,8 @@ int main(int argc, char **argv) {{
     bool do_profile = false;
     bool proxy_only = false;
     uint32_t dev_id = 0;
+    uint32_t bench_iters = 0;
+    double pcc_min = 0.999;
 
     for (int i = 1; i < argc; ++i) {{
         std::string a = argv[i];
@@ -549,6 +553,8 @@ int main(int argc, char **argv) {{
         else if (a == "--golden" && i + 1 < argc) golden_path = argv[++i];
         else if (a == "--device") use_device = true;
         else if (a == "--device-id" && i + 1 < argc) dev_id = uint32_t(std::strtoul(argv[++i], nullptr, 0));
+        else if (a == "--bench" && i + 1 < argc) bench_iters = uint32_t(std::strtoul(argv[++i], nullptr, 0));
+        else if (a == "--pcc-min" && i + 1 < argc) pcc_min = std::strtod(argv[++i], nullptr);
         else if (a == "--check") do_check = true;
         else if (a == "--profile") do_profile = true;
         else if (a == "--proxy-only") proxy_only = true;
@@ -579,8 +585,8 @@ int main(int argc, char **argv) {{
         }}
         const double pcc = compute_pcc(proxy_out, golden);
         std::printf("[Gate 1: Proxy vs FP32 Golden] PCC=%.6f max_abs_diff=%.6e\\n", pcc, max_abs);
-        if (pcc < 0.999) {{
-            std::fprintf(stderr, "FAIL: Proxy PCC %.6f < 0.999\\n", pcc);
+        if (pcc < pcc_min) {{
+            std::fprintf(stderr, "FAIL: Proxy PCC %.6f < %.6f\\n", pcc, pcc_min);
             return 1;
         }}
     }}
@@ -667,10 +673,37 @@ int main(int argc, char **argv) {{
         }}
         const double pcc = compute_pcc(dev_out, golden);
         std::printf("[End-to-End Device vs PyTorch FP32 Golden] PCC=%.6f max_abs_diff=%.6e\\n", pcc, max_abs);
-        if (pcc < 0.999) {{
-            std::fprintf(stderr, "FAIL: End-to-end PCC %.6f < 0.999\\n", pcc);
+        if (pcc < pcc_min) {{
+            std::fprintf(stderr, "FAIL: End-to-end PCC %.6f < %.6f\\n", pcc, pcc_min);
             return 1;
         }}
+    }}
+
+    if (bench_iters > 0u) {{
+        // Warm up 5 runs, then measure wall-clock & device cycles over bench_iters inferences.
+        for (uint32_t w = 0u; w < 5u; ++w) {{
+            (void)dev.run_model(30.0);
+        }}
+        const auto wt0 = std::chrono::steady_clock::now();
+        uint64_t sum_cyc = 0u;
+        uint32_t min_cyc = 0xFFFFFFFFu;
+        uint32_t max_cyc = 0u;
+        for (uint32_t it = 0u; it < bench_iters; ++it) {{
+            dev.write_l1(0, AT_MODEL_INPUT_L1_ADDR, input.data(), AT_MODEL_INPUT_BYTES);
+            const AuturboStatus bst = dev.run_model(30.0);
+            dev.read_l1(0, AT_MODEL_OUTPUT_L1_ADDR, dev_out.data(), AT_MODEL_OUTPUT_BYTES);
+            sum_cyc += bst.total_cycles;
+            if (bst.total_cycles < min_cyc) min_cyc = bst.total_cycles;
+            if (bst.total_cycles > max_cyc) max_cyc = bst.total_cycles;
+        }}
+        const auto wt1 = std::chrono::steady_clock::now();
+        const double total_ms = std::chrono::duration<double, std::milli>(wt1 - wt0).count();
+        const double wall_us = (total_ms * 1000.0) / double(bench_iters);
+        const double mean_cyc = double(sum_cyc) / double(bench_iters);
+        std::printf("[Bench %u iters] device_cycles: mean=%.1f (%.2f us @ 1.35GHz) min=%u max=%u | "
+                    "e2e_wall=%.2f us/infer (%.1f Hz)\\n",
+                    bench_iters, mean_cyc, mean_cyc / 1350.0, min_cyc, max_cyc,
+                    wall_us, 1e6 / wall_us);
     }}
 
     dev.park();

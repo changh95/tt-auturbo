@@ -605,23 +605,34 @@ AuturboStatus Device::run_cmd(AuturboCmd cmd, double timeout_s) {
 
     const double deadline = now_seconds() + timeout_s;
     const uint64_t c0 = d.bus->clocks;
+    uint32_t poll_iter = 0u;
     for (;;) {
-        AuturboStatus st{};
-        d.read_l1(0, AT_STATUS_ADDR, &st, sizeof(AuturboStatus));
-        const uint32_t err = d.read_l1_u32(0, AT_ERROR_ADDR);
-        if (err || st.error_word) {
-            print_first_failures();
-            char msg[96];
-            std::snprintf(msg, sizeof(msg), "op %u failed: err=0x%08x status_err=0x%08x",
-                          cmd.op, err, st.error_word);
-            fail(msg);
-        }
-        if (st.done_seq == cmd.seq || (cmd.op == AT_OP_PARK && st.done_seq == AT_PARK_MAGIC)) {
+        const uint32_t done_seq = d.read_l1_u32(0, AT_STATUS_ADDR);
+        if (done_seq == cmd.seq || (cmd.op == AT_OP_PARK && done_seq == AT_PARK_MAGIC)) {
+            AuturboStatus st{};
+            d.read_l1(0, AT_STATUS_ADDR, &st, sizeof(AuturboStatus));
+            const uint32_t err = d.read_l1_u32(0, AT_ERROR_ADDR);
+            if (err || st.error_word) {
+                print_first_failures();
+                char msg[96];
+                std::snprintf(msg, sizeof(msg), "op %u failed: err=0x%08x status_err=0x%08x",
+                              cmd.op, err, st.error_word);
+                fail(msg);
+            }
             return st;
         }
-        if (d.bus->simulated() ? (d.bus->clocks - c0 > sim_clock_budget()) : (now_seconds() > deadline)) {
-            print_first_failures();
-            fail("command timeout op=" + std::to_string(cmd.op));
+        if ((++poll_iter & 63u) == 0u) {
+            const uint32_t err = d.read_l1_u32(0, AT_ERROR_ADDR);
+            if (err) {
+                print_first_failures();
+                char msg[96];
+                std::snprintf(msg, sizeof(msg), "op %u failed: err=0x%08x", cmd.op, err);
+                fail(msg);
+            }
+            if (d.bus->simulated() ? (d.bus->clocks - c0 > sim_clock_budget()) : (now_seconds() > deadline)) {
+                print_first_failures();
+                fail("command timeout op=" + std::to_string(cmd.op));
+            }
         }
         d.bus->clock(sim_poll_clocks);
     }
