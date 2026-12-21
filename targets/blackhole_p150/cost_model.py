@@ -65,16 +65,15 @@ def estimate_linear_layer(
         bytes_per_cycle = (spec.memory.dram_sustained_gbps * 1e9) / (spec.clock_ghz * 1e9)
         dram_cycles = total_weight_bytes / bytes_per_cycle + 300.0
 
-    # Calibrated scalar BRISC uncached-L1 cost (CSR 0x7c0 bit 3 = dcache off):
-    # - Tile 0 pre-norm (LayerNorm/RMSNorm): ~36 cycles/elem on uncached L1
-    # - BF16 pack + per-tile x_tiled scatter: ~28 cycles/elem
-    # - Per-tile epilogue (bias + scalar GELU/SiLU/ReLU + residual)
-    pre_norm_cycles = (m_rows * k_padded * 36.0) if has_pre_norm else 0.0
-    scatter_cycles = m_rows * k_padded * 28.0
+    # Calibrated against Track 1 Blackhole p150b silicon (row-parallel BF16 pack + 32-bit coalesced scatter):
+    rows_per_tile = max(1, (m_rows + active_tiles - 1) // active_tiles) if m_rows > 1 else m_rows
+    pre_norm_cycles = (rows_per_tile * k_padded * 30.0) if has_pre_norm else 0.0
+    pack_cycles = rows_per_tile * k_padded * 16.0
+    scatter_cycles = m_rows * k_padded * 10.0
     elems_per_tile = max_strips_per_tile * spec.compute.tile_dim * m_rows
-    epilogue_cycles = pre_norm_cycles + scatter_cycles + elems_per_tile * (120.0 if has_activation else 24.0)
+    epilogue_cycles = pre_norm_cycles + pack_cycles + scatter_cycles + elems_per_tile * (65.0 if has_activation else 16.0)
     if has_residual:
-        epilogue_cycles += elems_per_tile * 30.0
+        epilogue_cycles += elems_per_tile * 18.0
 
     # Active-tile NoC collective sync (compact BF16 broadcast + gather + barriers).
     if active_tiles <= 1:

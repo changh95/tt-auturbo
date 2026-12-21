@@ -726,8 +726,8 @@ int main(int argc, char **argv) {
     }
 
     std::vector<float> dev_out(AT_MODEL_OUTPUT_ELEMS, 0.0f);
-    dev.write_l1(0, AT_MODEL_INPUT_L1_ADDR, input.data(), AT_MODEL_INPUT_BYTES);
-    const AuturboStatus st = dev.run_model_into(AT_MODEL_OUTPUT_L1_ADDR, dev_out.data(), AT_MODEL_OUTPUT_BYTES, 60.0);
+    const AuturboStatus st = dev.run_model_io(AT_MODEL_INPUT_L1_ADDR, input.data(), AT_MODEL_INPUT_BYTES,
+                                              AT_MODEL_OUTPUT_L1_ADDR, dev_out.data(), AT_MODEL_OUTPUT_BYTES, 60.0);
 
     const double us_at_135 = double(st.total_cycles) / 1350.0;
     std::printf("[Run] mode=%s layers=%u total_cycles=%u est_us@1.35GHz=%.2f us\n",
@@ -785,16 +785,17 @@ int main(int argc, char **argv) {
 
     if (bench_iters > 0u) {
         for (uint32_t w = 0u; w < 5u; ++w) {
-            (void)dev.run_model_into(AT_MODEL_OUTPUT_L1_ADDR, dev_out.data(), AT_MODEL_OUTPUT_BYTES, 30.0);
+            (void)dev.run_model_io(AT_MODEL_INPUT_L1_ADDR, input.data(), AT_MODEL_INPUT_BYTES,
+                                   AT_MODEL_OUTPUT_L1_ADDR, dev_out.data(), AT_MODEL_OUTPUT_BYTES, 30.0);
         }
         const auto wt0 = std::chrono::steady_clock::now();
         uint64_t sum_cyc = 0u;
         uint32_t min_cyc = 0xFFFFFFFFu;
         uint32_t max_cyc = 0u;
         for (uint32_t it = 0u; it < bench_iters; ++it) {
-            dev.write_l1(0, AT_MODEL_INPUT_L1_ADDR, input.data(), AT_MODEL_INPUT_BYTES);
             const AuturboStatus bst =
-                dev.run_model_into(AT_MODEL_OUTPUT_L1_ADDR, dev_out.data(), AT_MODEL_OUTPUT_BYTES, 30.0);
+                dev.run_model_io(AT_MODEL_INPUT_L1_ADDR, input.data(), AT_MODEL_INPUT_BYTES,
+                                 AT_MODEL_OUTPUT_L1_ADDR, dev_out.data(), AT_MODEL_OUTPUT_BYTES, 30.0);
             sum_cyc += bst.total_cycles;
             if (bst.total_cycles < min_cyc) min_cyc = bst.total_cycles;
             if (bst.total_cycles > max_cyc) max_cyc = bst.total_cycles;

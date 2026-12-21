@@ -44,7 +44,9 @@ constexpr uint32_t pcie_coord = 19u | (24u << 6);
 constexpr uint32_t reg_window = 200u;
 static_assert(reg_window < 201u && reg_window >= AT_MAX_TILES, "TLB 201 reserved for KMD");
 
-constexpr uint64_t host_bytes = 64ull << 10; // 64 KiB page-aligned DMA completion + output buffer
+constexpr uint64_t host_bytes = 256ull << 10; // 256 KiB DMA buffer: [0..64) status, [64..128K) output, [128K..256K) input
+constexpr uint64_t host_out_offset = 64ull;
+constexpr uint64_t host_in_offset = 128ull << 10;
 constexpr uint64_t sim_host_physical = 0x900000000000ull;
 constexpr uint32_t sim_poll_clocks = 256u;
 
@@ -195,10 +197,14 @@ struct SimBus final : Bus {
             throw std::runtime_error(std::string("libttsim has no ") + name);
         }
     }
-    static void dma_rd(uint64_t paddr, void *, uint32_t bytes) {
-        std::fprintf(stderr, "ttsim: unexpected host DMA read at 0x%llx (%u B)\n",
-                     static_cast<unsigned long long>(paddr), bytes);
-        std::abort();
+    static void dma_rd(uint64_t paddr, void *dst, uint32_t bytes) {
+        if (!current_sim || !current_sim->host || paddr < sim_host_physical || bytes > host_bytes ||
+            paddr - sim_host_physical > host_bytes - bytes) {
+            std::fprintf(stderr, "ttsim: host DMA read outside buffer: 0x%llx (%u B)\n",
+                         static_cast<unsigned long long>(paddr), bytes);
+            std::abort();
+        }
+        std::memcpy(dst, current_sim->host + (paddr - sim_host_physical), bytes);
     }
     static void dma_wr(uint64_t paddr, const void *src, uint32_t bytes) {
         if (!current_sim || !current_sim->host || paddr < sim_host_physical || bytes > host_bytes ||
@@ -357,20 +363,38 @@ Device::Device(uint32_t id, const std::string &sim_path, uint32_t active_tiles)
         }
         d.bus = std::move(bus);
 
-        // Pin 64 KiB page-aligned host RAM for zero-MMIO PCIe DMA completion & output writeback.
-        void *hp = mmap(nullptr, host_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
-        if (hp != MAP_FAILED) {
-            std::memset(hp, 0, host_bytes);
-            tenstorrent_pin_pages pin{};
-            pin.in.output_size_bytes = sizeof(pin.out);
-            pin.in.virtual_address = uint64_t(uintptr_t(hp));
-            pin.in.size = host_bytes;
-            if (ioctl(d.fd, TENSTORRENT_IOCTL_PIN_PAGES, &pin) == 0 &&
-                pin.out.physical_address != 0u && pin.out.physical_address < (1ull << 58)) {
+        // Allocate physically contiguous Host DMA buffer via KMD ALLOCATE_DMA_BUF (works with or without IOMMU!).
+        // Falls back cleanly to PIN_PAGES or BAR0 polling if unavailable.
+        tenstorrent_allocate_dma_buf dbuf{};
+        dbuf.in.requested_size = uint32_t(host_bytes);
+        dbuf.in.buf_index = 0u;
+        dbuf.in.flags = 0u;
+        if (ioctl(d.fd, TENSTORRENT_IOCTL_ALLOCATE_DMA_BUF, &dbuf) == 0 &&
+            dbuf.out.physical_address != 0u && dbuf.out.physical_address + host_bytes < (1ull << 58)) {
+            void *hp = mmap(nullptr, dbuf.out.size, PROT_READ | PROT_WRITE, MAP_SHARED, d.fd,
+                            off_t(dbuf.out.mapping_offset));
+            if (hp != MAP_FAILED) {
+                std::memset(hp, 0, dbuf.out.size);
                 d.host = static_cast<uint8_t *>(hp);
-                d.host_physical = pin.out.physical_address;
-            } else {
-                munmap(hp, host_bytes);
+                d.host_physical = dbuf.out.physical_address;
+            }
+        }
+        if (!d.host) {
+            void *hp = mmap(nullptr, host_bytes, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+            if (hp != MAP_FAILED) {
+                std::memset(hp, 0, host_bytes);
+                tenstorrent_pin_pages pin{};
+                pin.in.output_size_bytes = sizeof(pin.out);
+                pin.in.virtual_address = uint64_t(uintptr_t(hp));
+                pin.in.size = host_bytes;
+                if (ioctl(d.fd, TENSTORRENT_IOCTL_PIN_PAGES, &pin) == 0 &&
+                    pin.out.physical_address != 0u && pin.out.physical_address < (1ull << 58)) {
+                    d.host = static_cast<uint8_t *>(hp);
+                    d.host_physical = pin.out.physical_address;
+                } else {
+                    munmap(hp, host_bytes);
+                }
             }
         }
     }
@@ -676,9 +700,15 @@ AuturboStatus Device::run_model(double timeout_s) {
     return run_cmd(cmd, timeout_s);
 }
 
-AuturboStatus Device::run_model_into(uint32_t out_l1_addr, void *out_buf, size_t out_bytes, double timeout_s) {
+AuturboStatus Device::run_model_io(uint32_t in_l1_addr, const void *in_buf, size_t in_bytes,
+                                     uint32_t out_l1_addr, void *out_buf, size_t out_bytes, double timeout_s) {
     Impl &d = *impl_;
-    if (!dma_enabled() || out_bytes + 64u > host_bytes) {
+    const bool use_dma = dma_enabled() && (out_bytes + host_out_offset <= host_in_offset) &&
+                         (host_in_offset + in_bytes <= host_bytes);
+    if (!use_dma) {
+        if (in_buf && in_bytes) {
+            write_l1(0, in_l1_addr, in_buf, in_bytes);
+        }
         AuturboStatus st = run_model(timeout_s);
         if (out_buf && out_bytes) {
             read_l1(0, out_l1_addr, out_buf, out_bytes);
@@ -686,16 +716,19 @@ AuturboStatus Device::run_model_into(uint32_t out_l1_addr, void *out_buf, size_t
         return st;
     }
 
-    AuturboCmd cmd{};
-    cmd.op = AT_OP_RUN_MODEL;
-    cmd.seq = ++cmd_seq_;
-
-    // Clear local host DMA completion word before issuing command (zero BAR0 reads while running!).
+    // Zero-BAR0 I/O path: write input to contiguous DMA RAM, fire 1-word BAR0 cmd, poll local RAM!
+    if (in_buf && in_bytes) {
+        std::memcpy(d.host + host_in_offset, in_buf, in_bytes);
+    }
     auto *host_st = reinterpret_cast<volatile AuturboStatus *>(d.host);
     host_st->done_seq = 0u;
-    std::atomic_signal_fence(std::memory_order_seq_cst);
+    std::atomic_thread_fence(std::memory_order_release);
 
-    d.write_l1(0, AT_CMD_ADDR + 4u, reinterpret_cast<const uint8_t *>(&cmd) + 4u, sizeof(AuturboCmd) - 4u);
+    AuturboCmd cmd{};
+    cmd.op = AT_OP_RUN_MODEL;
+    cmd.arg0 = 1u; // arg0=1 tells Tile 0 to DMA-read input from host_dma + host_in_offset!
+    cmd.seq = ++cmd_seq_;
+    d.write_l1(0, AT_CMD_ADDR + 4u, reinterpret_cast<const uint8_t *>(&cmd) + 4u, 8u); // only op + arg0 (2 words!)
     d.write_l1(0, AT_CMD_ADDR, &cmd.seq, 4u);
 
     const double deadline = now_seconds() + timeout_s;
@@ -708,10 +741,10 @@ AuturboStatus Device::run_model_into(uint32_t out_l1_addr, void *out_buf, size_t
             std::memcpy(&st, d.host, sizeof(AuturboStatus));
             if (st.error_word) {
                 print_first_failures();
-                fail("run_model_into DMA status error");
+                fail("run_model_io DMA status error");
             }
             if (out_buf && out_bytes) {
-                std::memcpy(out_buf, d.host + 64u, out_bytes);
+                std::memcpy(out_buf, d.host + host_out_offset, out_bytes);
             }
             return st;
         }
@@ -719,30 +752,21 @@ AuturboStatus Device::run_model_into(uint32_t out_l1_addr, void *out_buf, size_t
             d.bus->clock(sim_poll_clocks);
             if ((++poll_iter & 63u) == 0u) {
                 const uint32_t err = d.read_l1_u32(0, AT_ERROR_ADDR);
-                if (err) {
-                    print_first_failures();
-                    fail("run_model_into sim error");
-                }
-                if (d.bus->clocks - c0 > sim_clock_budget()) {
-                    print_first_failures();
-                    fail("run_model_into sim timeout");
-                }
+                if (err) { print_first_failures(); fail("run_model_io sim error"); }
+                if (d.bus->clocks - c0 > sim_clock_budget()) { print_first_failures(); fail("run_model_io sim timeout"); }
             }
         } else {
-            // Pure local CPU RAM poll; only check BAR0 error word every ~65K spins (~1 ms).
             if ((++poll_iter & 0xFFFFu) == 0u) {
                 const uint32_t err = d.read_l1_u32(0, AT_ERROR_ADDR);
-                if (err) {
-                    print_first_failures();
-                    fail("run_model_into silicon error");
-                }
-                if (now_seconds() > deadline) {
-                    print_first_failures();
-                    fail("run_model_into silicon timeout");
-                }
+                if (err) { print_first_failures(); fail("run_model_io silicon error"); }
+                if (now_seconds() > deadline) { print_first_failures(); fail("run_model_io silicon timeout"); }
             }
         }
     }
+}
+
+AuturboStatus Device::run_model_into(uint32_t out_l1_addr, void *out_buf, size_t out_bytes, double timeout_s) {
+    return run_model_io(0u, nullptr, 0u, out_l1_addr, out_buf, out_bytes, timeout_s);
 }
 
 void Device::park() {

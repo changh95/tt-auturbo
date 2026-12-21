@@ -38,6 +38,8 @@ class Device {
               const uint8_t *t2_img, size_t t2_sz);
     AuturboStatus ping(uint32_t token = 0x13572468u);
     AuturboStatus run_model(double timeout_s = 30.0);
+    AuturboStatus run_model_io(uint32_t in_l1_addr, const void *in_buf, size_t in_bytes,
+                               uint32_t out_l1_addr, void *out_buf, size_t out_bytes, double timeout_s = 30.0);
     AuturboStatus run_model_into(uint32_t out_l1_addr, void *out_buf, size_t out_bytes, double timeout_s = 30.0);
     void park();
 
