@@ -25,6 +25,8 @@ class SsaScratchPlan:
     x_tiled_bytes: int
     strip_out_addr: int
     strip_out_bytes: int
+    compact_bf16_addr: int
+    compact_bf16_bytes: int
     tensor_addrs: Dict[str, int]
     tensor_bytes: Dict[str, int]
     regions: List[L1Region]
@@ -99,13 +101,19 @@ def allocate_ssa_scratch(
     so_addr = align_up(cursor, align)
     cursor = so_addr + so_sz
 
+    # Compact BF16 broadcast staging buffer (sized dynamically for max M * K * 2, verified by AT-Verify!).
+    cb_sz = align_up(max_m_padded * max_k_padded * 2, align)
+    cb_addr = align_up(cursor, align)
+    cursor = cb_addr + cb_sz
+
     if cursor > limit:
-        raise MemoryError(f"Scratch overflow reserving x_tiled/strip_out: 0x{cursor:x} > 0x{limit:x}")
+        raise MemoryError(f"Scratch overflow reserving x_tiled/strip_out/compact_bf16: 0x{cursor:x} > 0x{limit:x}")
 
     arena_lo = align_up(cursor, align)
     regions: List[L1Region] = [
         L1Region("scratch_x_tiled", xt_addr, xt_sz, 0, max(0, num_steps - 1), "scratch", "TRISC0"),
         L1Region("scratch_strip_out", so_addr, so_sz, 0, max(0, num_steps - 1), "scratch", "TRISC2"),
+        L1Region("scratch_compact_bf16", cb_addr, cb_sz, 0, max(0, num_steps - 1), "scratch", "BRISC"),
     ]
 
     # Greedy first-fit interval coloring in topological birth order.
@@ -142,6 +150,8 @@ def allocate_ssa_scratch(
         x_tiled_bytes=xt_sz,
         strip_out_addr=so_addr,
         strip_out_bytes=so_sz,
+        compact_bf16_addr=cb_addr,
+        compact_bf16_bytes=cb_sz,
         tensor_addrs=tensor_addrs,
         tensor_bytes=tensor_bytes,
         regions=regions,

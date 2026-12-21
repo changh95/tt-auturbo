@@ -19,7 +19,7 @@ import numpy as np
 import torch
 
 from ir.at_graph import ATGraph, OpNode, TensorDesc
-from frontend.fold_fp32 import eval_at_graph_fp32, fold_norm_into_linear
+from frontend.fold_fp32 import eval_at_graph_fp32, fold_batchnorm_and_lower_conv2d, fold_norm_into_linear
 
 
 @torch.library.custom_op("tt_auturbo::rope", mutates_args=())
@@ -142,7 +142,18 @@ def export_pytorch_model(
     alias_map: Dict[str, str] = {}
     # Track 4D [1, H, S, dh] view/transpose origins so SDPA reads flat [1, S, H*dh] directly!
     head_view_origin: Dict[str, Tuple[str, int, int]] = {}  # fx_name -> (flat_tensor_name, H, dh)
+    # Track spatial (H, W) of NCHW tensors represented in NHWC flat [1, H*W, C] inside AT-Graph.
+    nchw_spatial: Dict[str, Tuple[int, int, int]] = {}  # tensor_name -> (H, W, C)
     op_counter = 0
+
+    def reg_tensor(name: str, shape: List[int]) -> None:
+        if len(shape) == 4:
+            # PyTorch 4D vision tensor [1, C, H, W] -> NHWC flat [1, H*W, C] for contiguous channels on Tensix!
+            c, h, w = shape[1], shape[2], shape[3]
+            nchw_spatial[name] = (h, w, c)
+            tensors[name] = TensorDesc(name=name, shape=[1, h * w, c], dtype="FP32")
+        else:
+            tensors[name] = TensorDesc(name=name, shape=shape, dtype="FP32")
 
     def resolve(arg: Any) -> str:
         name = arg.name if isinstance(arg, torch.fx.Node) else str(arg)
@@ -161,7 +172,7 @@ def export_pytorch_model(
                 params[fqn] = arr
             else:
                 shape = _tensor_shape(fx_node)
-                tensors[fx_node.name] = TensorDesc(name=fx_node.name, shape=shape, dtype="FP32")
+                reg_tensor(fx_node.name, shape)
                 graph_inputs.append(fx_node.name)
 
         elif fx_node.op == "call_function":
@@ -303,8 +314,72 @@ def export_pytorch_model(
                     },
                 ))
 
+            elif "conv2d" in tname:
+                x_name = resolve(fx_node.args[0])
+                w_fqn = param_map[fx_node.args[1].name]
+                p = {"weight": w_fqn}
+                if len(fx_node.args) > 2 and fx_node.args[2] is not None:
+                    p["bias"] = param_map[fx_node.args[2].name]
+                stride = list(fx_node.args[3]) if len(fx_node.args) > 3 else [1, 1]
+                padding = list(fx_node.args[4]) if len(fx_node.args) > 4 else [0, 0]
+                h_in, w_in, _c_in = nchw_spatial[x_name]
+                h_out, w_out = out_shape[2], out_shape[3]
+                reg_tensor(out_name, out_shape)
+                nodes.append(OpNode(
+                    op_id=f"op_{op_counter:03d}_conv2d",
+                    op_type="Conv2d",
+                    inputs=[x_name],
+                    outputs=[out_name],
+                    attrs={
+                        "stride": stride,
+                        "padding": padding,
+                        "h_in": h_in,
+                        "w_in": w_in,
+                        "h_out": h_out,
+                        "w_out": w_out,
+                    },
+                    params=p,
+                ))
+
+            elif "batch_norm" in tname:
+                x_name = resolve(fx_node.args[0])
+                p = {
+                    "running_mean": param_map[fx_node.args[3].name],
+                    "running_var": param_map[fx_node.args[4].name],
+                }
+                if fx_node.args[1] is not None:
+                    p["weight"] = param_map[fx_node.args[1].name]
+                if fx_node.args[2] is not None:
+                    p["bias"] = param_map[fx_node.args[2].name]
+                eps = float(fx_node.args[7]) if len(fx_node.args) > 7 else 1e-5
+                reg_tensor(out_name, out_shape)
+                nodes.append(OpNode(
+                    op_id=f"op_{op_counter:03d}_batchnorm2d",
+                    op_type="BatchNorm2d",
+                    inputs=[x_name],
+                    outputs=[out_name],
+                    attrs={"eps": eps},
+                    params=p,
+                ))
+
+            elif tname in ("cat.default", "cat"):
+                in_list = [resolve(a) for a in fx_node.args[0]]
+                dim = int(fx_node.args[1]) if len(fx_node.args) > 1 else 0
+                if len(out_shape) == 4 and dim == 1:
+                    axis = -1  # Channel dim in NHWC flat [1, H*W, C]
+                else:
+                    axis = dim
+                reg_tensor(out_name, out_shape)
+                nodes.append(OpNode(
+                    op_id=f"op_{op_counter:03d}_concat",
+                    op_type="Concat",
+                    inputs=in_list,
+                    outputs=[out_name],
+                    attrs={"axis": axis},
+                ))
+
             elif "gelu" in tname:
-                tensors[out_name] = TensorDesc(name=out_name, shape=out_shape, dtype="FP32")
+                reg_tensor(out_name, out_shape)
                 nodes.append(OpNode(
                     op_id=f"op_{op_counter:03d}_gelu",
                     op_type="GELU",
@@ -314,7 +389,7 @@ def export_pytorch_model(
                 ))
 
             elif "silu" in tname:
-                tensors[out_name] = TensorDesc(name=out_name, shape=out_shape, dtype="FP32")
+                reg_tensor(out_name, out_shape)
                 nodes.append(OpNode(
                     op_id=f"op_{op_counter:03d}_silu",
                     op_type="SiLU",
@@ -323,7 +398,7 @@ def export_pytorch_model(
                 ))
 
             elif "relu" in tname:
-                tensors[out_name] = TensorDesc(name=out_name, shape=out_shape, dtype="FP32")
+                reg_tensor(out_name, out_shape)
                 nodes.append(OpNode(
                     op_id=f"op_{op_counter:03d}_relu",
                     op_type="ReLU",
@@ -332,7 +407,7 @@ def export_pytorch_model(
                 ))
 
             elif tname in ("add.Tensor", "add"):
-                tensors[out_name] = TensorDesc(name=out_name, shape=out_shape, dtype="FP32")
+                reg_tensor(out_name, out_shape)
                 nodes.append(OpNode(
                     op_id=f"op_{op_counter:03d}_add",
                     op_type="Add",
@@ -341,7 +416,7 @@ def export_pytorch_model(
                 ))
 
             elif tname in ("mul.Tensor", "mul"):
-                tensors[out_name] = TensorDesc(name=out_name, shape=out_shape, dtype="FP32")
+                reg_tensor(out_name, out_shape)
                 nodes.append(OpNode(
                     op_id=f"op_{op_counter:03d}_mul",
                     op_type="Mul",
@@ -374,13 +449,27 @@ def export_pytorch_model(
     graph = _canonicalize_gated_activations(graph)
 
     if apply_folding:
+        graph, params = fold_batchnorm_and_lower_conv2d(graph, params)
         graph, params = fold_norm_into_linear(graph, params)
 
     inp_np = example_input.detach().cpu().numpy().astype(np.float32)
+    ref_cmp = ref_out
+    if inp_np.ndim == 4:
+        # Convert PyTorch NCHW [1, C, H, W] -> NHWC flat [1, H*W, C] matching AT-Graph tensor layout.
+        _, c_i, h_i, w_i = inp_np.shape
+        inp_np = np.ascontiguousarray(inp_np.transpose(0, 2, 3, 1).reshape(1, h_i * w_i, c_i))
+        graph.metadata["input_layout"] = "NHWC_FROM_NCHW"
+        graph.metadata["input_nchw_shape"] = list(example_input.shape)
+    if ref_cmp.ndim == 4:
+        _, c_o, h_o, w_o = ref_cmp.shape
+        ref_cmp = np.ascontiguousarray(ref_cmp.transpose(0, 2, 3, 1).reshape(1, h_o * w_o, c_o))
+        graph.metadata["output_layout"] = "NHWC_FROM_NCHW"
+        graph.metadata["output_nchw_shape"] = list(ref_out.shape)
+
     got_map = eval_at_graph_fp32(graph, params, {graph.inputs[0]: inp_np})
     got = got_map[graph.outputs[0]]
-    max_diff = float(np.max(np.abs(got - ref_out)))
-    pcc = float(np.corrcoef(got.ravel(), ref_out.ravel())[0, 1]) if got.size > 1 else 1.0
+    max_diff = float(np.max(np.abs(got - ref_cmp)))
+    pcc = float(np.corrcoef(got.ravel(), ref_cmp.ravel())[0, 1]) if got.size > 1 else 1.0
     graph.metadata["fp32_fold_max_abs_diff"] = max_diff
     graph.metadata["fp32_fold_pcc"] = pcc
     if max_diff > verify_tol:

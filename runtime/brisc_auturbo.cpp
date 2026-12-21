@@ -680,12 +680,14 @@ extern "C" void *memset(void *dst, int c, unsigned int n) {
         at_sync_active();
     }
 
-    // Staging slices inside AT_SHARED_ADDR [0x023000..0x030000):
-    //   +0x0000..+0x1000: ping verify slots
-    //   +0x1000..+0x5000: compact_bf16 staging (16 KiB)
-    //   +0x5000..+0xD000: non-root tile local_stage gather buffer (32 KiB)
-    const uint32_t compact_bf16_addr = AT_SHARED_ADDR + 0x1000u;
-    const uint32_t local_stage_addr = AT_SHARED_ADDR + 0x5000u;
+    // Dynamic AT-Verify-checked compact_bf16 buffer inside scratch + 48 KiB non-root gather staging in AT_SHARED_ADDR.
+    const uint32_t compact_bf16_addr = AT_MODEL_COMPACT_BF16_ADDR;
+    const uint32_t local_stage_addr = AT_SHARED_ADDR + 0x1000u;
+
+    // Cache last packed x_tiled source so fanout branches (Q/K/V, Gate/Up, CSP) skip redundant BF16 pack+mcast+scatter!
+    uint32_t last_xt_src = 0u;
+    uint32_t last_xt_m = 0u;
+    uint32_t last_xt_k = 0u;
 
     for (uint32_t l = 0u; l < AT_MODEL_NUM_LAYERS; ++l) {
         const uint32_t lt0 = wall_clock();
@@ -693,40 +695,41 @@ extern "C" void *memset(void *dst, int c, unsigned int n) {
 
         if (lyr.op_kind == AT_KOP_LINEAR_FUSED) {
             const AtTileShard &sh = AT_MODEL_SHARDS[l][tile];
+            const bool xt_hit = (lyr.pre_norm == AT_NORM_NONE) && (lyr.input_l1_addr == last_xt_src) &&
+                                (lyr.m_logical == last_xt_m) && (lyr.k_logical == last_xt_k);
 
-            // Tile 0 performs fused 1-cycle-SRAM pre-norm + BF16 pack ONCE, then broadcasts compact BF16 (2 B/elem).
-            if (!tile) {
-                const float *in_f32 = (const float *)lyr.input_l1_addr;
-                uint16_t *compact = (uint16_t *)compact_bf16_addr;
-                for (uint32_t r = 0u; r < lyr.m_logical; ++r) {
-                    const float *row_in = in_f32 + r * lyr.k_logical;
-                    uint16_t *row_dst = compact + r * lyr.k_logical;
-                    if (lyr.pre_norm == AT_NORM_LAYERNORM) {
-                        at_layernorm_pack_bf16(row_in, row_dst, lyr.k_logical, lyr.norm_eps);
-                    } else if (lyr.pre_norm == AT_NORM_RMSNORM) {
-                        at_rmsnorm_pack_bf16(row_in, row_dst, lyr.k_logical, lyr.norm_eps);
-                    } else {
-                        for (uint32_t k = 0u; k < lyr.k_logical; ++k) {
-                            row_dst[k] = at_pack_bf16(row_in[k]);
+            if (!xt_hit) {
+                // Tile 0 performs fused 1-cycle-SRAM pre-norm + BF16 pack ONCE, then broadcasts compact BF16 (2 B/elem).
+                if (!tile) {
+                    const float *in_f32 = (const float *)lyr.input_l1_addr;
+                    uint16_t *compact = (uint16_t *)compact_bf16_addr;
+                    for (uint32_t r = 0u; r < lyr.m_logical; ++r) {
+                        const float *row_in = in_f32 + r * lyr.k_logical;
+                        uint16_t *row_dst = compact + r * lyr.k_logical;
+                        if (lyr.pre_norm == AT_NORM_LAYERNORM) {
+                            at_layernorm_pack_bf16(row_in, row_dst, lyr.k_logical, lyr.norm_eps);
+                        } else if (lyr.pre_norm == AT_NORM_RMSNORM) {
+                            at_rmsnorm_pack_bf16(row_in, row_dst, lyr.k_logical, lyr.norm_eps);
+                        } else {
+                            for (uint32_t k = 0u; k < lyr.k_logical; ++k) {
+                                row_dst[k] = at_pack_bf16(row_in[k]);
+                            }
                         }
                     }
+                    FENCE_L1();
+                    if (active > 1u) {
+                        const uint32_t compact_bytes = ((lyr.m_logical * lyr.k_logical * 2u) + 3u) & ~3u;
+                        mcast_write(compact_bf16_addr, compact_bf16_addr, compact_bytes);
+                    }
                 }
-                FENCE_L1();
                 if (active > 1u) {
-                    const uint32_t compact_bytes = ((lyr.m_logical * lyr.k_logical * 2u) + 3u) & ~3u;
-                    mcast_write(compact_bf16_addr, compact_bf16_addr, compact_bytes);
+                    at_sync_active();
                 }
-            }
-            if (active > 1u) {
-                at_sync_active();
-            }
 
-            if (sh.strip_count > 0u) {
+                // Every active tile scatters compact BF16 once so future fanout steps reuse x_tiled directly!
                 const uint16_t *compact = (const uint16_t *)compact_bf16_addr;
                 uint16_t *x_tiled = (uint16_t *)AT_MODEL_X_TILED_ADDR;
-                const uint32_t k_tiles = lyr.k_padded / 16u;
                 const uint32_t nt = lyr.m_padded;
-
                 for (uint32_t r = 0u; r < lyr.m_logical; ++r) {
                     for (uint32_t k = 0u; k < lyr.k_logical; ++k) {
                         const uint32_t kt = k >> 4;
@@ -740,6 +743,18 @@ extern "C" void *memset(void *dst, int c, unsigned int n) {
                     }
                 }
                 FENCE_L1();
+                if (lyr.pre_norm == AT_NORM_NONE) {
+                    last_xt_src = lyr.input_l1_addr;
+                    last_xt_m = lyr.m_logical;
+                    last_xt_k = lyr.k_logical;
+                } else {
+                    last_xt_src = 0u;
+                }
+            }
+
+            if (sh.strip_count > 0u) {
+                const uint32_t k_tiles = lyr.k_padded / 16u;
+                const uint32_t nt = lyr.m_padded;
 
                 const bool hw_sfpu_act = (lyr.bias_l1_addr == 0u) && (lyr.activation != AT_ACT_NONE);
                 AuturboStripDesc sd{};
@@ -879,6 +894,50 @@ extern "C" void *memset(void *dst, int c, unsigned int n) {
                     noc_write_sync(c->root_coord, lyr.output_l1_addr + e0 * 4u, local_stage_addr, cnt * 4u);
                 }
             }
+        } else if (lyr.op_kind == AT_KOP_IM2COL) {
+            // Row-sharded NHWC Im2Col across active tiles (streams 1 row at a time -> O(K) staging).
+            const uint32_t r0 = (tile * lyr.m_logical) / active;
+            const uint32_t r1 = ((tile + 1u) * lyr.m_logical) / active;
+            const auto *in_u32 = (const uint32_t *)lyr.input_l1_addr;
+            const uint32_t row_bytes = lyr.n_logical * 4u;
+            for (uint32_t r = r0; r < r1; ++r) {
+                uint32_t *dst_row = (tile == 0u) ? ((uint32_t *)lyr.output_l1_addr + r * lyr.n_logical)
+                                                 : (uint32_t *)local_stage_addr;
+                at_im2col_one_row(in_u32, dst_row, lyr.im2col_h_in, lyr.im2col_w_in, lyr.im2col_c_in,
+                                  lyr.im2col_w_out, lyr.im2col_kh, lyr.im2col_kw, lyr.im2col_sh, lyr.im2col_sw,
+                                  lyr.im2col_ph, lyr.im2col_pw, r);
+                if (tile != 0u) {
+                    FENCE_L1();
+                    noc_write_sync(c->root_coord, lyr.output_l1_addr + r * row_bytes, local_stage_addr, row_bytes);
+                }
+            }
+            if (tile == 0u) {
+                FENCE_L1();
+            }
+        } else if (lyr.op_kind == AT_KOP_CONCAT_C) {
+            // Row-sharded channel concatenation [C0 | C1] across active tiles.
+            const uint32_t r0 = (tile * lyr.m_logical) / active;
+            const uint32_t r1 = ((tile + 1u) * lyr.m_logical) / active;
+            const auto *a_u32 = (const uint32_t *)lyr.input_l1_addr;
+            const auto *b_u32 = (const uint32_t *)lyr.src1_l1_addr;
+            const uint32_t row_bytes = lyr.n_logical * 4u;
+            for (uint32_t r = r0; r < r1; ++r) {
+                uint32_t *dst_row = (tile == 0u) ? ((uint32_t *)lyr.output_l1_addr + r * lyr.n_logical)
+                                                 : (uint32_t *)local_stage_addr;
+                at_concat_c_one_row(a_u32, b_u32, dst_row, lyr.concat_c0, lyr.concat_c1, r);
+                if (tile != 0u) {
+                    FENCE_L1();
+                    noc_write_sync(c->root_coord, lyr.output_l1_addr + r * row_bytes, local_stage_addr, row_bytes);
+                }
+            }
+            if (tile == 0u) {
+                FENCE_L1();
+            }
+        }
+
+        // Invalidate x_tiled cache if this step overwrote the cached source L1 buffer.
+        if (lyr.output_l1_addr == last_xt_src) {
+            last_xt_src = 0u;
         }
 
         // Gather barrier across active tiles + broadcast assembled SSA tensor for downstream DAG consumers.

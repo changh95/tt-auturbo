@@ -16,7 +16,145 @@ from collections import defaultdict
 from typing import Dict, List, Set, Tuple
 import numpy as np
 
-from ir.at_graph import ATGraph, OpNode
+from ir.at_graph import ATGraph, OpNode, TensorDesc
+
+
+def fold_batchnorm_and_lower_conv2d(
+    graph: ATGraph,
+    params: Dict[str, np.ndarray],
+) -> Tuple[ATGraph, Dict[str, np.ndarray]]:
+    """Fold BatchNorm2d into preceding Conv2d in FP64->FP32, then lower Conv2d -> [Im2Col] + Linear (NHWC)."""
+    params_out: Dict[str, np.ndarray] = {k: np.array(v, dtype=np.float32, copy=True) for k, v in params.items()}
+    tensors_out: Dict[str, TensorDesc] = {k: TensorDesc(v.name, list(v.shape), v.dtype) for k, v in graph.tensors.items()}
+    folded_logs = list(graph.folded_transforms)
+
+    nodes = [
+        OpNode(n.op_id, n.op_type, list(n.inputs), list(n.outputs), dict(n.attrs), dict(n.params), n.precision_hint)
+        for n in graph.nodes
+    ]
+
+    # Pass 1: Fold BatchNorm2d(Conv2d(x)) into Conv2d's (weight, bias) in FP64 -> FP32.
+    prod_of: Dict[str, OpNode] = {n.outputs[0]: n for n in nodes}
+    consumers: Dict[str, List[OpNode]] = defaultdict(list)
+    for n in nodes:
+        for inp in n.inputs:
+            consumers[inp].append(n)
+
+    alias: Dict[str, str] = {}
+    after_bn: List[OpNode] = []
+    for n in nodes:
+        n.inputs = [alias.get(inp, inp) for inp in n.inputs]
+        if n.op_type == "BatchNorm2d":
+            src_t = n.inputs[0]
+            conv = prod_of.get(src_t)
+            if conv is not None and conv.op_type == "Conv2d" and len(consumers[src_t]) == 1:
+                w_key = conv.params["weight"]
+                w = params_out[w_key].astype(np.float64)  # [C_out, C_in, kH, kW]
+                c_out = w.shape[0]
+                b = params_out[conv.params["bias"]].astype(np.float64) if "bias" in conv.params else np.zeros(c_out, dtype=np.float64)
+
+                mean = params_out[n.params["running_mean"]].astype(np.float64)
+                var = params_out[n.params["running_var"]].astype(np.float64)
+                gamma = params_out[n.params["weight"]].astype(np.float64) if "weight" in n.params else np.ones(c_out, dtype=np.float64)
+                beta = params_out[n.params["bias"]].astype(np.float64) if "bias" in n.params else np.zeros(c_out, dtype=np.float64)
+                eps = float(n.attrs.get("eps", 1e-5))
+
+                scale = gamma / np.sqrt(var + eps)
+                params_out[w_key] = (w * scale[:, None, None, None]).astype(np.float32)
+                b_new = ((b - mean) * scale + beta).astype(np.float32)
+                b_key = conv.params.get("bias", f"{conv.op_id}.bn_folded_bias")
+                conv.params["bias"] = b_key
+                params_out[b_key] = b_new
+
+                alias[n.outputs[0]] = src_t
+                folded_logs.append(f"fold_batchnorm2d:{n.op_id}->{conv.op_id}")
+                continue
+        after_bn.append(n)
+
+    graph_outputs = [alias.get(o, o) for o in graph.outputs]
+
+    # Pass 2: Lower Conv2d -> Linear (1x1 stride=1 pad=0) or Im2Col + Linear (general kH x kW).
+    lowered: List[OpNode] = []
+    for n in after_bn:
+        if n.op_type != "Conv2d":
+            lowered.append(n)
+            continue
+        w_key = n.params["weight"]
+        w = params_out[w_key]  # [C_out, C_in, kH, kW]
+        c_out, c_in, kh, kw = w.shape
+        sh, sw = int(n.attrs["stride"][0]), int(n.attrs["stride"][1])
+        ph, pw = int(n.attrs["padding"][0]), int(n.attrs["padding"][1])
+        h_in, w_in = int(n.attrs["h_in"]), int(n.attrs["w_in"])
+        h_out, w_out = int(n.attrs["h_out"]), int(n.attrs["w_out"])
+
+        # Convert weight [C_out, C_in, kH, kW] -> [C_out, kH * kW * C_in] matching NHWC Im2Col order (kh, kw, cin).
+        w_lin = np.ascontiguousarray(w.transpose(0, 2, 3, 1).reshape(c_out, kh * kw * c_in), dtype=np.float32)
+        w_lin_key = f"{w_key}.nhwc_lin"
+        params_out[w_lin_key] = w_lin
+        lin_params = {"weight": w_lin_key}
+        if "bias" in n.params:
+            lin_params["bias"] = n.params["bias"]
+
+        if kh == 1 and kw == 1 and sh == 1 and sw == 1 and ph == 0 and pw == 0:
+            lowered.append(
+                OpNode(
+                    op_id=n.op_id.replace("_conv2d", "_linear"),
+                    op_type="Linear",
+                    inputs=list(n.inputs),
+                    outputs=list(n.outputs),
+                    params=lin_params,
+                    precision_hint=n.precision_hint,
+                )
+            )
+            folded_logs.append(f"lower_conv1x1:{n.op_id}->Linear")
+        else:
+            col_tensor = f"{n.op_id}_im2col"
+            tensors_out[col_tensor] = TensorDesc(col_tensor, [1, h_out * w_out, kh * kw * c_in], "FP32")
+            lowered.append(
+                OpNode(
+                    op_id=f"{n.op_id}_im2col",
+                    op_type="Im2Col",
+                    inputs=list(n.inputs),
+                    outputs=[col_tensor],
+                    attrs={
+                        "h_in": h_in, "w_in": w_in, "c_in": c_in,
+                        "h_out": h_out, "w_out": w_out,
+                        "kh": kh, "kw": kw,
+                        "stride_h": sh, "stride_w": sw,
+                        "pad_h": ph, "pad_w": pw,
+                    },
+                )
+            )
+            lowered.append(
+                OpNode(
+                    op_id=n.op_id.replace("_conv2d", "_linear"),
+                    op_type="Linear",
+                    inputs=[col_tensor],
+                    outputs=list(n.outputs),
+                    params=lin_params,
+                    precision_hint=n.precision_hint,
+                )
+            )
+            folded_logs.append(f"lower_conv2d:{n.op_id}->Im2Col+Linear")
+
+    used_params = {pk for nd in lowered for pk in nd.params.values()}
+    used_tensors = set(graph.inputs) | set(graph_outputs)
+    for nd in lowered:
+        used_tensors.update(nd.inputs)
+        used_tensors.update(nd.outputs)
+
+    out_graph = ATGraph(
+        model_name=graph.model_name,
+        batch_size=graph.batch_size,
+        inputs=list(graph.inputs),
+        outputs=graph_outputs,
+        tensors={k: v for k, v in tensors_out.items() if k in used_tensors},
+        nodes=lowered,
+        folded_transforms=folded_logs,
+        metadata=dict(graph.metadata),
+    )
+    out_graph.validate()
+    return out_graph, {k: v for k, v in params_out.items() if k in used_params}
 
 
 def fold_norm_into_linear(
@@ -243,6 +381,32 @@ def eval_at_graph_fp32(
                 p = p / p.sum(axis=-1, keepdims=True)
                 out[h] = p @ vr[kvh]
             env[node.outputs[0]] = out.transpose(1, 0, 2).reshape(orig_shape).astype(np.float32)
+        elif op == "Im2Col":
+            x = env[node.inputs[0]]  # [1, h_in*w_in, c_in]
+            h_in, w_in, c_in = int(node.attrs["h_in"]), int(node.attrs["w_in"]), int(node.attrs["c_in"])
+            h_out, w_out = int(node.attrs["h_out"]), int(node.attrs["w_out"])
+            kh, kw = int(node.attrs["kh"]), int(node.attrs["kw"])
+            sh, sw = int(node.attrs["stride_h"]), int(node.attrs["stride_w"])
+            ph, pw = int(node.attrs["pad_h"]), int(node.attrs["pad_w"])
+            x_img = x.reshape(h_in, w_in, c_in)
+            cols = np.zeros((h_out * w_out, kh * kw * c_in), dtype=np.float32)
+            for oy in range(h_out):
+                for ox in range(w_out):
+                    row = oy * w_out + ox
+                    for ky in range(kh):
+                        iy = oy * sh + ky - ph
+                        if iy < 0 or iy >= h_in:
+                            continue
+                        for kx in range(kw):
+                            ix = ox * sw + kx - pw
+                            if ix < 0 or ix >= w_in:
+                                continue
+                            c0 = (ky * kw + kx) * c_in
+                            cols[row, c0 : c0 + c_in] = x_img[iy, ix, :]
+            env[node.outputs[0]] = cols.reshape(1, h_out * w_out, kh * kw * c_in)
+        elif op == "Concat":
+            axis = int(node.attrs.get("axis", -1))
+            env[node.outputs[0]] = np.concatenate([env[i] for i in node.inputs], axis=axis).astype(np.float32)
         elif op == "Reshape":
             shape = tuple(node.attrs["shape"])
             env[node.outputs[0]] = env[node.inputs[0]].reshape(shape).astype(np.float32)

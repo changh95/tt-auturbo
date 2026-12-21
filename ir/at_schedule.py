@@ -138,6 +138,20 @@ class FusedLayerPlan:
     attn_scale: float = 0.0
     rope_theta: float = 10000.0
     gated_mode: str = "NONE"            # NONE | SWIGLU | GEGLU | MUL | ADD
+    # Family-4 Data Movement fields (IM2COL / CONCAT_C)
+    im2col_h_in: int = 0
+    im2col_w_in: int = 0
+    im2col_c_in: int = 0
+    im2col_h_out: int = 0
+    im2col_w_out: int = 0
+    im2col_kh: int = 0
+    im2col_kw: int = 0
+    im2col_sh: int = 1
+    im2col_sw: int = 1
+    im2col_ph: int = 0
+    im2col_pw: int = 0
+    concat_c0: int = 0
+    concat_c1: int = 0
 
 
 @dataclass

@@ -58,6 +58,9 @@ class _RawStep:
     attn_scale: float = 0.0
     rope_theta: float = 10000.0
     gated_mode: str = "NONE"
+    im2col_attrs: Dict[str, int] = field(default_factory=dict)
+    concat_c0: int = 0
+    concat_c1: int = 0
 
 
 def _lower_dag_to_steps(graph: ATGraph) -> List[_RawStep]:
@@ -162,6 +165,40 @@ def _lower_dag_to_steps(graph: ATGraph) -> List[_RawStep]:
                     src1_tensor=n.inputs[1],
                     output_tensor=n.outputs[0],
                     gated_mode=mode,
+                )
+            )
+            continue
+
+        # 6. Family-4 Data Movement: Im2Col (general Conv2d lowering)
+        if n.op_type == "Im2Col":
+            consumed_ids.add(n.op_id)
+            steps.append(
+                _RawStep(
+                    op_kind="IM2COL",
+                    source_op_ids=[n.op_id],
+                    input_tensor=n.inputs[0],
+                    output_tensor=n.outputs[0],
+                    im2col_attrs={k: int(v) for k, v in n.attrs.items()},
+                )
+            )
+            continue
+
+        # 7. Family-4 Data Movement: Concat along channel dim (2-way binary concat, chained for >2)
+        if n.op_type == "Concat":
+            consumed_ids.add(n.op_id)
+            if len(n.inputs) != 2:
+                raise NotImplementedError("Concat currently supports 2 inputs per op")
+            c0 = graph.tensors[n.inputs[0]].shape[-1]
+            c1 = graph.tensors[n.inputs[1]].shape[-1]
+            steps.append(
+                _RawStep(
+                    op_kind="CONCAT_C",
+                    source_op_ids=[n.op_id],
+                    input_tensor=n.inputs[0],
+                    src1_tensor=n.inputs[1],
+                    output_tensor=n.outputs[0],
+                    concat_c0=c0,
+                    concat_c1=c1,
                 )
             )
             continue
@@ -483,6 +520,14 @@ def schedule_graph(
             elif st.op_kind == "NORM":
                 step_cyc = 2000.0 + m_log * k_log * 36.0
                 template = f"L1_{st.pre_norm}"
+            elif st.op_kind == "IM2COL":
+                rows_per_tile = (m_log + active_tiles - 1) // active_tiles
+                step_cyc = 2000.0 + rows_per_tile * n_log * 8.0
+                template = "L1_IM2COL_NHWC"
+            elif st.op_kind == "CONCAT_C":
+                rows_per_tile = (m_log + active_tiles - 1) // active_tiles
+                step_cyc = 1500.0 + rows_per_tile * n_log * 6.0
+                template = "L1_CONCAT_CHANNEL"
             else:  # GATED_ACT
                 elems_per_tile = (m_log * n_log + active_tiles - 1) // active_tiles
                 step_cyc = 2000.0 + elems_per_tile * 35.0
@@ -598,6 +643,19 @@ def schedule_graph(
                 attn_scale=st.attn_scale,
                 rope_theta=st.rope_theta,
                 gated_mode=st.gated_mode,
+                im2col_h_in=st.im2col_attrs.get("h_in", 0),
+                im2col_w_in=st.im2col_attrs.get("w_in", 0),
+                im2col_c_in=st.im2col_attrs.get("c_in", 0),
+                im2col_h_out=st.im2col_attrs.get("h_out", 0),
+                im2col_w_out=st.im2col_attrs.get("w_out", 0),
+                im2col_kh=st.im2col_attrs.get("kh", 0),
+                im2col_kw=st.im2col_attrs.get("kw", 0),
+                im2col_sh=st.im2col_attrs.get("stride_h", 1),
+                im2col_sw=st.im2col_attrs.get("stride_w", 1),
+                im2col_ph=st.im2col_attrs.get("pad_h", 0),
+                im2col_pw=st.im2col_attrs.get("pad_w", 0),
+                concat_c0=st.concat_c0,
+                concat_c1=st.concat_c1,
             )
         )
 

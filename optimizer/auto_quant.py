@@ -208,6 +208,32 @@ def eval_quantized_graph_fast(
             u = env[node.inputs[1]]
             act = g / (1.0 + np.exp(-g))
             env[node.outputs[0]] = (act * u).astype(np.float32)
+        elif op == "Im2Col":
+            x = env[node.inputs[0]]
+            h_in, w_in, c_in = int(node.attrs["h_in"]), int(node.attrs["w_in"]), int(node.attrs["c_in"])
+            h_out, w_out = int(node.attrs["h_out"]), int(node.attrs["w_out"])
+            kh, kw = int(node.attrs["kh"]), int(node.attrs["kw"])
+            sh, sw = int(node.attrs["stride_h"]), int(node.attrs["stride_w"])
+            ph, pw = int(node.attrs["pad_h"]), int(node.attrs["pad_w"])
+            x_img = x.reshape(h_in, w_in, c_in)
+            cols = np.zeros((h_out * w_out, kh * kw * c_in), dtype=np.float32)
+            for oy in range(h_out):
+                for ox in range(w_out):
+                    row = oy * w_out + ox
+                    for ky in range(kh):
+                        iy = oy * sh + ky - ph
+                        if iy < 0 or iy >= h_in:
+                            continue
+                        for kx in range(kw):
+                            ix = ox * sw + kx - pw
+                            if ix < 0 or ix >= w_in:
+                                continue
+                            c0 = (ky * kw + kx) * c_in
+                            cols[row, c0 : c0 + c_in] = x_img[iy, ix, :]
+            env[node.outputs[0]] = cols.reshape(1, h_out * w_out, kh * kw * c_in)
+        elif op == "Concat":
+            axis = int(node.attrs.get("axis", -1))
+            env[node.outputs[0]] = np.concatenate([env[i] for i in node.inputs], axis=axis).astype(np.float32)
         else:
             raise NotImplementedError(f"eval_quantized_graph_fast: unsupported op {op!r}")
     return env[graph.outputs[0]]

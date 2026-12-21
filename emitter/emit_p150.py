@@ -35,7 +35,7 @@ ROOT = Path(__file__).resolve().parent.parent
 FMT_CODE = {"BF16": 5, "BFP8": 6, "BFP4": 7}
 ACT_CODE = {"NONE": 0, "GELU": 1, "SILU": 2, "RELU": 3}
 NORM_CODE = {"NONE": 0, "LAYERNORM": 1, "RMSNORM": 2}
-KOP_CODE = {"LINEAR_FUSED": 0, "NORM": 1, "ROPE": 2, "FLASH_ATTN": 3, "GATED_ACT": 4}
+KOP_CODE = {"LINEAR_FUSED": 0, "NORM": 1, "ROPE": 2, "FLASH_ATTN": 3, "GATED_ACT": 4, "IM2COL": 5, "CONCAT_C": 6}
 GATED_CODE = {"NONE": 0, "SWIGLU": 1, "GEGLU": 2, "MUL": 3, "ADD": 4}
 
 
@@ -182,6 +182,7 @@ def generate_schedule_header(schedule: ATSchedule, spec: TargetSpec) -> str:
     x_tiled_addr = scratch_map["scratch_x_tiled"].addr
     x_tiled_bytes = scratch_map["scratch_x_tiled"].size
     strip_out_addr = scratch_map["scratch_strip_out"].addr
+    compact_bf16_addr = scratch_map["scratch_compact_bf16"].addr
 
     in_region = scratch_map[f"ssa_{schedule.input_tensor}"]
     out_region = scratch_map[f"ssa_{schedule.output_tensor}"]
@@ -226,6 +227,19 @@ def generate_schedule_header(schedule: ATSchedule, spec: TargetSpec) -> str:
         "    uint32_t causal;",
         "    float attn_scale;",
         "    uint32_t gated_mode;",
+        "    uint32_t im2col_h_in;",
+        "    uint32_t im2col_w_in;",
+        "    uint32_t im2col_c_in;",
+        "    uint32_t im2col_h_out;",
+        "    uint32_t im2col_w_out;",
+        "    uint32_t im2col_kh;",
+        "    uint32_t im2col_kw;",
+        "    uint32_t im2col_sh;",
+        "    uint32_t im2col_sw;",
+        "    uint32_t im2col_ph;",
+        "    uint32_t im2col_pw;",
+        "    uint32_t concat_c0;",
+        "    uint32_t concat_c1;",
         "};",
         "",
         "struct AtTileShard {",
@@ -247,6 +261,7 @@ def generate_schedule_header(schedule: ATSchedule, spec: TargetSpec) -> str:
         f"static constexpr uint32_t AT_MODEL_X_TILED_ADDR = 0x{x_tiled_addr:08x}u;",
         f"static constexpr uint32_t AT_MODEL_X_TILED_BYTES = {x_tiled_bytes}u;",
         f"static constexpr uint32_t AT_MODEL_STRIP_OUT_ADDR = 0x{strip_out_addr:08x}u;",
+        f"static constexpr uint32_t AT_MODEL_COMPACT_BF16_ADDR = 0x{compact_bf16_addr:08x}u;",
         "",
         "static constexpr AtLayerDesc AT_MODEL_LAYERS[AT_MODEL_NUM_LAYERS] = {",
     ]
@@ -262,7 +277,11 @@ def generate_schedule_header(schedule: ATSchedule, spec: TargetSpec) -> str:
             f"0x{lyr.residual_l1_addr:08x}u, 0x{lyr.bias_l1_addr:08x}u, "
             f"0x{lyr.src1_l1_addr:08x}u, 0x{lyr.src2_l1_addr:08x}u, 0x{lyr.aux_l1_addr:08x}u, "
             f"{lyr.num_q_heads}u, {lyr.num_kv_heads}u, {lyr.head_dim}u, "
-            f"{1 if lyr.causal else 0}u, {lyr.attn_scale:.8e}f, {GATED_CODE[lyr.gated_mode.upper()]}u}},"
+            f"{1 if lyr.causal else 0}u, {lyr.attn_scale:.8e}f, {GATED_CODE[lyr.gated_mode.upper()]}u, "
+            f"{lyr.im2col_h_in}u, {lyr.im2col_w_in}u, {lyr.im2col_c_in}u, "
+            f"{lyr.im2col_h_out}u, {lyr.im2col_w_out}u, {lyr.im2col_kh}u, {lyr.im2col_kw}u, "
+            f"{lyr.im2col_sh}u, {lyr.im2col_sw}u, {lyr.im2col_ph}u, {lyr.im2col_pw}u, "
+            f"{lyr.concat_c0}u, {lyr.concat_c1}u}},"
         )
     lines.append("};")
     lines.append("")
@@ -559,6 +578,22 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
             const float *b = l1_f32(lyr.src1_l1_addr);
             float *out_v = l1_f32(lyr.output_l1_addr);
             at_gated_act_slice(a, b, out_v, 0u, lyr.m_logical * lyr.n_logical, lyr.gated_mode);
+        } else if (lyr.op_kind == AT_KOP_IM2COL) {
+            const auto *in_u32 = reinterpret_cast<const uint32_t *>(l1.data() + lyr.input_l1_addr);
+            auto *out_u32 = reinterpret_cast<uint32_t *>(l1.data() + lyr.output_l1_addr);
+            for (uint32_t r = 0u; r < lyr.m_logical; ++r) {
+                at_im2col_one_row(in_u32, out_u32 + r * lyr.n_logical,
+                                  lyr.im2col_h_in, lyr.im2col_w_in, lyr.im2col_c_in,
+                                  lyr.im2col_w_out, lyr.im2col_kh, lyr.im2col_kw,
+                                  lyr.im2col_sh, lyr.im2col_sw, lyr.im2col_ph, lyr.im2col_pw, r);
+            }
+        } else if (lyr.op_kind == AT_KOP_CONCAT_C) {
+            const auto *a_u32 = reinterpret_cast<const uint32_t *>(l1.data() + lyr.input_l1_addr);
+            const auto *b_u32 = reinterpret_cast<const uint32_t *>(l1.data() + lyr.src1_l1_addr);
+            auto *out_u32 = reinterpret_cast<uint32_t *>(l1.data() + lyr.output_l1_addr);
+            for (uint32_t r = 0u; r < lyr.m_logical; ++r) {
+                at_concat_c_one_row(a_u32, b_u32, out_u32 + r * lyr.n_logical, lyr.concat_c0, lyr.concat_c1, r);
+            }
         }
     }
 
@@ -702,11 +737,13 @@ int main(int argc, char **argv) {
     if (do_profile) {
         std::vector<uint32_t> lcyc(AT_MODEL_NUM_LAYERS, 0u);
         dev.read_l1(0, AT_LAYER_CYCLES_ADDR, lcyc.data(), AT_MODEL_NUM_LAYERS * 4u);
-        static constexpr const char *kop_names[5] = {"LINEAR_FUSED", "NORM", "ROPE", "FLASH_ATTN", "GATED_ACT"};
+        static constexpr const char *kop_names[7] = {
+            "LINEAR_FUSED", "NORM", "ROPE", "FLASH_ATTN", "GATED_ACT", "IM2COL", "CONCAT_C"
+        };
         for (uint32_t l = 0u; l < AT_MODEL_NUM_LAYERS; ++l) {
             const uint32_t k = AT_MODEL_LAYERS[l].op_kind;
             std::printf("  step %2u [%-12s]: %8u cycles (%6.2f us @ 1.35 GHz)\n",
-                        l, k < 5u ? kop_names[k] : "?", lcyc[l], double(lcyc[l]) / 1350.0);
+                        l, k < 7u ? kop_names[k] : "?", lcyc[l], double(lcyc[l]) / 1350.0);
         }
     }
 

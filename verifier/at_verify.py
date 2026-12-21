@@ -331,9 +331,19 @@ def verify_schedule(
             if lyr.src1_l1_addr == 0 or lyr.src2_l1_addr == 0:
                 fail(4, "ATTN_MISSING_KV", f"Layer {lyr.name} FLASH_ATTN missing K/V L1 address")
             continue
-        if lyr.op_kind in ("NORM", "GATED_ACT"):
+        if lyr.op_kind in ("NORM", "GATED_ACT", "IM2COL", "CONCAT_C"):
             if lyr.op_kind == "GATED_ACT" and lyr.src1_l1_addr == 0:
                 fail(4, "GATED_MISSING_SRC1", f"Layer {lyr.name} GATED_ACT missing src1")
+            if lyr.op_kind == "IM2COL":
+                if lyr.im2col_kh <= 0 or lyr.im2col_kw <= 0 or lyr.im2col_sh <= 0 or lyr.im2col_sw <= 0:
+                    fail(4, "IM2COL_INVALID_PARAMS", f"Layer {lyr.name} invalid Im2Col kernel/stride")
+                if lyr.m_logical != lyr.im2col_h_out * lyr.im2col_w_out:
+                    fail(4, "IM2COL_OUT_ROWS", f"Layer {lyr.name} m_logical != h_out * w_out")
+                if lyr.n_logical != lyr.im2col_kh * lyr.im2col_kw * lyr.im2col_c_in:
+                    fail(4, "IM2COL_OUT_COLS", f"Layer {lyr.name} n_logical != kh * kw * c_in")
+            if lyr.op_kind == "CONCAT_C":
+                if lyr.src1_l1_addr == 0 or lyr.concat_c0 + lyr.concat_c1 != lyr.n_logical:
+                    fail(4, "CONCAT_INVALID_CHANNELS", f"Layer {lyr.name} invalid ConcatC channels")
             continue
 
         if lyr.k_padded < lyr.k_logical or lyr.k_padded % k_mult != 0:

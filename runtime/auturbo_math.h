@@ -246,3 +246,45 @@ static inline void at_gated_act_slice(const float *a, const float *b, float *out
         out[i] = y;
     }
 }
+
+// Family-4 Data Movement: NHWC Im2Col for one spatial output row `r = oy * w_out + ox`.
+// Exact uint32_t bit copy (zero FP ops), bit-identical across BRISC and host proxy.
+static inline void at_im2col_one_row(const uint32_t *in_u32, uint32_t *out_row,
+                                     uint32_t h_in, uint32_t w_in, uint32_t c_in,
+                                     uint32_t w_out, uint32_t kh, uint32_t kw,
+                                     uint32_t sh, uint32_t sw, uint32_t ph, uint32_t pw,
+                                     uint32_t r) {
+    const uint32_t oy = r / w_out;
+    const uint32_t ox = r - oy * w_out;
+    uint32_t dst_off = 0u;
+    for (uint32_t ky = 0u; ky < kh; ++ky) {
+        const int32_t iy = int32_t(oy * sh + ky) - int32_t(ph);
+        for (uint32_t kx = 0u; kx < kw; ++kx) {
+            const int32_t ix = int32_t(ox * sw + kx) - int32_t(pw);
+            if (iy < 0 || iy >= int32_t(h_in) || ix < 0 || ix >= int32_t(w_in)) {
+                for (uint32_t ci = 0u; ci < c_in; ++ci) {
+                    out_row[dst_off + ci] = 0u;
+                }
+            } else {
+                const uint32_t src_off = (uint32_t(iy) * w_in + uint32_t(ix)) * c_in;
+                for (uint32_t ci = 0u; ci < c_in; ++ci) {
+                    out_row[dst_off + ci] = in_u32[src_off + ci];
+                }
+            }
+            dst_off += c_in;
+        }
+    }
+}
+
+// Family-4 Data Movement: Channel concatenation [C0 | C1] for one spatial row `r`.
+static inline void at_concat_c_one_row(const uint32_t *a_u32, const uint32_t *b_u32, uint32_t *out_row,
+                                       uint32_t c0, uint32_t c1, uint32_t r) {
+    const uint32_t *ra = a_u32 + r * c0;
+    const uint32_t *rb = b_u32 + r * c1;
+    for (uint32_t i = 0u; i < c0; ++i) {
+        out_row[i] = ra[i];
+    }
+    for (uint32_t i = 0u; i < c1; ++i) {
+        out_row[c0 + i] = rb[i];
+    }
+}

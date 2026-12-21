@@ -134,6 +134,8 @@
 #define AT_KOP_ROPE            2u
 #define AT_KOP_FLASH_ATTN      3u
 #define AT_KOP_GATED_ACT       4u
+#define AT_KOP_IM2COL          5u
+#define AT_KOP_CONCAT_C        6u
 
 // Gated / binary elementwise modes for AT_KOP_GATED_ACT.
 #define AT_GATED_NONE          0u
