@@ -86,6 +86,8 @@ def allocate_ssa_scratch(
     max_strips_per_tile: int,
     num_steps: int,
     fpu_dyn_bytes: int = 0,
+    min_x_tiled_bytes: int = 0,
+    min_compact_bf16_bytes: int = 0,
 ) -> SsaScratchPlan:
     """Lifetime Interval Coloring allocator inside unified L1 data arena [scratch_base .. trisc0_base)."""
     lay = spec.l1_layout_defaults
@@ -94,11 +96,11 @@ def allocate_ssa_scratch(
     # Unified L1 data arena runs up to trisc0_base (1,272 KiB on Blackhole p150).
     limit = lay["trisc0_base"]
 
-    # Reserve dedicated STRIP_MM hardware unpack/pack buffers (capped at Blackhole SrcB 64-row tile chunk!).
+    # Reserve dedicated STRIP_MM hardware unpack/pack buffers (supports multi-group shared x_tiled for M>64!).
     m_chunk = min(64, max_m_padded)
     g8 = max(1, m_chunk // spec.compute.min_m_group_rows)
     k_tiles = max(4, max_k_padded // spec.compute.tile_dim)
-    xt_sz = align_up(k_tiles * g8 * 256, align)
+    xt_sz = align_up(max(k_tiles * g8 * 256, min_x_tiled_bytes), align)
     xt_addr = align_up(cursor, align)
     cursor = xt_addr + xt_sz
 
@@ -106,8 +108,8 @@ def allocate_ssa_scratch(
     so_addr = align_up(cursor, align)
     cursor = so_addr + so_sz
 
-    # Compact BF16 staging buffer (per 64-row chunk).
-    cb_sz = align_up(m_chunk * max_k_padded * 2, align)
+    # Compact BF16 staging buffer (used by multi-group / DRAM out_to_xtiled without clobbering x_tiled!).
+    cb_sz = align_up(max(m_chunk * max_k_padded * 2, min_compact_bf16_bytes), align)
     cb_addr = align_up(cursor, align)
     cursor = cb_addr + cb_sz
 

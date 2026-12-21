@@ -145,6 +145,9 @@ def estimate_linear_block2d_layer(
     has_bias: bool = False,
     hw_sfpu_act: bool = False,
     out_height_sharded: bool = False,
+    shared_pack: bool = False,
+    xt_cached: bool = False,
+    out_to_xtiled: bool = False,
 ) -> LayerCost:
     """Estimate critical-path cycles for 2D BLOCK_2D(M_G x N_G) or HEIGHT_SHARDED(P x 1) Linear."""
     n_strips = n_padded // spec.compute.tile_dim
@@ -156,7 +159,7 @@ def estimate_linear_block2d_layer(
     g8 = max(1, ((chunk_rows + 7) // 8))
     gu_mult = 2 if dual_dst_gu else 1
 
-    # 3-TRISC Tensix FPU MVMUL on local rows_per_tile (no cross-tile x_tiled barrier!).
+    # 3-TRISC Tensix FPU MVMUL on local rows_per_tile.
     mvmul_per_strip = max(1, k_tiles) * g8 * (14.0 * fidelity) * gu_mult + (320.0 if dual_dst_gu else 120.0)
     compute_cycles = chunks * (1800.0 + max_strips_per_tile * mvmul_per_strip)
 
@@ -167,24 +170,39 @@ def estimate_linear_block2d_layer(
         bytes_per_cycle = (spec.memory.dram_sustained_gbps * 1e9) / (spec.clock_ghz * 1e9)
         dram_cycles = (n_strips * strip_b) / bytes_per_cycle + 300.0
 
-    # Local 4-CPU on-tile parallel pack (BRISC + TRISC0/1/2): calibrated for single-tile L1 port contention (~1.8x eff).
-    eff_cores = 1.8 if rows_per_tile >= 4 else 1.0
-    pack_per_elem = 42.0 if has_pre_norm else 30.0
-    local_pack_cyc = (chunks * 1800.0 if rows_per_tile >= 4 else 0.0) + (rows_per_tile / eff_cores) * k_padded * pack_per_elem
+    noc_cycles = 0.0
+    if xt_cached:
+        pack_cyc = 0.0
+    elif shared_pack:
+        # All active tiles collaboratively pack M rows in 1 pass + 1 compact BF16 mcast (zero local L1 contention!).
+        r_per_t = max(1, (m_rows + active_tiles - 1) // active_tiles)
+        pack_per_elem = 26.0 if has_pre_norm else 18.0
+        pack_cyc = r_per_t * k_padded * pack_per_elem
+        nt_g = ((rows_per_tile + 7) // 8) * 8
+        noc_cycles += _sync_mcast_cycles(spec, active_tiles, m_groups * k_tiles * nt_g * 32)
+    else:
+        # Local 4-CPU on-tile parallel pack (BRISC + TRISC0/1/2): calibrated for single-tile L1 port contention (~1.8x eff).
+        eff_cores = 1.8 if rows_per_tile >= 4 else 1.0
+        pack_per_elem = 42.0 if has_pre_norm else 30.0
+        pack_cyc = (chunks * 1800.0 if rows_per_tile >= 4 else 0.0) + (rows_per_tile / eff_cores) * k_padded * pack_per_elem
 
     elems_per_tile = max_strips_per_tile * spec.compute.tile_dim * rows_per_tile
     passthrough = (not has_bias) and (not has_residual) and ((not has_activation) or hw_sfpu_act)
-    if passthrough:
-        ep_out = elems_per_tile * 3.0
+    if out_to_xtiled:
+        ep_out = elems_per_tile * (10.0 if passthrough else 24.0)
+        noc_cycles += _sync_mcast_cycles(spec, active_tiles, m_rows * n_padded * 2)
     else:
-        per_elem = 22.0 if (has_residual and not has_bias and not (has_activation and not hw_sfpu_act)) else 32.0
-        if has_activation and not hw_sfpu_act:
-            per_elem += 30.0
-        ep_out = elems_per_tile * per_elem
-    epilogue_cycles = local_pack_cyc + ep_out
+        if passthrough:
+            ep_out = elems_per_tile * 3.0
+        else:
+            per_elem = 22.0 if (has_residual and not has_bias and not (has_activation and not hw_sfpu_act)) else 32.0
+            if has_activation and not hw_sfpu_act:
+                per_elem += 30.0
+            ep_out = elems_per_tile * per_elem
+        if not out_height_sharded:
+            noc_cycles += _sync_mcast_cycles(spec, active_tiles, m_rows * n_padded * 4)
 
-    # Zero NoC & zero barrier when output stays HEIGHT_SHARDED; 1 gather+mcast when REPLICATED!
-    noc_cycles = 0.0 if out_height_sharded else _sync_mcast_cycles(spec, active_tiles, m_rows * n_padded * 4)
+    epilogue_cycles = pack_cyc + ep_out
     total_cycles = max(compute_cycles, dram_cycles) + epilogue_cycles + noc_cycles
     return LayerCost(
         compute_cycles=compute_cycles,

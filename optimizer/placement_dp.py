@@ -38,6 +38,7 @@ class StepPlacement:
     res_placement: str    # REPLICATED | HEIGHT_SHARDED
     out_placement: str    # REPLICATED | HEIGHT_SHARDED
     predicted_cycles: float
+    shared_pack: bool = False
 
 
 def _row_independent_op(st: Any) -> bool:
@@ -162,11 +163,16 @@ def solve_global_placements(
             base_s = (n_strips + active_tiles - 1) // active_tiles
             base_w = base_s * strip_b
             hw_sfpu_act = (st.bias_param is None) and (st.activation != "NONE")
-            xt_hit = (in_p == "REPLICATED") and (st.pre_norm == "NONE") and (st.input_tensor == sim_last_xt_tensor) and (m_log <= 64)
+            xt_hit = (
+                (in_p == "REPLICATED")
+                and (st.pre_norm == "NONE")
+                and (st.input_tensor == sim_last_xt_tensor)
+                and (m_log * k_pad * 2 <= 131072)
+            )
 
             candidates: List[Tuple[float, int, StepPlacement]] = []
 
-            # Candidate A: 1D WIDTH_SHARDED (only if input/res are REPLICATED; optimal for small M <= 32).
+            # Candidate A: 1D WIDTH_SHARDED (optimal for small M <= 32, or when M>64 doesn't fit multi-group x_tiled).
             if in_p == "REPLICATED" and res_p == "REPLICATED":
                 c_w = estimate_linear_layer(
                     spec=spec,
@@ -181,8 +187,8 @@ def solve_global_placements(
                     has_residual=(st.residual_tensor is not None),
                     has_pre_norm=(st.pre_norm != "NONE"),
                     dual_dst_gu=(st.weight_param2 is not None),
-                    xt_cached=xt_hit,
-                    out_to_xtiled=st.out_to_xtiled,
+                    xt_cached=(xt_hit and m_log <= 64),
+                    out_to_xtiled=(st.out_to_xtiled and m_log <= 64),
                     has_bias=(st.bias_param is not None),
                     hw_sfpu_act=hw_sfpu_act,
                 )
@@ -198,12 +204,12 @@ def solve_global_placements(
                         res_placement="REPLICATED",
                         out_placement="REPLICATED",
                         predicted_cycles=c_w.total_cycles,
+                        shared_pack=False,
                     ),
                 ))
 
-            # Candidate B: 2D BLOCK_2D(M_G, N_G) (only when input/res are REPLICATED, active_tiles >= 2, m_log >= 2, not out_to_xtiled).
-            if in_p == "REPLICATED" and res_p == "REPLICATED" and active_tiles >= 2 and m_log >= 2 and (not st.out_to_xtiled):
-                # Evaluate natural N_G divisors: full n_strips, half, quarter, ..., down to 1.
+            # Candidate B: 2D BLOCK_2D(M_G, N_G) — evaluates BOTH local pack and 120-tile shared parallel x_tiled pack!
+            if in_p == "REPLICATED" and res_p == "REPLICATED" and active_tiles >= 2 and m_log >= 2:
                 ng_set = set()
                 ng_cur = min(n_strips, active_tiles)
                 while ng_cur >= 1:
@@ -212,46 +218,98 @@ def solve_global_placements(
                         break
                     ng_cur = (ng_cur + 1) // 2 if ng_cur > 2 else 1
                 for ng in sorted(ng_set, reverse=True):
-                    mg = min(m_log, active_tiles // ng)
-                    if mg < 2:
+                    mg_max = min(m_log, active_tiles // ng)
+                    if mg_max < 2:
                         continue
                     s_per_t = (n_strips + ng - 1) // ng
                     extra_w = max(0, s_per_t * strip_b - base_w)
                     if extra_w > rem_extra_weight:
                         continue
-                    c_2d = estimate_linear_block2d_layer(
-                        spec=spec,
-                        m_rows=m_log,
-                        k_padded=k_pad,
-                        n_padded=n_pad,
-                        active_tiles=active_tiles,
-                        m_groups=mg,
-                        n_groups=ng,
-                        weight_format=l_fmt,
-                        fidelity=l_fid,
-                        l1_pinned=True,
-                        has_activation=(st.activation != "NONE"),
-                        has_residual=(st.residual_tensor is not None),
-                        has_pre_norm=(st.pre_norm != "NONE"),
-                        dual_dst_gu=(st.weight_param2 is not None),
-                        has_bias=(st.bias_param is not None),
-                        hw_sfpu_act=hw_sfpu_act,
-                        out_height_sharded=False,
-                    )
-                    candidates.append((
-                        c_2d.total_cycles,
-                        extra_w,
-                        StepPlacement(
-                            placement="BLOCK_2D",
-                            m_groups=mg,
-                            n_groups=ng,
-                            in_placement="REPLICATED",
-                            src1_placement="REPLICATED",
-                            res_placement="REPLICATED",
-                            out_placement="REPLICATED",
-                            predicted_cycles=c_2d.total_cycles,
-                        ),
-                    ))
+                    # Consider exact clean divisors of m_log (0 padding!) plus mg_max.
+                    mg_cands = {mg_max}
+                    for d_mg in (2, 4, 8):
+                        if 2 <= d_mg <= mg_max and (m_log % d_mg) == 0:
+                            mg_cands.add(d_mg)
+                    for mg in sorted(mg_cands):
+                        rows_g = (m_log + mg - 1) // mg
+                        nt_g = ((rows_g + 7) // 8) * 8
+                        xt_tot = mg * (k_pad // 16) * nt_g * 32
+                        # Local-pack BLOCK_2D (allowed when not out_to_xtiled).
+                        if not st.out_to_xtiled:
+                            c_2d = estimate_linear_block2d_layer(
+                                spec=spec,
+                                m_rows=m_log,
+                                k_padded=k_pad,
+                                n_padded=n_pad,
+                                active_tiles=active_tiles,
+                                m_groups=mg,
+                                n_groups=ng,
+                                weight_format=l_fmt,
+                                fidelity=l_fid,
+                                l1_pinned=True,
+                                has_activation=(st.activation != "NONE"),
+                                has_residual=(st.residual_tensor is not None),
+                                has_pre_norm=(st.pre_norm != "NONE"),
+                                dual_dst_gu=(st.weight_param2 is not None),
+                                has_bias=(st.bias_param is not None),
+                                hw_sfpu_act=hw_sfpu_act,
+                                out_height_sharded=False,
+                                shared_pack=False,
+                            )
+                            candidates.append((
+                                c_2d.total_cycles,
+                                extra_w,
+                                StepPlacement(
+                                    placement="BLOCK_2D",
+                                    m_groups=mg,
+                                    n_groups=ng,
+                                    in_placement="REPLICATED",
+                                    src1_placement="REPLICATED",
+                                    res_placement="REPLICATED",
+                                    out_placement="REPLICATED",
+                                    predicted_cycles=c_2d.total_cycles,
+                                    shared_pack=False,
+                                ),
+                            ))
+                        # Shared-pack BLOCK_2D: used for M > 64 (120-tile collaborative pack + native BF16 out_to_xtiled & xt_hit!).
+                        if m_log > 64 and rows_g <= 64 and xt_tot <= 131072:
+                            c_sp = estimate_linear_block2d_layer(
+                                spec=spec,
+                                m_rows=m_log,
+                                k_padded=k_pad,
+                                n_padded=n_pad,
+                                active_tiles=active_tiles,
+                                m_groups=mg,
+                                n_groups=ng,
+                                weight_format=l_fmt,
+                                fidelity=l_fid,
+                                l1_pinned=True,
+                                has_activation=(st.activation != "NONE"),
+                                has_residual=(st.residual_tensor is not None),
+                                has_pre_norm=(st.pre_norm != "NONE"),
+                                dual_dst_gu=(st.weight_param2 is not None),
+                                has_bias=(st.bias_param is not None),
+                                hw_sfpu_act=hw_sfpu_act,
+                                out_height_sharded=False,
+                                shared_pack=True,
+                                xt_cached=xt_hit,
+                                out_to_xtiled=st.out_to_xtiled,
+                            )
+                            candidates.append((
+                                c_sp.total_cycles,
+                                extra_w,
+                                StepPlacement(
+                                    placement="BLOCK_2D",
+                                    m_groups=mg,
+                                    n_groups=ng,
+                                    in_placement="REPLICATED",
+                                    src1_placement="REPLICATED",
+                                    res_placement="REPLICATED",
+                                    out_placement="REPLICATED",
+                                    predicted_cycles=c_sp.total_cycles,
+                                    shared_pack=True,
+                                ),
+                            ))
 
             # Candidate C: HEIGHT_SHARDED(active_tiles x 1) — consumes REPLICATED or HEIGHT_SHARDED,
             # and can emit HEIGHT_SHARDED (ZERO gather, ZERO barrier, ZERO mcast!) if hs_eligible_step[i]!
@@ -302,10 +360,10 @@ def solve_global_placements(
             tensor_place[st.output_tensor] = best_sp.out_placement
             for et in st.extra_output_tensors:
                 tensor_place[et] = best_sp.out_placement
-            if best_sp.placement == "WIDTH_SHARDED":
+            if best_sp.placement == "WIDTH_SHARDED" or best_sp.shared_pack:
                 if st.out_to_xtiled:
                     sim_last_xt_tensor = st.output_tensor
-                elif st.pre_norm == "NONE" and m_log <= 64:
+                elif st.pre_norm == "NONE" and (m_log <= 64 or best_sp.shared_pack):
                     sim_last_xt_tensor = st.input_tensor
                 else:
                     sim_last_xt_tensor = None
@@ -370,6 +428,8 @@ def solve_global_placements(
                 cyc = estimate_fpu_flash_attn_layer(
                     spec, m_log, st.num_q_heads, st.num_kv_heads, st.head_dim, active_tiles, st.causal
                 )
+                if st.out_to_xtiled:
+                    sim_last_xt_tensor = st.output_tensor
             else:
                 cyc = estimate_flash_attn_layer(spec, m_log, st.num_q_heads, st.head_dim, active_tiles)
             sp = StepPlacement("REPLICATED", 1, 1, "REPLICATED", "REPLICATED", "REPLICATED", "REPLICATED", cyc)

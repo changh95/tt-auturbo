@@ -117,6 +117,7 @@ def pack_weights_ttimg(
 ) -> str:
     """Pack folded weights, biases, and precomputed RoPE tables into binary `.ttimg` v2."""
     payload = bytearray()
+    emitted_aux_addrs = set()
     for lyr in schedule.layers:
         b_bytes = b""
         aux_bytes = b""
@@ -153,7 +154,9 @@ def pack_weights_ttimg(
                     for s in range(n_strips)
                 ]
         elif lyr.op_kind == "ROPE":
-            aux_bytes = _precompute_rope_table(lyr.m_logical, lyr.head_dim, lyr.rope_theta)
+            if lyr.aux_l1_addr not in emitted_aux_addrs:
+                aux_bytes = _precompute_rope_table(lyr.m_logical, lyr.head_dim, lyr.rope_theta)
+                emitted_aux_addrs.add(lyr.aux_l1_addr)
 
         payload += struct.pack(
             "<IIIIII",
@@ -206,6 +209,7 @@ def generate_schedule_header(
     x_tiled_bytes = scratch_map["scratch_x_tiled"].size
     strip_out_addr = scratch_map["scratch_strip_out"].addr
     compact_bf16_addr = scratch_map["scratch_compact_bf16"].addr
+    compact_bf16_bytes = scratch_map["scratch_compact_bf16"].size
     fpu_dyn_reg = scratch_map.get("scratch_fpu_dyn")
     fpu_dyn_addr = fpu_dyn_reg.addr if fpu_dyn_reg is not None else 0
     fpu_dyn_bytes = fpu_dyn_reg.size if fpu_dyn_reg is not None else 0
@@ -288,6 +292,8 @@ def generate_schedule_header(
         "    uint32_t res_hs;",
         "    uint32_t out_hs;",
         "    uint32_t dram_row;",
+        "    uint32_t shared_pack;",
+        "    uint32_t next_m_groups;",
         "};",
         "",
         "struct AtTileShard {",
@@ -319,6 +325,7 @@ def generate_schedule_header(
         f"static constexpr uint32_t AT_MODEL_X_TILED_BYTES = {x_tiled_bytes}u;",
         f"static constexpr uint32_t AT_MODEL_STRIP_OUT_ADDR = 0x{strip_out_addr:08x}u;",
         f"static constexpr uint32_t AT_MODEL_COMPACT_BF16_ADDR = 0x{compact_bf16_addr:08x}u;",
+        f"static constexpr uint32_t AT_MODEL_COMPACT_BF16_BYTES = {compact_bf16_bytes}u;",
         f"static constexpr uint32_t AT_MODEL_FPU_DYN_ADDR = 0x{fpu_dyn_addr:08x}u;",
         f"static constexpr uint32_t AT_MODEL_FPU_DYN_BYTES = {fpu_dyn_bytes}u;",
         "",
@@ -376,7 +383,8 @@ def generate_schedule_header(
             f"{1 if lyr.src1_placement == 'HEIGHT_SHARDED' else 0}u, "
             f"{1 if lyr.res_placement == 'HEIGHT_SHARDED' else 0}u, "
             f"{1 if lyr.out_placement == 'HEIGHT_SHARDED' else 0}u, "
-            f"{dram_row_map.get(lyr.step_idx, 0xFFFFFFFF)}u}},"
+            f"{dram_row_map.get(lyr.step_idx, 0xFFFFFFFF)}u, "
+            f"{1 if lyr.shared_pack else 0}u, {max(1, lyr.next_m_groups)}u}},"
         )
     lines.append("};")
     lines.append("")
@@ -618,6 +626,11 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
             float *out_v = l1_f32(lyr.output_l1_addr);
             const float *res_v = lyr.residual_l1_addr ? l1_f32(lyr.residual_l1_addr) : nullptr;
             const uint32_t kt = lyr.k_padded / 16u;
+            const uint32_t t_per_row = (lyr.m_logical > 0u) ? (AT_MODEL_ACTIVE_TILES / lyr.m_logical) : 0u;
+            const bool use_2d_rmsn = (lyr.pre_norm == AT_NORM_RMSNORM) && (lyr.m_groups == 1u) &&
+                                     (lyr.m_logical <= 64u) && (lyr.k_logical > 512u) &&
+                                     ((lyr.k_logical & 15u) == 0u) && (t_per_row >= 2u) &&
+                                     (kt >= t_per_row) && (((kt + t_per_row - 1u) / t_per_row) * 16u <= 512u);
             std::vector<uint16_t> x_bf16(lyr.m_logical * lyr.k_padded, 0u);
             for (uint32_t r = 0u; r < lyr.m_logical; ++r) {
                 const float *src = in_v + r * lyr.k_logical;
@@ -625,7 +638,11 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
                 if (lyr.pre_norm == AT_NORM_LAYERNORM) {
                     at_layernorm_pack_bf16(src, dst_b, lyr.k_logical, lyr.norm_eps);
                 } else if (lyr.pre_norm == AT_NORM_RMSNORM) {
-                    at_rmsnorm_pack_bf16(src, dst_b, lyr.k_logical, lyr.norm_eps);
+                    if (use_2d_rmsn) {
+                        at_rmsnorm_pack_bf16_chunked(src, dst_b, lyr.k_logical, kt, t_per_row, lyr.norm_eps);
+                    } else {
+                        at_rmsnorm_pack_bf16(src, dst_b, lyr.k_logical, lyr.norm_eps);
+                    }
                 } else {
                     for (uint32_t k = 0u; k < lyr.k_logical; ++k) {
                         dst_b[k] = at_pack_bf16(src[k]);
@@ -715,10 +732,18 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
         } else if (lyr.op_kind == AT_KOP_ROPE) {
             const float *in_v = l1_f32(lyr.input_l1_addr);
             const float *cs = l1_f32(lyr.aux_l1_addr);
-            float *out_v = l1_f32(lyr.output_l1_addr);
+            float *out_v = l1_f32(lyr.out_l1_addrs[0]);
             for (uint32_t h = 0u; h < lyr.num_q_heads; ++h) {
-                at_rope_head(in_v, out_v, lyr.n_logical, h * lyr.head_dim, cs,
+                at_rope_head(in_v, out_v, lyr.out_n_logical[0], h * lyr.head_dim, cs,
                              lyr.m_logical, lyr.num_q_heads, lyr.head_dim, h);
+            }
+            if (lyr.out_count > 1u) {
+                const float *in1_v = l1_f32(lyr.src1_l1_addr);
+                float *out1_v = l1_f32(lyr.out_l1_addrs[1]);
+                for (uint32_t h = 0u; h < lyr.num_kv_heads; ++h) {
+                    at_rope_head(in1_v, out1_v, lyr.out_n_logical[1], h * lyr.head_dim, cs,
+                                 lyr.m_logical, lyr.num_kv_heads, lyr.head_dim, h);
+                }
             }
         } else if (lyr.op_kind == AT_KOP_FLASH_ATTN) {
             const float *Q = l1_f32(lyr.input_l1_addr);
@@ -1157,7 +1182,7 @@ int main(int argc, char **argv) {
         for (uint32_t l = 0u; l < nprof; ++l) {
             const uint32_t k = AT_MODEL_LAYERS[l].op_kind;
             if (k < 8u) { by_kind[k] += lcyc[l]; cnt_kind[k] += 1u; }
-            if (nprof <= 20u) {
+            if (nprof <= 32u) {
                 std::printf("  step %2u [%-12s]: %8u cycles (%6.2f us @ 1.35 GHz)\n",
                             l, k < 8u ? kop_names[k] : "?", lcyc[l], double(lcyc[l]) / 1350.0);
             }

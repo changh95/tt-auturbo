@@ -463,6 +463,28 @@ extern "C" [[gnu::optimize("Os")]] void trisc_main() {
                                           k_log, k_pad, nt, r0, r1);
                 FENCE_L1();
             }
+        } else if (cmd == AT_TRISC_CMD_PACK_ROW) {
+            // Parallel 1-row [Pre-Norm] + BF16 pack into contiguous staging buffer (used when a tile owns 2..4 rows!).
+            const float *row_in = (const float *)args[0];
+            uint16_t *row_buf = (uint16_t *)args[1];
+            const uint32_t k_log = args[2] & 0xFFFFu;
+            const uint32_t k_pad = args[2] >> 16;
+            const uint32_t pre_norm = args[3];
+            const float norm_eps = q4_float(PHYS_RD32(AT_MM_DESC_ADDR + 0u));
+            if (pre_norm == AT_NORM_LAYERNORM) {
+                at_layernorm_pack_bf16(row_in, row_buf, k_log, norm_eps);
+            } else if (pre_norm == AT_NORM_RMSNORM) {
+                at_rmsnorm_pack_bf16(row_in, row_buf, k_log, norm_eps);
+            } else if ((k_log & 1u) == 0u && ((uintptr_t(row_buf) & 3u) == 0u)) {
+                auto *dst32 = reinterpret_cast<uint32_t *>(row_buf);
+                for (uint32_t k = 0u; k < k_log; k += 2u) {
+                    dst32[k >> 1] = uint32_t(at_pack_bf16(row_in[k])) | (uint32_t(at_pack_bf16(row_in[k + 1u])) << 16);
+                }
+            } else {
+                for (uint32_t k = 0u; k < k_log; ++k) row_buf[k] = at_pack_bf16(row_in[k]);
+            }
+            for (uint32_t k = k_log; k < k_pad; ++k) row_buf[k] = 0u;
+            FENCE_L1();
         }
         FENCE();
         box.done = seq;

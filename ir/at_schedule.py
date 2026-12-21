@@ -177,6 +177,9 @@ class FusedLayerPlan:
     # Phase 3: General programmable 32-lane Hardware SFPU DAG (replaces hardcoded activation/GLU patterns!).
     sfpu_dag: Optional[Dict[str, Any]] = None
     sfpu_dual_dst: bool = False
+    # Opt-1/2: Shared 120-tile parallel x_tiled pack for BLOCK_2D + multi-group native BF16 out_to_xtiled!
+    shared_pack: bool = False
+    next_m_groups: int = 1
 
 
 @dataclass

@@ -138,7 +138,39 @@ AT_STACK_HELPER void at_rmsnorm_pack_bf16(const float *in, uint16_t *out_bf16, u
     for (uint32_t i = 0u; i < k; ++i) sq_sum = q4_fma(in[i], in[i], sq_sum);
     const float inv_k = q4_recip(float(k));
     const float rstd = q4_rsqrt(q4_add(q4_mul(sq_sum, inv_k), eps));
-    for (uint32_t i = 0u; i < k; ++i) {
+    if ((k & 1u) == 0u && ((uintptr_t(out_bf16) & 3u) == 0u)) {
+        auto *out32 = reinterpret_cast<uint32_t *>(out_bf16);
+        for (uint32_t i = 0u; i < k; i += 2u) {
+            const uint32_t b0 = at_pack_bf16(q4_mul(in[i], rstd));
+            const uint32_t b1 = at_pack_bf16(q4_mul(in[i + 1u], rstd));
+            out32[i >> 1] = b0 | (b1 << 16);
+        }
+    } else {
+        for (uint32_t i = 0u; i < k; ++i) {
+            out_bf16[i] = at_pack_bf16(q4_mul(in[i], rstd));
+        }
+    }
+}
+
+// Bit-exact chunked RMSNorm matching BRISC's 2D (row, k_chunk) parallel RMSNorm across t_per_row tiles!
+static inline void at_rmsnorm_pack_bf16_chunked(const float *in, uint16_t *out_bf16, uint32_t k_logical,
+                                                uint32_t k_tiles, uint32_t t_per_row, float eps) {
+    float sq_sum = 0.0f;
+    for (uint32_t c = 0u; c < t_per_row; ++c) {
+        const uint32_t kt0 = (c * k_tiles) / t_per_row;
+        const uint32_t kt1 = ((c + 1u) * k_tiles) / t_per_row;
+        const uint32_t e0 = kt0 * 16u;
+        const uint32_t e1 = (kt1 * 16u < k_logical) ? (kt1 * 16u) : k_logical;
+        float part = 0.0f;
+        for (uint32_t i = e0; i < e1; ++i) {
+            const float v = in[i];
+            part = q4_fma(v, v, part);
+        }
+        sq_sum = q4_add(sq_sum, part);
+    }
+    const float inv_k = q4_recip(float(k_logical));
+    const float rstd = q4_rsqrt(q4_add(q4_mul(sq_sum, inv_k), eps));
+    for (uint32_t i = 0u; i < k_logical; ++i) {
         out_bf16[i] = at_pack_bf16(q4_mul(in[i], rstd));
     }
 }
@@ -541,19 +573,25 @@ static inline void at_concat_c_one_row(const uint32_t *a_u32, const uint32_t *b_
 // Output layout matches Blackhole BF16 strip: dst_face[k * 16 + n] = bf16(src[n * row_stride + k]).
 static inline void at_pack_bf16_srca_face_t(const float *src, uint32_t row_stride, uint16_t *dst_face,
                                             uint32_t valid_n, uint32_t valid_k) {
+    auto *d32 = reinterpret_cast<uint32_t *>(dst_face);
+    const bool aligned = ((uintptr_t(dst_face) & 3u) == 0u);
     for (uint32_t k = 0u; k < 16u; ++k) {
-        uint16_t *dr = dst_face + k * 16u;
         if (k < valid_k) {
-            for (uint32_t n = 0u; n < valid_n; ++n) {
-                dr[n] = at_pack_bf16(src[n * row_stride + k]);
-            }
-            for (uint32_t n = valid_n; n < 16u; ++n) {
-                dr[n] = 0u;
+            if (aligned && (valid_n == 16u)) {
+                uint32_t *dr32 = d32 + k * 8u;
+                for (uint32_t w = 0u; w < 8u; ++w) {
+                    const uint32_t b0 = at_pack_bf16(src[(w * 2u) * row_stride + k]);
+                    const uint32_t b1 = at_pack_bf16(src[(w * 2u + 1u) * row_stride + k]);
+                    dr32[w] = b0 | (b1 << 16);
+                }
+            } else {
+                uint16_t *dr = dst_face + k * 16u;
+                for (uint32_t n = 0u; n < valid_n; ++n) dr[n] = at_pack_bf16(src[n * row_stride + k]);
+                for (uint32_t n = valid_n; n < 16u; ++n) dr[n] = 0u;
             }
         } else {
-            for (uint32_t n = 0u; n < 16u; ++n) {
-                dr[n] = 0u;
-            }
+            uint32_t *dr32 = d32 + k * 8u;
+            for (uint32_t w = 0u; w < 8u; ++w) dr32[w] = 0u;
         }
     }
 }
