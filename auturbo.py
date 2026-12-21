@@ -38,7 +38,7 @@ def cmd_compile_graph(
     weight_format: str | None = None,
     fidelity: int | None = None,
     max_tiles: int | None = None,
-    verify_antt: bool = True,
+    verify_antt: bool = False,
     max_pin_bytes_per_tile: int | None = None,
 ) -> dict:
     spec = get_target(target_id)
@@ -60,7 +60,7 @@ def cmd_compile_graph(
     if not verdict.accepted:
         raise SystemExit(1)
 
-    if verify_antt and antt_available():
+    if (verify_antt or os.environ.get("AUTURBO_VERIFY_ANTT") == "1") and antt_available():
         cert_file = out_dir / f"{graph.model_name}.cert.antt"
         cres = verify_schedule_with_antt(sched, spec, kernel="both", save_cert_to=cert_file)
         if not cres.accepted:

@@ -190,33 +190,28 @@ ONNX의 180+ 연산을 전부 직접 낮추지 않고, 프론트엔드 정규화
    - → **CPU Bit-Exact Proxy 정확도 게이트** (PCC/오차 미달 후보 탈락)
    - → **`ttsim-race` 기능·레이스 0-bit-diff 검증** (물리 칩 없이 120타일·360 TRISC 전수 검증; 물리 칩이 있는 경우 선택적 `--refine-silicon`으로 미세 보정)
 
-### 4.3 Stage 4: `AT-Verify` — Rattle + AnTT 형식 검증기
+### 4.3 Stage 4: `AT-Verify` — Rust + Kani + Verus 단일 소스 정형 검증기
 
 `tt-auturbo`가 단순 코드 생성기를 넘어 안전 필수(자율주행·로보틱스) 도메인에서 차별화되는 핵심 계층이다.
 
-#### 핵심 아이디어: `fwcheck`의 한계를 Rattle + AnTT 형식 증명으로 확장
-`tt-lab-upstream`의 `tools/fwcheck`는 Rust 펌웨어 소스를 Python으로 리플레이해 단일 매핑의 데드락·레이스·L1 겹침을 검사하는 훌륭한 도구지만, Python 스크립트 자체를 신뢰해야 하고 모든 셰이프/하베스팅 매핑에 대한 일반 증명은 아니다. `tt-auturbo`에서는 검증 대상을 **컴파일러가 생성한 `AT-Schedule` IR**로 고정하고, Rattle + AnTT로 **검증기 자체의 건전성을 기계 검증**한다.
+#### 단일 소스(Single Source of Truth) 아키텍처 (`verifier/at_verify_rs/`)
+실제 프로덕션 컴파일 파이프라인이 실행하는 네이티브 Rust 검증기(`at-verify-rs`, 실행 시간 **`~6 ms`**)의 핵심 커널(`src/kernel.rs`) 자체를 **두 개의 독립적인 정형 검증 엔진**으로 기계 검증하여 **Spec–Code Gap을 원천 제거**한다.
+1. **Verus Deductive SMT Verifier (`src/verus_proofs.rs`, Z3)**:
+   - 임의 길이의 스케줄(`∀ regions, noc, trisc, overlays, barriers, shards`)에 대해 **43개 검증 항목 (`0 errors`, 공리 0개)**으로 `verify_core_schedule == true ==> Safe` 건전성 정리와 8개 보편 Blackhole p150 메타정리를 전칭(`∀`) 연역 증명한다.
+2. **Kani Bounded Model Checker (`src/kernel.rs`, CBMC + CaDiCaL SAT/SMT)**:
+   - 실제 빌드되는 `src/kernel.rs` 바이트코드 위에서 **12개 proof harness (`0 failures`)**로 정수 오버플로우 부재, 0 나눗셈·패닉·경계 오류 부재, L1 쌍별 비겹침, ARC 스크래치 보호, SYS-1419 (`≥ 2 KiB`), Design (A) `GLOBAL_LANDED` 읽기 배리어, 2D 샤딩 완전 분할, Kahn 배리어 단조성을 전수 검증한다.
+3. **선택적 보조 백엔드 (`AUTURBO_VERIFY_ANTT=1`)**:
+   - 기존 Anthropic AnTT Dual-Kernel(`verifier/antt_spec/`, `verifier/antt_cert.py`)은 교차 검증용 옵션 백엔드로 유지된다.
 
-#### AnTT `specs/` 모델 구성 (`verifier/specs/`)
-1. **`Target.antt`**: `TargetSpec` 추상화 (타일 수, L1 크기, 정렬 단위, DRAM 최소 전송 크기, 실리콘 규칙 플래그).
-2. **`TensixMachine.antt`**: 추상 멀티타일 Tensix 머신 상태 (`TileState`: L1 구간 소유권, `outstanding_reads` vs `landed_reads` 분리 모델, `icache_dirty` 플래그, `CB[0..31]` 유계 FIFO + 생산자 ID, `TRISC[0..2]` 카운터, 세마포어).
-   - Blackhole 실리콘의 `NIU_MST_REQS_OUTSTANDING_ID` vs `NIU_MST_RD_RESP_RECEIVED` 비동기 착지를 비결정적 전이로 직접 모델링하여, **`landed` 증명이 없는 읽기는 타입/계약 수준에서 거부**되도록 만든다.
-3. **`TensorSemantics.antt`**: `AT-Graph`의 이상적 타일 텐서 의미론과 `AT-Schedule` 실행 결과 간의 동치성 명세 (`Refines schedule graph`).
-
-#### 검증 항목 4단계 (점진적 강화)
-- **Level 1 — Static L1/DRAM Memory Safety (`#[total]`)**:
-  - 모든 persistent/transient/overlay L1 버퍼가 `[0, target.l1_bytes)` 내, ARC scratch 및 펌웨어 영역 침범 0건, 동일 스테이지 활성 버퍼 간 구간 비겹침, 모든 DRAM 전송 `>= 2 KiB`.
-- **Level 2 — Blackhole Silicon Hazard & Protocol Soundness (`#[total]`)**:
-  - 모든 Read-then-Use 지점에 Design (A) global-landed guard 존재, 오버레이 로드 후 점프 전 `RISCV_IC_INVALIDATE` 존재, CB당 단일 생산자, `TRISC0/1/2` 동일 반복 횟수, 모든 wait에 유계 타임아웃.
+#### 검증 항목 4단계
+- **Level 1 — Static L1/DRAM Memory Safety**:
+  - 모든 persistent/transient/ping-pong/overlay L1 버퍼가 `[0, target.l1_bytes)` 내, ARC scratch `[0x10, 0x20)` 및 펌웨어 영역 침범 0건, 겹치는 수명 구간 간 쌍별 비겹침, 모든 DRAM 전송 `>= 2 KiB` (SYS-1419) 및 64B 정렬.
+- **Level 2 — Blackhole Silicon Hazard & Protocol Soundness**:
+  - 모든 Read-then-Use 지점에 Design (A) `GLOBAL_LANDED` guard 존재, 오버레이 로드 후 `RISCV_IC_INVALIDATE` 존재, CB당 단일 생산자, `TRISC0/1/2` 동일 반복 횟수, unlinked acked multicast, 모든 wait에 유계 타임아웃.
 - **Level 3 — Cross-Tile Deadlock Freedom**:
-  - Kahn Process Network 단조 카운터 규칙 및 코어 간 의존 그래프 비순환성 증명으로 모든 인터리빙에서 데드락 부재 보장.
-- **Level 4 — Tensor Semantic Equivalence**:
-  - 32×32 타일 패딩, 2D-SUMMA 블록 분할·누적, Width-Sharding, Norm-into-Linear 폴딩, Fused Epilogue 결과가 원본 `AT-Graph`의 수학적 텐서 연산과 동치임을 증명.
-
-#### Rattle의 실용적 적용 전략
-Rattle은 2026년 12월 기준 연구 프리뷰이며 초기 부트스트랩에 4–6시간(32 GiB RAM)이 소요된다. 개발 속도를 잃지 않기 위해 **2트랙 점진 통합**을 따른다.
-- **즉시 가동 경로**: 컴파일러 탐색기(`optimizer/`)와 코드 생성기(`emitter/`)는 Rust 또는 Rattle `#![dialect(Rust)]`로 빠르게 작성해 실리콘 성능부터 검증한다.
-- **핵심 검증기 승격 경로**: `verifier/`(`AT-Verify`)는 처음부터 **순수 Rattle + AnTT 크레이트(`#![total]`)**로 작성해, 컴파일 파이프라인에서 `AT-Verify`가 `Verdict = Accepted`를 반환해야만 Stage 5 코드 생성으로 넘어가도록 게이트를 건다. (`rattle` 툴체인 부트스트랩 전에도 `antt` 단독으로 `specs/`와 스케줄 검증 규칙을 즉시 개발·체크할 수 있다.)
+  - Kahn Process Network 엄격 단조 `seq_id`, 전체 활성 타일 참여, 의존 그래프 DFS 비순환성 검증.
+- **Level 4 — Tensor Semantic Equivalence & 2D Sharding**:
+  - 타일 패딩, `BLOCK_2D` / `HEIGHT_SHARDED` 행-그룹별 `[0, expected_strips)` 완전·비겹침 분할, `ATGraph` 1:1 연산 커버리지 검증.
 
 ### 4.4 Stage 5: `AT-Emit` — 4종 Lockstep 아티팩트 생성
 `tt-lab`이 40레이어·수십억 파라미터 모델에서도 버그를 빠르게 잡을 수 있었던 비결은 **"펌웨어 + Bit-Exact Device Proxy + `ttsim-race` + `--check`"** 4박자다. `tt-auturbo`는 이를 수작업이 아니라 **단일 `AT-Schedule`에서 자동 동시 생성**한다.

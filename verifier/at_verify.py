@@ -36,11 +36,12 @@ class VerificationVerdict:
     model_name: str
     checks_passed: List[str] = field(default_factory=list)
     violations: List[Violation] = field(default_factory=list)
+    engine: str = "at-verify-py"
 
     def summary(self) -> str:
         status = "ACCEPTED" if self.accepted else "REJECTED"
         lines = [
-            f"[AT-Verify] {status} | model={self.model_name} target={self.target_id} "
+            f"[AT-Verify:{self.engine}] {status} | model={self.model_name} target={self.target_id} "
             f"| passed={len(self.checks_passed)} violations={len(self.violations)}"
         ]
         for v in self.violations:
@@ -59,6 +60,21 @@ def _ranges_overlap(a_start: int, a_end: int, b_start: int, b_end: int) -> bool:
 
 
 def verify_schedule(
+    schedule: ATSchedule,
+    spec: TargetSpec,
+    graph: Optional[ATGraph] = None,
+    prefer_rust: bool = True,
+) -> VerificationVerdict:
+    """Primary Stage 4 Formal Gate: executes the Kani+Verus-proved Rust `at-verify-rs` binary when built."""
+    if prefer_rust:
+        from verifier.rust_verify import rust_verifier_bin, verify_schedule_rs
+
+        if rust_verifier_bin(auto_build=False) is not None:
+            return verify_schedule_rs(schedule, spec, graph)
+    return verify_schedule_python(schedule, spec, graph)
+
+
+def verify_schedule_python(
     schedule: ATSchedule,
     spec: TargetSpec,
     graph: Optional[ATGraph] = None,

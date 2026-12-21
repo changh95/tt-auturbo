@@ -158,7 +158,7 @@ def autotune_offline(
         cdir = out_root / cand.tag
         cdir.mkdir(parents=True, exist_ok=True)
         cand.schedule.save(cdir / f"{cand.schedule.model_name}.atschedule.json")
-        if antt_available():
+        if os.environ.get("AUTURBO_VERIFY_ANTT") == "1" and antt_available():
             cert_file = cdir / f"{cand.schedule.model_name}.cert.antt"
             cres = verify_schedule_with_antt(cand.schedule, spec, kernel="both", save_cert_to=cert_file)
             if not cres.accepted:
