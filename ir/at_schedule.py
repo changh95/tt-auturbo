@@ -1,0 +1,181 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Stage 3 -> 4 -> 5 Interface: AT-Schedule Low-Level Execution IR.
+
+Captures every resource allocation, memory interval, NoC transfer, read-landing
+barrier, CB/TRISC synchronization invariant, overlay icache invalidation, and
+per-layer kernel plan produced by AT-Turbo and formally checked by AT-Verify
+before AT-Emit generates firmware, proxy, weights, and host runtime.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+
+@dataclass
+class L1Region:
+    name: str
+    addr: int
+    size: int
+    lifetime_start: int  # step index inclusive (-1 = persistent across all steps)
+    lifetime_end: int    # step index inclusive (-1 = persistent across all steps)
+    kind: str            # firmware | config | ctrl | fail_slots | scratch | handoff | pinned_weight | trisc | overlay
+    owner: str = "BRISC" # BRISC | NCRISC | TRISC0 | TRISC1 | TRISC2 | SHARED
+
+    @property
+    def end(self) -> int:
+        return self.addr + self.size
+
+    @property
+    def persistent(self) -> bool:
+        return self.lifetime_start < 0 or self.lifetime_end < 0
+
+
+@dataclass
+class NoCTransfer:
+    transfer_id: str
+    step_idx: int
+    direction: str       # READ | WRITE | MCAST
+    noc_id: int          # 0 (read) or 1 (write)
+    src_space: str       # DRAM | L1
+    dst_space: str       # DRAM | L1
+    addr: int
+    size_bytes: int
+    guard_kind: str      # NONE | OUTSTANDING_ID | GLOBAL_LANDED | WR_ACK
+    linked_mcast: bool = False
+    acked_mcast: bool = True
+    bounded_wait: bool = True
+    used_after: bool = True
+
+
+@dataclass
+class TriscDispatch:
+    step_idx: int
+    kernel_kind: str     # STRIP_MM | SUMMA_MM | VEC_WORK
+    trisc0_trips: int
+    trisc1_trips: int
+    trisc2_trips: int
+    cb_producers: Dict[str, str] = field(default_factory=dict)  # cb_name -> single producer RISC
+    bounded_wait: bool = True
+
+
+@dataclass
+class OverlayLoad:
+    step_idx: int
+    slot_addr: int
+    size_bytes: int
+    emits_icache_invalidate: bool
+
+
+@dataclass
+class SyncBarrier:
+    barrier_id: str
+    step_idx: int
+    seq_id: int
+    participating_tiles: List[int]
+    depends_on_barriers: List[str] = field(default_factory=list)
+    bounded_wait: bool = True
+
+
+@dataclass
+class TileShard:
+    tile_idx: int
+    strip_start: int     # in 16-row strips
+    strip_count: int
+    n_start: int         # logical output channel start
+    n_count: int         # logical output channels covered (padded)
+    pin_l1_addr: int     # L1 address of pinned weights (0 if DRAM-streamed)
+    pin_l1_bytes: int
+    dram_channel: int
+    dram_offset: int
+    dram_bytes: int
+
+
+@dataclass
+class FusedLayerPlan:
+    step_idx: int
+    name: str
+    source_op_ids: List[str]
+    kernel_template: str  # L1_PINNED_STRIP_GEMM | DRAM_STREAMED_STRIP_GEMM | WIDTH_SHARDED_GEMV
+    input_tensor: str
+    output_tensor: str
+    residual_tensor: Optional[str]
+    m_logical: int
+    m_padded: int
+    k_logical: int
+    k_padded: int
+    n_logical: int
+    n_padded: int
+    weight_param: str
+    bias_param: Optional[str]
+    weight_format: str    # BF16 | BFP8 | BFP4
+    fidelity: int         # 1 | 2 | 3 | 4
+    pre_norm: str         # NONE | LAYERNORM | RMSNORM
+    norm_eps: float
+    activation: str       # NONE | GELU | SILU | RELU
+    l1_pinned: bool
+    input_l1_addr: int
+    output_l1_addr: int
+    residual_l1_addr: int
+    save_residual_l1_addr: int
+    bias_l1_addr: int
+    bias_l1_bytes: int
+    shards: List[TileShard]
+    predicted_cycles: float
+
+
+@dataclass
+class ATSchedule:
+    model_name: str
+    target_id: str
+    batch_size: int
+    active_tiles: int
+    input_tensor: str
+    output_tensor: str
+    input_logical_shape: List[int]
+    output_logical_shape: List[int]
+    l1_regions: List[L1Region]
+    layers: List[FusedLayerPlan]
+    noc_transfers: List[NoCTransfer]
+    trisc_dispatches: List[TriscDispatch]
+    overlay_loads: List[OverlayLoad]
+    barriers: List[SyncBarrier]
+    summary: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "ATSchedule":
+        layers = []
+        for lyr in d["layers"]:
+            ld = dict(lyr)
+            ld["shards"] = [TileShard(**s) for s in lyr["shards"]]
+            layers.append(FusedLayerPlan(**ld))
+        return cls(
+            model_name=d["model_name"],
+            target_id=d["target_id"],
+            batch_size=int(d["batch_size"]),
+            active_tiles=int(d["active_tiles"]),
+            input_tensor=d["input_tensor"],
+            output_tensor=d["output_tensor"],
+            input_logical_shape=list(d["input_logical_shape"]),
+            output_logical_shape=list(d["output_logical_shape"]),
+            l1_regions=[L1Region(**r) for r in d["l1_regions"]],
+            layers=layers,
+            noc_transfers=[NoCTransfer(**t) for t in d["noc_transfers"]],
+            trisc_dispatches=[TriscDispatch(**td) for td in d["trisc_dispatches"]],
+            overlay_loads=[OverlayLoad(**o) for o in d["overlay_loads"]],
+            barriers=[SyncBarrier(**b) for b in d["barriers"]],
+            summary=dict(d.get("summary", {})),
+        )
+
+    def save(self, path: Path) -> None:
+        path.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: Path) -> "ATSchedule":
+        return cls.from_dict(json.loads(path.read_text(encoding="utf-8")))

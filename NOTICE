@@ -1,0 +1,7 @@
+tt-auturbo
+Copyright 2026
+
+Third-party components (Apache License 2.0):
+- runtime/third_party/{ckernel_ops.h,ioctl.h,mmio_fence.h,fw.h,tensix.h,simd.h,constants.h,tt_matvec.h,tt_matvec.cpp,q4_math.h,q4_math_host.cpp}
+- tools/{sfpu.py,check_reads.py,check_stack.py,check_tp.py,fwdeps.py}
+Adapted from Tenstorrent USA, Inc. tt-lab / tt-lab-pi05 (SPDX-License-Identifier: Apache-2.0).

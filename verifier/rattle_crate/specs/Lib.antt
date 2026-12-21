@@ -1,0 +1,118 @@
+-- Formal specification of AT-Verify for Tenstorrent accelerators (TargetSpec-parameterized,
+-- instantiated for Blackhole p150b) in AnTT (Cartesian cubical type theory).
+--
+-- Covers:
+--   1. TargetSpec & Static L1/DRAM Memory Safety (bounds, alignment, ARC scratch, non-overlap, SYS-1419)
+--   2. Blackhole Silicon Hazard Soundness (Design A GLOBAL_LANDED NoC read guard, overlay icache inv,
+--      TRISC0/1/2 equal loop trips, single CB producer, bounded waits)
+--   3. Kahn Monotonic Cross-Tile Barrier Ordering (deadlock freedom)
+--   4. Width-Sharding Partition Completeness (32x32 / 16-row strip coverage of padded N)
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, not, refl, true,
+    ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌>◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?
+
+-- Hardware-agnostic target specification record (instantiated for Blackhole p150b:
+-- usable_tiles = 120, l1_bytes = 1572864, l1_align = 16, arc_lo = 16, arc_hi = 32,
+-- dram_min_req = 2048, require_global_landed = true, require_overlay_icache = true).
+pub record TargetSpec : Type 0 where
+  pub usable_tiles : ℕ
+  pub l1_bytes : ℕ
+  pub l1_align : ℕ
+  pub arc_lo : ℕ
+  pub arc_hi : ℕ
+  pub dram_min_req : ℕ
+  pub require_global_landed : Bool
+  pub require_overlay_icache : Bool
+
+pub record Region : Type 0 where
+  pub addr : ℕ
+  pub size : ℕ
+  pub life_start : ℕ
+  pub life_end : ℕ
+  pub persistent : Bool
+  pub is_firmware : Bool
+
+-- NoC read guard tags: 0 = NONE, 1 = OUTSTANDING_ID (unsafe on BH!), 2 = GLOBAL_LANDED (Design A), 3 = WR_ACK
+pub record NocRead : Type 0 where
+  pub from_dram : Bool
+  pub size_bytes : ℕ
+  pub guard_kind : ℕ
+  pub bounded_wait : Bool
+
+pub record TriscStep : Type 0 where
+  pub t0_trips : ℕ
+  pub t1_trips : ℕ
+  pub t2_trips : ℕ
+  pub single_cb_producer : Bool
+  pub bounded_wait : Bool
+
+pub record OverlayOp : Type 0 where
+  pub slot_addr : ℕ
+  pub size_bytes : ℕ
+  pub icache_invalidated : Bool
+
+-- Level 1: L1 interval & ARC scratch safety
+abbrev pub RangesDisjoint : ℕ → ℕ → ℕ → ℕ → Bool
+RangesDisjoint a0 a1 b0 b1 = leb a1 b0 || leb b1 a0
+
+abbrev pub LifetimesOverlap : Region → Region → Bool
+LifetimesOverlap a b =
+  a.persistent || b.persistent || not (ltb a.life_end b.life_start || ltb b.life_end a.life_start)
+
+abbrev pub RegionValid : TargetSpec → Region → Bool
+RegionValid spec r =
+  ltb 0 r.size
+  && leb (r.addr + r.size) spec.l1_bytes
+  && eqb (r.addr % spec.l1_align) 0
+  && eqb (r.size % spec.l1_align) 0
+  && (r.is_firmware || RangesDisjoint r.addr (r.addr + r.size) spec.arc_lo spec.arc_hi)
+
+abbrev pub RegionDisjointFromAll : Region → List Region → Bool
+RegionDisjointFromAll _ [] = true
+RegionDisjointFromAll r (q ∷ qs) =
+  (not (LifetimesOverlap r q) || RangesDisjoint r.addr (r.addr + r.size) q.addr (q.addr + q.size))
+  && RegionDisjointFromAll r qs
+
+abbrev pub RegionsSafe : TargetSpec → List Region → Bool
+RegionsSafe _ [] = true
+RegionsSafe spec (r ∷ rs) =
+  RegionValid spec r && RegionDisjointFromAll r rs && RegionsSafe spec rs
+
+-- Level 2: Blackhole silicon NoC read-landing race (Design A), SYS-1419, TRISC sync, overlay icache
+abbrev pub NocReadSafe : TargetSpec → NocRead → Bool
+NocReadSafe spec tx =
+  ltb 0 tx.size_bytes
+  && tx.bounded_wait
+  && (not tx.from_dram || leb spec.dram_min_req tx.size_bytes)
+  && (not spec.require_global_landed || eqb tx.guard_kind 2)
+
+abbrev pub AllNocReadsSafe : TargetSpec → List NocRead → Bool
+AllNocReadsSafe _ [] = true
+AllNocReadsSafe spec (t ∷ ts) = NocReadSafe spec t && AllNocReadsSafe spec ts
+
+abbrev pub TriscStepSafe : TriscStep → Bool
+TriscStepSafe s =
+  eqb s.t0_trips s.t1_trips
+  && eqb s.t1_trips s.t2_trips
+  && s.single_cb_producer
+  && s.bounded_wait
+
+abbrev pub OverlaySafe : TargetSpec → OverlayOp → Bool
+OverlaySafe spec ov =
+  not spec.require_overlay_icache || ov.icache_invalidated
+
+-- Level 3: Kahn monotonic barrier sequence (deadlock-free collective progress)
+abbrev pub BarriersMonotonicFrom : ℕ → List ℕ → Bool
+BarriersMonotonicFrom _ [] = true
+BarriersMonotonicFrom prev (s ∷ rest) = ltb prev s && BarriersMonotonicFrom s rest
+
+-- Level 4: Disjoint complete width-sharding strip coverage over [0, expected_strips)
+abbrev pub ShardsCoverFrom : ℕ → ℕ → List (ℕ × ℕ) → Bool
+ShardsCoverFrom cursor target [] = eqb cursor target
+ShardsCoverFrom cursor target ((start, count) ∷ rest) =
+  cond (eqb count 0)
+    (ShardsCoverFrom cursor target rest)
+    (eqb start cursor && ShardsCoverFrom (cursor + count) target rest)

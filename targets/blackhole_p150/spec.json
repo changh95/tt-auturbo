@@ -1,0 +1,102 @@
+{
+  "target_id": "blackhole_p150",
+  "display_name": "Tenstorrent Blackhole p150 (p150b)",
+  "architecture": "blackhole",
+  "pci_vendor_id": "0x1e52",
+  "pci_device_id": "0xb140",
+  "clock_ghz": 1.35,
+  "grid": {
+    "usable_rows": 10,
+    "usable_cols": 12,
+    "usable_tiles": 120,
+    "max_tiles": 128,
+    "harvest_aware": true
+  },
+  "memory": {
+    "l1_bytes_per_tile": 1572864,
+    "l1_end_addr": 1572864,
+    "l1_align_bytes": 16,
+    "arc_scratch_addr": 16,
+    "arc_scratch_bytes": 16,
+    "dram_channels": 8,
+    "dram_peak_gbps": 512.0,
+    "dram_sustained_gbps": 440.0,
+    "dram_min_req_bytes": 2048,
+    "dram_align_bytes": 64
+  },
+  "noc": {
+    "num_nocs": 2,
+    "read_noc": 0,
+    "write_noc": 1,
+    "max_bulk_bytes": 16384,
+    "mcast_max_rects": 8,
+    "mcast_id": 7,
+    "bandwidth_bytes_per_cycle": 64.0
+  },
+  "tile_processors": {
+    "riscs_per_tile": ["BRISC", "NCRISC", "TRISC0", "TRISC1", "TRISC2"],
+    "brisc_stack_limit_bytes": 7168,
+    "trisc_count": 3,
+    "overlay_slot_bytes": 49152
+  },
+  "l1_layout_defaults": {
+    "brisc_fw_base": 0,
+    "brisc_fw_bytes": 98304,
+    "ncrisc_fw_base": 98304,
+    "ncrisc_fw_bytes": 16384,
+    "config_base": 114688,
+    "config_bytes": 4096,
+    "cmd_status_ctrl_base": 118784,
+    "cmd_status_ctrl_bytes": 16384,
+    "fail_slots_base": 135168,
+    "fail_slots_bytes": 8192,
+    "shared_base": 143360,
+    "shared_bytes": 53248,
+    "scratch_base": 196608,
+    "scratch_bytes": 327680,
+    "handoff_base": 524288,
+    "handoff_bytes": 131072,
+    "pin_base": 655360,
+    "pin_bytes": 843776,
+    "trisc0_base": 1499136,
+    "trisc0_bytes": 20480,
+    "trisc1_base": 1519616,
+    "trisc1_bytes": 20480,
+    "trisc2_base": 1540096,
+    "trisc2_bytes": 16384,
+    "mm_ctrl_base": 1556480,
+    "mm_ctrl_bytes": 8192,
+    "reserved_tail_base": 1564672,
+    "reserved_tail_bytes": 8192
+  },
+  "compute": {
+    "tile_dim": 16,
+    "k_tile_multiple": 4,
+    "min_m_group_rows": 8,
+    "supported_formats": ["FP32", "BF16", "BFP8", "BFP4"],
+    "supported_fidelities": [1, 2, 3, 4],
+    "default_weight_format": "BFP8",
+    "default_fidelity": 3,
+    "fpu_macs_per_cycle_lofi": 2048,
+    "sfpu_lanes": 32
+  },
+  "silicon_hazards": {
+    "noc_read_landing_race": true,
+    "require_global_landed_barrier": true,
+    "require_overlay_icache_invalidate": true,
+    "require_single_cb_producer": true,
+    "require_trisc_equal_trips": true,
+    "forbid_unacked_linked_mcast": true,
+    "require_bounded_waits": true,
+    "require_sfpu_interlock_check": true,
+    "banned_fp_instructions": ["fdiv", "fsqrt", "fcvt.w.s.*rtz"],
+    "kmd_reserved_tlb_index": 201
+  },
+  "toolchain": {
+    "sfpi_default_path": "/opt/tenstorrent/sfpi",
+    "mcpu": "tt-bh",
+    "march": "rv32imf_zba_zbb_zicsr_zifencei_xtttensixbh_xttzbkb",
+    "mabi": "ilp32f",
+    "ttsim_default_path": "/home/ubuntu/experiments/tt-models/tools/ttsim-race/src/_out/release_bh/libttsim.so"
+  }
+}

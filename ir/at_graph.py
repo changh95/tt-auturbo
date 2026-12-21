@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Stage 2: AT-Graph — Hardware-agnostic static batch=1 Primitive Tensor IR.
+
+Represents a normalized neural network graph as a topological list of static-shape
+primitive ops with folded FP32 parameters stored separately in a parameter dict or
+`.npz` companion file.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+
+SUPPORTED_OPS = frozenset({
+    "Linear",
+    "MatMul",
+    "BatchMatMul",
+    "Conv2d",
+    "Im2Col",
+    "LayerNorm",
+    "RMSNorm",
+    "AdaRMSNorm",
+    "ScaledDotProductAttn",
+    "RoPE",
+    "Add",
+    "Sub",
+    "Mul",
+    "GELU",
+    "SiLU",
+    "ReLU",
+    "GeGLU",
+    "SwiGLU",
+    "Softmax",
+    "ReduceSum",
+    "ReduceMax",
+    "Reshape",
+    "Transpose",
+    "Concat",
+    "Slice",
+    "Pad",
+    "ScatterMax",
+})
+
+
+@dataclass
+class TensorDesc:
+    name: str
+    shape: List[int]
+    dtype: str = "FP32"
+
+    def numel(self) -> int:
+        n = 1
+        for d in self.shape:
+            n *= d
+        return n
+
+
+@dataclass
+class OpNode:
+    op_id: str
+    op_type: str
+    inputs: List[str]
+    outputs: List[str]
+    attrs: Dict[str, Any] = field(default_factory=dict)
+    params: Dict[str, str] = field(default_factory=dict)  # role -> param tensor key
+    precision_hint: Optional[str] = None  # optional override: BF16 / BFP8 / BFP4
+
+
+@dataclass
+class ATGraph:
+    model_name: str
+    batch_size: int
+    inputs: List[str]
+    outputs: List[str]
+    tensors: Dict[str, TensorDesc]
+    nodes: List[OpNode]
+    folded_transforms: List[str] = field(default_factory=list)
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def validate(self) -> None:
+        if self.batch_size != 1:
+            raise ValueError(f"ATGraph requires batch_size == 1, got {self.batch_size}")
+        defined = set(self.inputs)
+        for inp in self.inputs:
+            if inp not in self.tensors:
+                raise ValueError(f"Missing TensorDesc for graph input {inp!r}")
+        for node in self.nodes:
+            if node.op_type not in SUPPORTED_OPS:
+                raise ValueError(f"Unsupported primitive op {node.op_type!r} in node {node.op_id}")
+            for inp in node.inputs:
+                if inp not in defined:
+                    raise ValueError(
+                        f"Node {node.op_id} consumes undefined tensor {inp!r} (violates SSA order)"
+                    )
+            for out in node.outputs:
+                if out in defined:
+                    raise ValueError(f"Duplicate SSA definition of tensor {out!r} in node {node.op_id}")
+                if out not in self.tensors:
+                    raise ValueError(f"Missing TensorDesc for output {out!r} in node {node.op_id}")
+                defined.add(out)
+        for out in self.outputs:
+            if out not in defined:
+                raise ValueError(f"Graph output {out!r} is not produced by any node")
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "model_name": self.model_name,
+            "batch_size": self.batch_size,
+            "inputs": list(self.inputs),
+            "outputs": list(self.outputs),
+            "tensors": {k: asdict(v) for k, v in self.tensors.items()},
+            "nodes": [asdict(n) for n in self.nodes],
+            "folded_transforms": list(self.folded_transforms),
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "ATGraph":
+        return cls(
+            model_name=d["model_name"],
+            batch_size=int(d["batch_size"]),
+            inputs=list(d["inputs"]),
+            outputs=list(d["outputs"]),
+            tensors={k: TensorDesc(**v) for k, v in d["tensors"].items()},
+            nodes=[OpNode(**n) for n in d["nodes"]],
+            folded_transforms=list(d.get("folded_transforms", [])),
+            metadata=dict(d.get("metadata", {})),
+        )
+
+    def save(self, path: Path) -> None:
+        self.validate()
+        path.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: Path) -> "ATGraph":
+        g = cls.from_dict(json.loads(path.read_text(encoding="utf-8")))
+        g.validate()
+        return g

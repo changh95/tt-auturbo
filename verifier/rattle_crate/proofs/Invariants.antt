@@ -1,0 +1,23 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.at_verify.crate.given use
+    check_all_noc_reads-given, check_barriers_monotonic-given, check_shards_cover-given
+from Rattle.at_verify.specs use AllNocReadsSafe, BarriersMonotonicFrom, ShardsCoverFrom
+from RattleGenerated.Prelude use true, ◌≡◌
+
+abbrev pub check_all_noc_reads {𝓁} : check_all_noc_reads-given {𝓁, _}
+check_all_noc_reads = record {
+  loop-tx = λ now. AllNocReadsSafe now.spec.now now.tx-iterator ≡ AllNocReadsSafe now.spec.now now.txs.now;
+}
+
+abbrev pub check_barriers_monotonic {𝓁} : check_barriers_monotonic-given {𝓁, _}
+check_barriers_monotonic = record {
+  loop-s = λ now. BarriersMonotonicFrom now.prev now.s-iterator ≡ BarriersMonotonicFrom 0 now.seqs.now;
+}
+
+abbrev pub check_shards_cover {𝓁} : check_shards_cover-given {𝓁, _}
+check_shards_cover = record {
+  loop-start = λ now. ShardsCoverFrom now.cursor now.expected_strips now.start-iterator
+                    ≡ ShardsCoverFrom 0 now.expected_strips now.shards.now;
+}

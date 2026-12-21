@@ -1,0 +1,856 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Stage 5: AT-Emit for Blackhole p150.
+
+From ONE AT-Verify-approved ATSchedule and folded FP32 parameters, emits ALL
+four synchronized lockstep artifacts:
+  1. Model-specialized bare-metal firmware header (`model_schedule_gen.h`) +
+     compiles BRISC and resident 3-TRISC RISC-V ELFs via SFPI + executes ALL
+     Gate 0 static ELF/SFPU/read-race/stack/TP checks.
+  2. Auto-generated Bit-Exact Host Device Proxy (`model_proxy_gen.cpp`) using
+     `tt_matvec.cpp` + `auturbo_math.h` in exact lockstep with the firmware.
+  3. Binary weight image (`<model>.ttimg`) packed in Blackhole 16x16 strip
+     format (BF16 / BFP8 / BFP4) with SHA-256 integrity digest.
+  4. Zero-tt-metal standalone host executable (`auturbo_run`) supporting both
+     `--sim <libttsim.so>` (ttsim-race) and `--device` (Blackhole p150b KMD).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import struct
+import subprocess
+from pathlib import Path
+from typing import Dict, List, Tuple
+import numpy as np
+
+from ir.at_schedule import ATSchedule
+from targets.target_spec import TargetSpec
+
+
+ROOT = Path(__file__).resolve().parent.parent
+
+FMT_CODE = {"BF16": 5, "BFP8": 6, "BFP4": 7}
+ACT_CODE = {"NONE": 0, "GELU": 1, "SILU": 2, "RELU": 3}
+NORM_CODE = {"NONE": 0, "LAYERNORM": 1, "RMSNORM": 2}
+
+
+def _pack_bf16_u16(arr: np.ndarray) -> np.ndarray:
+    """Round-to-nearest-even FP32 -> BF16 uint16 matching at_pack_bf16 bit-for-bit."""
+    u = np.ascontiguousarray(arr, dtype=np.float32).view(np.uint32)
+    is_nan = (u & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
+    lsb = (u >> np.uint32(16)) & np.uint32(1)
+    rounded = (u + np.uint32(0x7FFF) + lsb) >> np.uint32(16)
+    return np.where(is_nan, np.uint32(0x7FC0), rounded).astype(np.uint16)
+
+
+def _round_shift_u32(mant: np.ndarray, d: np.ndarray) -> np.ndarray:
+    out = np.zeros_like(mant, dtype=np.uint32)
+    z = d == 0
+    out[z] = mant[z]
+    mid = (d > 0) & (d <= 16)
+    if np.any(mid):
+        dm = d[mid]
+        mm = mant[mid]
+        q = mm >> dm
+        rem = mm & ((np.uint32(1) << dm) - np.uint32(1))
+        half = np.uint32(1) << (dm - np.uint32(1))
+        inc = ((rem > half) | ((rem == half) & ((q & np.uint32(1)) != 0))).astype(np.uint32)
+        out[mid] = q + inc
+    return out
+
+
+def pack_strip_16(w_rows: np.ndarray, k_padded: int, fmt: str) -> bytes:
+    """Pack a [16, k_padded] FP32 weight strip into Blackhole hardware strip layout."""
+    assert w_rows.shape == (16, k_padded)
+    bf16 = _pack_bf16_u16(w_rows)  # [16, k_padded]
+    kt = k_padded // 16
+
+    if fmt == "BF16":
+        # Hardware layout: [kt][k_in_face: 16][row_in_strip: 16] uint16
+        reshaped = bf16.reshape(16, kt, 16).transpose(1, 2, 0)
+        return np.ascontiguousarray(reshaped, dtype="<u2").tobytes()
+
+    four = (fmt == "BFP4")
+    # Reshape to [kt, 16_rows, 16_cols_in_face]
+    faces = bf16.reshape(16, kt, 16).transpose(1, 0, 2).astype(np.uint32)
+    exps_all = (faces >> np.uint32(7)) & np.uint32(255)
+    emax = exps_all.max(axis=2)  # [kt, 16]
+    signs = faces >> np.uint32(15)
+    valid = (exps_all != 0) & (exps_all != 255)
+    mant = np.uint32(0x80) | (faces & np.uint32(0x7F))
+    shift = (emax[:, :, None] - exps_all) + np.uint32(5 if four else 1)
+    m = np.where(valid, _round_shift_u32(mant, shift), np.uint32(0))
+    m = np.minimum(m, np.uint32(7 if four else 127))
+    packed = np.where(m != 0, (signs << np.uint32(3 if four else 7)) | m, np.uint32(0)).astype(np.uint8)
+
+    exps_bytes = np.ascontiguousarray(emax.astype(np.uint8)).tobytes()
+    if four:
+        even = packed[:, :, 0::2]
+        odd = packed[:, :, 1::2]
+        nib = (even | (odd << np.uint8(4))).astype(np.uint8)
+        datums_bytes = np.ascontiguousarray(nib).tobytes()
+    else:
+        datums_bytes = np.ascontiguousarray(packed).tobytes()
+    return exps_bytes + datums_bytes
+
+
+def pack_weights_ttimg(
+    schedule: ATSchedule,
+    params: Dict[str, np.ndarray],
+    spec: TargetSpec,
+    out_path: Path,
+) -> str:
+    """Pack folded FP32 weights & biases into binary `.ttimg` and return SHA-256 hex digest."""
+    payload = bytearray()
+    for lyr in schedule.layers:
+        w_raw = np.asarray(params[lyr.weight_param], dtype=np.float32)  # [n_logical, k_logical]
+        w_pad = np.zeros((lyr.n_padded, lyr.k_padded), dtype=np.float32)
+        w_pad[: lyr.n_logical, : lyr.k_logical] = w_raw
+
+        # Bias blob (n_padded FP32 elements if present)
+        if lyr.bias_param is not None and lyr.bias_l1_bytes > 0:
+            b_raw = np.asarray(params[lyr.bias_param], dtype=np.float32)
+            b_pad = np.zeros((lyr.n_padded,), dtype=np.float32)
+            b_pad[: lyr.n_logical] = b_raw
+            b_bytes = np.ascontiguousarray(b_pad, dtype="<f4").tobytes()
+        else:
+            b_bytes = b""
+
+        payload += struct.pack("<IIII", lyr.step_idx, lyr.bias_l1_addr, len(b_bytes), len(lyr.shards))
+        payload += b_bytes
+
+        # Pre-pack each 16-row strip once
+        n_strips = lyr.n_padded // spec.compute.tile_dim
+        strips = [
+            pack_strip_16(w_pad[s * 16 : (s + 1) * 16, :], lyr.k_padded, lyr.weight_format)
+            for s in range(n_strips)
+        ]
+
+        for sh in lyr.shards:
+            blob = b"".join(strips[sh.strip_start : sh.strip_start + sh.strip_count])
+            # Pad blob to 4-byte boundary for aligned L1 write
+            rem4 = len(blob) & 3
+            if rem4:
+                blob += b"\x00" * (4 - rem4)
+            payload += struct.pack(
+                "<IIIII",
+                sh.tile_idx,
+                sh.strip_start,
+                sh.strip_count,
+                sh.pin_l1_addr,
+                len(blob),
+            )
+            payload += blob
+
+    sha = hashlib.sha256(payload).digest()
+    header = struct.pack(
+        "<8sIII32s",
+        b"TTATIMG1",
+        1,
+        len(schedule.layers),
+        schedule.active_tiles,
+        sha,
+    )
+    out_path.write_bytes(header + bytes(payload))
+    return sha.hex()
+
+
+def generate_schedule_header(schedule: ATSchedule, spec: TargetSpec) -> str:
+    """Generate `model_schedule_gen.h` shared by BRISC firmware and host runner."""
+    scratch_map = {r.name: r for r in schedule.l1_regions}
+    x_tiled_addr = scratch_map["scratch_x_tiled"].addr
+    strip_out_addr = scratch_map["scratch_strip_out"].addr
+
+    first_lyr = schedule.layers[0]
+    last_lyr = schedule.layers[-1]
+    in_bytes = first_lyr.m_logical * first_lyr.k_logical * 4
+    out_bytes = last_lyr.m_logical * last_lyr.n_logical * 4
+    save_in_res = 0
+    if any(lyr.residual_tensor == schedule.input_tensor for lyr in schedule.layers):
+        save_in_res = scratch_map["scratch_act_res"].addr
+
+    lines: List[str] = [
+        "// Auto-generated by tt-auturbo Stage 5 (AT-Emit) from AT-Verify-approved ATSchedule.",
+        f"// Model: {schedule.model_name} | Target: {schedule.target_id} | Active tiles: {schedule.active_tiles}",
+        "#pragma once",
+        "#include <stdint.h>",
+        '#include "auturbo_fw_abi.h"',
+        "",
+        "struct AtLayerDesc {",
+        "    uint32_t m_logical;",
+        "    uint32_t m_padded;",
+        "    uint32_t k_logical;",
+        "    uint32_t k_padded;",
+        "    uint32_t n_logical;",
+        "    uint32_t n_padded;",
+        "    uint32_t strip_bytes;",
+        "    uint32_t weight_format;",
+        "    uint32_t fidelity;",
+        "    uint32_t pre_norm;",
+        "    float norm_eps;",
+        "    uint32_t activation;",
+        "    uint32_t input_l1_addr;",
+        "    uint32_t output_l1_addr;",
+        "    uint32_t residual_l1_addr;",
+        "    uint32_t save_residual_l1_addr;",
+        "    uint32_t bias_l1_addr;",
+        "};",
+        "",
+        "struct AtTileShard {",
+        "    uint32_t strip_start;",
+        "    uint32_t strip_count;",
+        "    uint32_t n_start;",
+        "    uint32_t n_count;",
+        "    uint32_t pin_l1_addr;",
+        "};",
+        "",
+        f"static constexpr uint32_t AT_MODEL_NUM_LAYERS = {len(schedule.layers)}u;",
+        f"static constexpr uint32_t AT_MODEL_ACTIVE_TILES = {schedule.active_tiles}u;",
+        f"static constexpr uint32_t AT_MODEL_INPUT_L1_ADDR = 0x{first_lyr.input_l1_addr:08x}u;",
+        f"static constexpr uint32_t AT_MODEL_INPUT_BYTES = {in_bytes}u;",
+        f"static constexpr uint32_t AT_MODEL_INPUT_ELEMS = {first_lyr.m_logical * first_lyr.k_logical}u;",
+        f"static constexpr uint32_t AT_MODEL_OUTPUT_L1_ADDR = 0x{last_lyr.output_l1_addr:08x}u;",
+        f"static constexpr uint32_t AT_MODEL_OUTPUT_BYTES = {out_bytes}u;",
+        f"static constexpr uint32_t AT_MODEL_OUTPUT_ELEMS = {last_lyr.m_logical * last_lyr.n_logical}u;",
+        f"static constexpr uint32_t AT_MODEL_X_TILED_ADDR = 0x{x_tiled_addr:08x}u;",
+        f"static constexpr uint32_t AT_MODEL_STRIP_OUT_ADDR = 0x{strip_out_addr:08x}u;",
+        f"static constexpr uint32_t AT_MODEL_SAVE_INPUT_RES_ADDR = 0x{save_in_res:08x}u;",
+        "",
+        "static constexpr AtLayerDesc AT_MODEL_LAYERS[AT_MODEL_NUM_LAYERS] = {",
+    ]
+
+    for lyr in schedule.layers:
+        sb = spec.strip_bytes(lyr.weight_format, lyr.k_padded)
+        lines.append(
+            f"    {{{lyr.m_logical}u, {lyr.m_padded}u, {lyr.k_logical}u, {lyr.k_padded}u, "
+            f"{lyr.n_logical}u, {lyr.n_padded}u, {sb}u, "
+            f"{FMT_CODE[lyr.weight_format]}u, {lyr.fidelity}u, "
+            f"{NORM_CODE[lyr.pre_norm]}u, {lyr.norm_eps:.8e}f, {ACT_CODE[lyr.activation]}u, "
+            f"0x{lyr.input_l1_addr:08x}u, 0x{lyr.output_l1_addr:08x}u, "
+            f"0x{lyr.residual_l1_addr:08x}u, 0x{lyr.save_residual_l1_addr:08x}u, "
+            f"0x{lyr.bias_l1_addr:08x}u}},"
+        )
+    lines.append("};")
+    lines.append("")
+    lines.append("static constexpr AtTileShard AT_MODEL_SHARDS[AT_MODEL_NUM_LAYERS][AT_MODEL_ACTIVE_TILES] = {")
+    for lyr in schedule.layers:
+        lines.append("    {")
+        for sh in lyr.shards:
+            lines.append(
+                f"        {{{sh.strip_start}u, {sh.strip_count}u, {sh.n_start}u, {sh.n_count}u, 0x{sh.pin_l1_addr:08x}u}},"
+            )
+        lines.append("    },")
+    lines.append("};")
+    lines.append("")
+    lines.append("// Compile-time double-check of AT-Verify static L1 bounds.")
+    lines.append("static_assert(AT_MODEL_NUM_LAYERS > 0u, \"model must have at least one layer\");")
+    lines.append(f"static_assert(AT_MODEL_ACTIVE_TILES <= {spec.grid.usable_tiles}u, \"active tiles exceed target\");")
+    lines.append("static_assert(AT_MODEL_X_TILED_ADDR >= AT_SCRATCH_ADDR, \"x_tiled inside scratch\");")
+    lines.append("static_assert(AT_MODEL_STRIP_OUT_ADDR >= AT_SCRATCH_ADDR, \"strip_out inside scratch\");")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def generate_host_runner_cpp(schedule: ATSchedule) -> str:
+    """Generate standalone zero-tt-metal host runner + bit-exact device proxy."""
+    return f'''// SPDX-License-Identifier: Apache-2.0
+// Auto-generated standalone host runtime + bit-exact Blackhole device proxy for `{schedule.model_name}`.
+// Zero tt-metal, zero Python runtime dependency.
+
+#include "auturbo_device.h"
+#include "auturbo_math.h"
+#include "model_schedule_gen.h"
+#include "third_party/tt_matvec.h"
+
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {{
+
+constexpr uint8_t brisc_image[] = {{
+#include "brisc_auturbo.inc"
+}};
+constexpr uint8_t trisc0_image[] = {{
+#include "trisc0_auturbo.inc"
+}};
+constexpr uint8_t trisc1_image[] = {{
+#include "trisc1_auturbo.inc"
+}};
+constexpr uint8_t trisc2_image[] = {{
+#include "trisc2_auturbo.inc"
+}};
+
+static_assert(sizeof(brisc_image) <= AT_FW_END, "brisc image exceeds AT_FW_END");
+static_assert(sizeof(trisc0_image) <= AT_TRISC0_BYTES - 32u, "trisc0 exceeds cap");
+static_assert(sizeof(trisc1_image) <= AT_TRISC1_BYTES - 32u, "trisc1 exceeds cap");
+static_assert(sizeof(trisc2_image) <= AT_TRISC2_BYTES - 32u, "trisc2 exceeds cap");
+
+struct ShardBlob {{
+    uint32_t tile_idx = 0;
+    uint32_t strip_start = 0;
+    uint32_t strip_count = 0;
+    uint32_t pin_l1_addr = 0;
+    std::vector<uint8_t> bytes;
+}};
+
+struct LayerWeights {{
+    uint32_t bias_l1_addr = 0;
+    std::vector<float> bias;
+    std::vector<ShardBlob> shards;
+}};
+
+std::vector<LayerWeights> load_ttimg(const std::string &path) {{
+    std::ifstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("cannot open ttimg: " + path);
+    char magic[8] = {{}};
+    uint32_t version = 0, nlayers = 0, active = 0;
+    uint8_t sha[32] = {{}};
+    f.read(magic, 8);
+    f.read(reinterpret_cast<char *>(&version), 4);
+    f.read(reinterpret_cast<char *>(&nlayers), 4);
+    f.read(reinterpret_cast<char *>(&active), 4);
+    f.read(reinterpret_cast<char *>(sha), 32);
+    if (std::memcmp(magic, "TTATIMG1", 8) != 0 || version != 1u ||
+        nlayers != AT_MODEL_NUM_LAYERS || active != AT_MODEL_ACTIVE_TILES) {{
+        throw std::runtime_error("ttimg header mismatch with compiled schedule");
+    }}
+    std::vector<LayerWeights> out(nlayers);
+    for (uint32_t l = 0u; l < nlayers; ++l) {{
+        uint32_t step = 0, b_addr = 0, b_bytes = 0, nshards = 0;
+        f.read(reinterpret_cast<char *>(&step), 4);
+        f.read(reinterpret_cast<char *>(&b_addr), 4);
+        f.read(reinterpret_cast<char *>(&b_bytes), 4);
+        f.read(reinterpret_cast<char *>(&nshards), 4);
+        out[l].bias_l1_addr = b_addr;
+        if (b_bytes > 0u) {{
+            out[l].bias.resize(b_bytes / 4u);
+            f.read(reinterpret_cast<char *>(out[l].bias.data()), std::streamsize(b_bytes));
+        }}
+        out[l].shards.resize(nshards);
+        for (uint32_t s = 0u; s < nshards; ++s) {{
+            ShardBlob &sb = out[l].shards[s];
+            uint32_t nbytes = 0;
+            f.read(reinterpret_cast<char *>(&sb.tile_idx), 4);
+            f.read(reinterpret_cast<char *>(&sb.strip_start), 4);
+            f.read(reinterpret_cast<char *>(&sb.strip_count), 4);
+            f.read(reinterpret_cast<char *>(&sb.pin_l1_addr), 4);
+            f.read(reinterpret_cast<char *>(&nbytes), 4);
+            sb.bytes.resize(nbytes);
+            if (nbytes > 0u) {{
+                f.read(reinterpret_cast<char *>(sb.bytes.data()), std::streamsize(nbytes));
+            }}
+        }}
+    }}
+    return out;
+}}
+
+void unpack_strip_face_srca(const uint8_t *strip, size_t kt, size_t k, uint32_t fmt, uint32_t a[16][16]) {{
+    if (fmt == AT_FMT_BF16) {{
+        const auto *tile = reinterpret_cast<const uint16_t *>(strip + k * 512u);
+        for (size_t kk = 0; kk < 16; ++kk) {{
+            for (size_t r = 0; r < 16; ++r) {{
+                a[kk][r] = uint32_t(tile[kk * 16 + r]) << 3;
+            }}
+        }}
+        return;
+    }}
+    const uint8_t *exps = strip + k * 16u;
+    if (fmt == AT_FMT_BFP8) {{
+        const uint8_t *dat = strip + kt * 16u + k * 256u;
+        for (size_t r = 0; r < 16; ++r) {{
+            const uint32_t se = exps[r];
+            for (size_t kk = 0; kk < 16; ++kk) {{
+                const uint32_t p = dat[r * 16 + kk];
+                const uint32_t sign = p >> 7;
+                const uint32_t mag = (p << 1) & 255u;
+                uint32_t bf16 = 0u;
+                if (mag != 0u) {{
+                    const uint32_t lz = uint32_t(std::countl_zero(mag) - 24);
+                    const uint32_t e = (se - lz) & 255u;
+                    bf16 = (sign << 15) | (e << 7) | ((mag << lz) & 0x7Eu);
+                }} else {{
+                    bf16 = sign ? 0xFF80u : 0u;
+                }}
+                a[kk][r] = bf16 << 3;
+            }}
+        }}
+        return;
+    }}
+    const uint8_t *dat = strip + kt * 16u + k * 128u;
+    for (size_t r = 0; r < 16; ++r) {{
+        const uint32_t se = exps[r];
+        for (size_t kk = 0; kk < 16; ++kk) {{
+            const uint32_t byte = dat[r * 8 + (kk >> 1)];
+            const uint32_t nib = (kk & 1) ? (byte >> 4) : (byte & 0xFu);
+            const uint32_t sign = nib >> 3;
+            const uint32_t mag = (nib & 7u) << 5;
+            uint32_t bf16 = 0u;
+            if (mag != 0u) {{
+                const uint32_t lz = uint32_t(std::countl_zero(mag) - 24);
+                const uint32_t e = (se - lz) & 255u;
+                bf16 = (sign << 15) | (e << 7) | ((mag << lz) & 0x7Eu);
+            }} else {{
+                bf16 = sign ? 0xFF80u : 0u;
+            }}
+            a[kk][r] = bf16 << 3;
+        }}
+    }}
+}}
+
+// Auto-generated Bit-Exact Host Device Proxy matching firmware schedule & Blackhole FPU bit-for-bit.
+std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
+                                       const std::vector<LayerWeights> &weights) {{
+    // Mirror the exact ping-pong L1 buffer addresses so residual save/read is 1:1 with firmware.
+    std::vector<float> buf_a(65536, 0.0f);
+    std::vector<float> buf_b(65536, 0.0f);
+    std::vector<float> buf_res(65536, 0.0f);
+
+    const uint32_t addr_a = AT_MODEL_LAYERS[0].input_l1_addr;
+    const uint32_t addr_b = AT_MODEL_LAYERS[0].output_l1_addr;
+    uint32_t addr_res = AT_MODEL_SAVE_INPUT_RES_ADDR;
+    for (uint32_t l = 0u; l < AT_MODEL_NUM_LAYERS; ++l) {{
+        if (AT_MODEL_LAYERS[l].save_residual_l1_addr) addr_res = AT_MODEL_LAYERS[l].save_residual_l1_addr;
+        if (AT_MODEL_LAYERS[l].residual_l1_addr) addr_res = AT_MODEL_LAYERS[l].residual_l1_addr;
+    }}
+    auto get_buf = [&](uint32_t addr) -> std::vector<float> & {{
+        if (addr == addr_a) return buf_a;
+        if (addr == addr_b) return buf_b;
+        if (addr == addr_res) return buf_res;
+        throw std::runtime_error("proxy: unknown L1 buffer address");
+    }};
+
+    std::memcpy(buf_a.data(), input.data(), input.size() * sizeof(float));
+    if (AT_MODEL_SAVE_INPUT_RES_ADDR != 0u) {{
+        std::memcpy(buf_res.data(), input.data(), input.size() * sizeof(float));
+    }}
+
+    for (uint32_t l = 0u; l < AT_MODEL_NUM_LAYERS; ++l) {{
+        const AtLayerDesc &lyr = AT_MODEL_LAYERS[l];
+        const auto &in_v = get_buf(lyr.input_l1_addr);
+        auto &out_v = get_buf(lyr.output_l1_addr);
+        const std::vector<float> *res_v = lyr.residual_l1_addr ? &get_buf(lyr.residual_l1_addr) : nullptr;
+        const auto &lw = weights[l];
+
+        const uint32_t kt = lyr.k_padded / 16u;
+        std::vector<uint16_t> x_bf16(lyr.m_logical * lyr.k_padded, 0u);
+        std::vector<float> norm_tmp(lyr.k_logical, 0.0f);
+        for (uint32_t r = 0u; r < lyr.m_logical; ++r) {{
+            const float *src = in_v.data() + r * lyr.k_logical;
+            if (lyr.pre_norm == AT_NORM_LAYERNORM) {{
+                at_layernorm_folded(src, norm_tmp.data(), lyr.k_logical, lyr.norm_eps);
+                src = norm_tmp.data();
+            }} else if (lyr.pre_norm == AT_NORM_RMSNORM) {{
+                at_rmsnorm_folded(src, norm_tmp.data(), lyr.k_logical, lyr.norm_eps);
+                src = norm_tmp.data();
+            }}
+            for (uint32_t k = 0u; k < lyr.k_logical; ++k) {{
+                x_bf16[r * lyr.k_padded + k] = at_pack_bf16(src[k]);
+            }}
+        }}
+
+        uint32_t a_face[16][16];
+        uint32_t b_row[16];
+        for (const auto &sh : lw.shards) {{
+            for (uint32_t s = 0u; s < sh.strip_count; ++s) {{
+                const uint8_t *strip = sh.bytes.data() + s * lyr.strip_bytes;
+                for (uint32_t r = 0u; r < lyr.m_logical; ++r) {{
+                    uint32_t dst[16] = {{}};
+                    const uint16_t *xr = x_bf16.data() + r * lyr.k_padded;
+                    for (uint32_t k = 0u; k < kt; ++k) {{
+                        unpack_strip_face_srca(strip, kt, k, lyr.weight_format, a_face);
+                        for (uint32_t i = 0u; i < 16u; ++i) {{
+                            b_row[i] = uint32_t(xr[k * 16u + i]) << 3;
+                        }}
+                        for (uint32_t ph = 0u; ph < lyr.fidelity; ++ph) {{
+                            tt_mvmul_row_phase(a_face, b_row, ph, dst);
+                        }}
+                    }}
+                    for (uint32_t i = 0u; i < 16u; ++i) {{
+                        const uint32_t c_idx = (sh.strip_start + s) * 16u + i;
+                        if (c_idx >= lyr.n_logical) continue;
+                        float v = q4_float(dst[i]);
+                        if (!lw.bias.empty()) {{
+                            v = q4_add(v, lw.bias[c_idx]);
+                        }}
+                        v = at_apply_activation(v, lyr.activation);
+                        if (res_v) {{
+                            v = q4_add(v, (*res_v)[r * lyr.n_logical + c_idx]);
+                        }}
+                        out_v[r * lyr.n_logical + c_idx] = v;
+                    }}
+                }}
+            }}
+        }}
+
+        if (lyr.save_residual_l1_addr != 0u) {{
+            auto &dst_res = get_buf(lyr.save_residual_l1_addr);
+            std::memcpy(dst_res.data(), out_v.data(), lyr.m_logical * lyr.n_logical * sizeof(float));
+        }}
+    }}
+
+    const auto &final_buf = get_buf(AT_MODEL_OUTPUT_L1_ADDR);
+    return std::vector<float>(final_buf.begin(), final_buf.begin() + AT_MODEL_OUTPUT_ELEMS);
+}}
+
+std::vector<float> load_f32_bin(const std::string &path, size_t expected) {{
+    std::ifstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("cannot open f32 bin: " + path);
+    std::vector<float> v(expected);
+    f.read(reinterpret_cast<char *>(v.data()), std::streamsize(expected * sizeof(float)));
+    if (size_t(f.gcount()) != expected * sizeof(float)) {{
+        throw std::runtime_error("unexpected f32 bin size: " + path);
+    }}
+    return v;
+}}
+
+double compute_pcc(const std::vector<float> &a, const std::vector<float> &b) {{
+    double ma = 0.0, mb = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {{ ma += a[i]; mb += b[i]; }}
+    ma /= double(a.size());
+    mb /= double(b.size());
+    double num = 0.0, da = 0.0, db = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {{
+        const double xa = a[i] - ma, xb = b[i] - mb;
+        num += xa * xb;
+        da += xa * xa;
+        db += xb * xb;
+    }}
+    return (da > 0.0 && db > 0.0) ? (num / std::sqrt(da * db)) : 1.0;
+}}
+
+}} // namespace
+
+int main(int argc, char **argv) {{
+    std::string ttimg_path;
+    std::string sim_path;
+    std::string input_path;
+    std::string golden_path;
+    bool use_device = false;
+    bool do_check = false;
+    bool do_profile = false;
+    bool proxy_only = false;
+    uint32_t dev_id = 0;
+
+    for (int i = 1; i < argc; ++i) {{
+        std::string a = argv[i];
+        if (a == "--weights" && i + 1 < argc) ttimg_path = argv[++i];
+        else if (a == "--sim" && i + 1 < argc) sim_path = argv[++i];
+        else if (a == "--input" && i + 1 < argc) input_path = argv[++i];
+        else if (a == "--golden" && i + 1 < argc) golden_path = argv[++i];
+        else if (a == "--device") use_device = true;
+        else if (a == "--device-id" && i + 1 < argc) dev_id = uint32_t(std::strtoul(argv[++i], nullptr, 0));
+        else if (a == "--check") do_check = true;
+        else if (a == "--profile") do_profile = true;
+        else if (a == "--proxy-only") proxy_only = true;
+    }}
+
+    if (ttimg_path.empty()) {{
+        std::fprintf(stderr, "Usage: %s --weights MODEL.ttimg [--sim libttsim.so | --device | --proxy-only] "
+                             "[--input in.f32] [--golden ref.f32] [--check] [--profile]\\n", argv[0]);
+        return 2;
+    }}
+
+    const auto weights = load_ttimg(ttimg_path);
+    std::vector<float> input(AT_MODEL_INPUT_ELEMS, 0.0f);
+    if (!input_path.empty()) {{
+        input = load_f32_bin(input_path, AT_MODEL_INPUT_ELEMS);
+    }} else {{
+        for (size_t i = 0; i < input.size(); ++i) {{
+            input[i] = 0.25f * std::sin(float(i + 1) * 0.37f);
+        }}
+    }}
+
+    const auto proxy_out = run_bit_exact_proxy(input, weights);
+    if (!golden_path.empty()) {{
+        const auto golden = load_f32_bin(golden_path, AT_MODEL_OUTPUT_ELEMS);
+        double max_abs = 0.0;
+        for (size_t i = 0; i < golden.size(); ++i) {{
+            max_abs = std::max(max_abs, std::fabs(double(proxy_out[i]) - double(golden[i])));
+        }}
+        const double pcc = compute_pcc(proxy_out, golden);
+        std::printf("[Gate 1: Proxy vs FP32 Golden] PCC=%.6f max_abs_diff=%.6e\\n", pcc, max_abs);
+        if (pcc < 0.999) {{
+            std::fprintf(stderr, "FAIL: Proxy PCC %.6f < 0.999\\n", pcc);
+            return 1;
+        }}
+    }}
+
+    if (proxy_only || (!use_device && sim_path.empty())) {{
+        std::printf("[Proxy] output[0..3] = %.6f, %.6f, %.6f, %.6f\\n",
+                    proxy_out[0], proxy_out[1], proxy_out[2], proxy_out[3]);
+        return 0;
+    }}
+
+    auturbo::Device dev(dev_id, use_device ? std::string() : sim_path, AT_MODEL_ACTIVE_TILES);
+    dev.boot(brisc_image, sizeof(brisc_image),
+             trisc0_image, sizeof(trisc0_image),
+             trisc1_image, sizeof(trisc1_image),
+             trisc2_image, sizeof(trisc2_image));
+
+    const AuturboStatus ping_st = dev.ping();
+    std::printf("[Boot & Ping] OK | tiles_verified=%u trisc_mask=0x%x csr_7c0=0x%x\\n",
+                ping_st.tiles_verified, ping_st.trisc_alive_mask, ping_st.csr_7c0_sample);
+
+    // Upload persistent biases (handoff L1) and per-tile L1-pinned weight shards once at startup.
+    for (uint32_t l = 0u; l < AT_MODEL_NUM_LAYERS; ++l) {{
+        const auto &lw = weights[l];
+        if (!lw.bias.empty() && lw.bias_l1_addr != 0u) {{
+            for (uint32_t t = 0u; t < AT_MODEL_ACTIVE_TILES; ++t) {{
+                dev.write_l1(t, lw.bias_l1_addr, lw.bias.data(), lw.bias.size() * sizeof(float));
+            }}
+        }}
+        for (const auto &sh : lw.shards) {{
+            if (sh.strip_count > 0u && sh.pin_l1_addr != 0u && !sh.bytes.empty()) {{
+                dev.write_l1(sh.tile_idx, sh.pin_l1_addr, sh.bytes.data(), sh.bytes.size());
+            }}
+        }}
+    }}
+
+    // Upload input vector to root tile 0 and invoke ONE single end-to-end bare-metal command!
+    dev.write_l1(0, AT_MODEL_INPUT_L1_ADDR, input.data(), AT_MODEL_INPUT_BYTES);
+    const AuturboStatus st = dev.run_model(60.0);
+
+    std::vector<float> dev_out(AT_MODEL_OUTPUT_ELEMS, 0.0f);
+    dev.read_l1(0, AT_MODEL_OUTPUT_L1_ADDR, dev_out.data(), AT_MODEL_OUTPUT_BYTES);
+
+    const double us_at_135 = double(st.total_cycles) / 1350.0;
+    std::printf("[Run] mode=%s layers=%u total_cycles=%u est_us@1.35GHz=%.2f us\\n",
+                dev.simulated() ? "ttsim-race" : "p150-silicon",
+                st.layers_executed, st.total_cycles, us_at_135);
+
+    if (do_profile) {{
+        std::vector<uint32_t> lcyc(AT_MODEL_NUM_LAYERS, 0u);
+        dev.read_l1(0, AT_LAYER_CYCLES_ADDR, lcyc.data(), AT_MODEL_NUM_LAYERS * 4u);
+        for (uint32_t l = 0u; l < AT_MODEL_NUM_LAYERS; ++l) {{
+            std::printf("  layer %2u: %8u cycles (%6.2f us @ 1.35 GHz)\\n",
+                        l, lcyc[l], double(lcyc[l]) / 1350.0);
+        }}
+    }}
+
+    if (do_check) {{
+        size_t bit_diffs = 0;
+        double max_abs = 0.0;
+        for (size_t i = 0; i < AT_MODEL_OUTPUT_ELEMS; ++i) {{
+            const uint32_t ga = std::bit_cast<uint32_t>(dev_out[i]);
+            const uint32_t pa = std::bit_cast<uint32_t>(proxy_out[i]);
+            if (ga != pa) {{
+                if (bit_diffs < 8) {{
+                    std::fprintf(stderr, "  DIFF[%zu]: dev=0x%08x (%.6f) vs proxy=0x%08x (%.6f)\\n",
+                                 i, ga, dev_out[i], pa, proxy_out[i]);
+                }}
+                ++bit_diffs;
+            }}
+            max_abs = std::max(max_abs, std::fabs(double(dev_out[i]) - double(proxy_out[i])));
+        }}
+        std::printf("[Gate 2/3: Bit-Exact Check vs Proxy] bit_diffs=%zu max_abs=%.6e\\n", bit_diffs, max_abs);
+        if (bit_diffs > 0) {{
+            std::fprintf(stderr, "FAIL: %zu bit diffs between hardware/sim and device proxy\\n", bit_diffs);
+            return 1;
+        }}
+    }}
+
+    if (!golden_path.empty()) {{
+        const auto golden = load_f32_bin(golden_path, AT_MODEL_OUTPUT_ELEMS);
+        double max_abs = 0.0;
+        for (size_t i = 0; i < golden.size(); ++i) {{
+            max_abs = std::max(max_abs, std::fabs(double(dev_out[i]) - double(golden[i])));
+        }}
+        const double pcc = compute_pcc(dev_out, golden);
+        std::printf("[End-to-End Device vs PyTorch FP32 Golden] PCC=%.6f max_abs_diff=%.6e\\n", pcc, max_abs);
+        if (pcc < 0.999) {{
+            std::fprintf(stderr, "FAIL: End-to-end PCC %.6f < 0.999\\n", pcc);
+            return 1;
+        }}
+    }}
+
+    dev.park();
+    return 0;
+}}
+'''
+
+
+def _run(cmd: List[str], cwd: Path, env: Dict[str, str] | None = None, check_text: str | None = None) -> str:
+    res = subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"Command failed (exit {res.returncode}): {' '.join(cmd)}\n"
+            f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+        )
+    if check_text is not None:
+        return res.stdout + res.stderr
+    return res.stdout
+
+
+def _bin_to_inc(bin_path: Path, inc_path: Path) -> None:
+    data = bin_path.read_bytes()
+    chunks = [", ".join(f"0x{b:02x}" for b in data[i : i + 16]) for i in range(0, len(data), 16)]
+    inc_path.write_text(",\n".join(chunks) + "\n", encoding="utf-8")
+
+
+def emit_and_build_p150(
+    schedule: ATSchedule,
+    params: Dict[str, np.ndarray],
+    spec: TargetSpec,
+    out_dir: Path,
+) -> Dict[str, Path]:
+    """Emit all 4 lockstep artifacts, compile RISC-V firmware, enforce Gate 0, build host binary."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rt_dir = ROOT / "runtime"
+    tools_dir = ROOT / "tools"
+
+    # 1. Generate schedule header & pack weights (.ttimg)
+    sched_h = out_dir / "model_schedule_gen.h"
+    sched_h.write_text(generate_schedule_header(schedule, spec), encoding="utf-8")
+
+    ttimg_path = out_dir / f"{schedule.model_name}.ttimg"
+    sha_hex = pack_weights_ttimg(schedule, params, spec, ttimg_path)
+
+    # 2. Generate host runner + bit-exact proxy source
+    main_cpp = out_dir / "auturbo_main.cpp"
+    main_cpp.write_text(generate_host_runner_cpp(schedule), encoding="utf-8")
+
+    # 3. Compile SFPU fragments + check Blackhole Vector Unit interlock hazards (Gate 0a)
+    sfpu_inc = out_dir / "kernels_auturbo_sfpu.inc"
+    _run(
+        ["python3", str(tools_dir / "sfpu.py"), str(rt_dir / "kernels_auturbo.sfpu"), "-o", str(sfpu_inc)],
+        cwd=out_dir,
+    )
+
+    # 4. Blackhole Design (A) read-race audit check on BRISC firmware (Gate 0b)
+    readcheck_out = _run(
+        [
+            "python3",
+            str(tools_dir / "check_reads.py"),
+            str(rt_dir / "brisc_auturbo.cpp"),
+            str(rt_dir / "read_sites_auturbo.md"),
+        ],
+        cwd=out_dir,
+    )
+    (out_dir / "brisc_auturbo.readcheck").write_text(readcheck_out, encoding="utf-8")
+
+    # 5. Cross-compile BRISC + TRISC0/1/2 with Blackhole SFPI RISC-V GCC 15.1.0
+    sfpi_root = Path(os.environ.get("SFPI_PATH", spec.toolchain["sfpi_default_path"]))
+    sfpi_gxx = str(sfpi_root / "compiler/bin/riscv-tt-elf-g++")
+    sfpi_objcopy = str(sfpi_root / "compiler/bin/riscv-tt-elf-objcopy")
+    sfpi_objdump = str(sfpi_root / "compiler/bin/riscv-tt-elf-objdump")
+
+    sfpi_opts = [
+        "-O2", "-std=gnu++20", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+        "-fno-exceptions", "-fno-rtti", "-fno-threadsafe-statics",
+        "-ffreestanding", "-fno-builtin", "-ffp-contract=off", "-fno-math-errno",
+        "-fno-tree-loop-distribute-patterns",
+        f"-mcpu={spec.toolchain['mcpu']}",
+        f"-march={spec.toolchain['march']}",
+        f"-mabi={spec.toolchain['mabi']}",
+        f"-I{out_dir}",
+        f"-I{rt_dir}",
+        f"-I{rt_dir / 'third_party'}",
+    ]
+    banned_re = re.compile("|".join(spec.hazards.banned_fp_instructions))
+
+    # Build BRISC ELF
+    brisc_elf = out_dir / "brisc_auturbo.elf"
+    _run(
+        [
+            sfpi_gxx, *sfpi_opts, "-Wstack-usage=4096", "-fcallgraph-info=su",
+            "-nostdlib", f"-Wl,-T,{rt_dir / 'brisc.ld'}", "-Wl,--no-warn-rwx-segments",
+            "-o", str(brisc_elf),
+            str(rt_dir / "brisc_entry.S"), str(rt_dir / "brisc_auturbo.cpp"),
+        ],
+        cwd=out_dir,
+    )
+
+    # Gate 0c: TP register preservation check
+    tp_out = _run(["python3", str(tools_dir / "check_tp.py"), sfpi_objdump, str(brisc_elf)], cwd=out_dir)
+    (out_dir / "brisc_auturbo.tpcheck").write_text(tp_out, encoding="utf-8")
+
+    # Gate 0d: BRISC callgraph stack bound check (<= 7,168 B)
+    ci_file = out_dir / "brisc_auturbo.elf-brisc_auturbo.ci"
+    stack_limit = str(spec.tile_processors["brisc_stack_limit_bytes"])
+    stack_out = _run(
+        ["python3", str(tools_dir / "check_stack.py"), str(ci_file), "brisc_main", stack_limit],
+        cwd=out_dir,
+    )
+    (out_dir / "brisc_auturbo.stackcheck").write_text(stack_out, encoding="utf-8")
+
+    # Gate 0e: Banned FP instructions check + objcopy to .bin/.inc
+    dis = _run([sfpi_objdump, "-d", str(brisc_elf)], cwd=out_dir)
+    if banned_re.search(dis):
+        raise RuntimeError(f"Gate 0 FAIL: banned FP instruction found in {brisc_elf.name}")
+    brisc_bin = out_dir / "brisc_auturbo.bin"
+    _run([sfpi_objcopy, "-O", "binary", str(brisc_elf), str(brisc_bin)], cwd=out_dir)
+    _bin_to_inc(brisc_bin, out_dir / "brisc_auturbo.inc")
+
+    # Build TRISC0/1/2 ELFs + banned FP checks
+    lay = spec.l1_layout_defaults
+    trisc_specs = [
+        (0, lay["trisc0_base"], lay["trisc0_bytes"]),
+        (1, lay["trisc1_base"], lay["trisc1_bytes"]),
+        (2, lay["trisc2_base"], lay["trisc2_bytes"]),
+    ]
+    trisc_bins: List[Path] = []
+    for idx, base, nbytes in trisc_specs:
+        elf = out_dir / f"trisc{idx}_auturbo.elf"
+        _run(
+            [
+                sfpi_gxx, *sfpi_opts, "-Os", f"-DTT_TRISC_INDEX={idx}u",
+                "-nostdlib", f"-Wl,-T,{rt_dir / 'trisc.ld'}",
+                f"-Wl,--defsym=trisc_base=0x{base:x}",
+                f"-Wl,--defsym=trisc_bytes=0x{nbytes:x}",
+                "-Wl,--no-warn-rwx-segments",
+                "-o", str(elf),
+                str(rt_dir / "trisc_entry.S"), str(rt_dir / "trisc_auturbo.cpp"),
+            ],
+            cwd=out_dir,
+        )
+        t_dis = _run([sfpi_objdump, "-d", str(elf)], cwd=out_dir)
+        if banned_re.search(t_dis):
+            raise RuntimeError(f"Gate 0 FAIL: banned FP instruction found in {elf.name}")
+        t_bin = out_dir / f"trisc{idx}_auturbo.bin"
+        _run([sfpi_objcopy, "-O", "binary", str(elf), str(t_bin)], cwd=out_dir)
+        _bin_to_inc(t_bin, out_dir / f"trisc{idx}_auturbo.inc")
+        trisc_bins.append(t_bin)
+
+    # 6. Build standalone zero-tt-metal host runner (`auturbo_run`)
+    cxx = os.environ.get("CXX", "g++")
+    host_bin = out_dir / "auturbo_run"
+    _run(
+        [
+            cxx, "-O3", "-std=gnu++20", "-ffp-contract=off", "-march=x86-64-v3",
+            "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-psabi",
+            f"-I{out_dir}", f"-I{rt_dir}", f"-I{rt_dir / 'third_party'}",
+            str(main_cpp),
+            str(rt_dir / "auturbo_device.cpp"),
+            str(rt_dir / "third_party/tt_matvec.cpp"),
+            str(rt_dir / "third_party/q4_math_host.cpp"),
+            "-lpthread", "-ldl", "-lm",
+            "-o", str(host_bin),
+        ],
+        cwd=out_dir,
+    )
+
+    print(
+        f"[AT-Emit + Gate 0 PASS] target={spec.target_id} model={schedule.model_name}\n"
+        f"  firmware: brisc={brisc_bin.stat().st_size}B "
+        f"trisc0={trisc_bins[0].stat().st_size}B trisc1={trisc_bins[1].stat().st_size}B trisc2={trisc_bins[2].stat().st_size}B\n"
+        f"  gates:    sfpu=0 hazards | check_reads=0 unguarded | check_tp=OK | {stack_out.strip()} | banned_fp=0\n"
+        f"  weights:  {ttimg_path.name} ({ttimg_path.stat().st_size} B, sha256={sha_hex[:16]}...)\n"
+        f"  binary:   {host_bin}"
+    )
+
+    return {
+        "schedule_h": sched_h,
+        "ttimg": ttimg_path,
+        "host_bin": host_bin,
+        "brisc_bin": brisc_bin,
+    }

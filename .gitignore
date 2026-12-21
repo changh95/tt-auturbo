@@ -1,0 +1,16 @@
+build/
+__pycache__/
+*.py[cod]
+*.o
+*.d
+*.ci
+*.elf
+*.bin
+*.inc
+*.ttimg
+*.f32
+*.onnx
+*.readcheck
+*.tpcheck
+*.stackcheck
+.pytest_cache/

@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: Apache-2.0
+// Resident TRISC0 (Unpack) / TRISC1 (Math) / TRISC2 (Pack) Tensix FPU engine for tt-auturbo.
+// Compiled with -DTT_TRISC_INDEX=0,1,2; resident at [0x16E000, 0x17C000).
+// Executes exact Blackhole 16-row strip MVMUL (BF16/BFP8/BFP4, LoFi..HiFi4, FP32 output).
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "third_party/ckernel_ops.h"
+#include "third_party/fw.h"
+#include "auturbo_fw_abi.h"
+
+#if TT_TRISC_INDEX == 1
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "kernels_auturbo_sfpu.inc"
+#pragma GCC diagnostic pop
+#endif
+
+#ifndef STALL_SYNC
+#define STALL_SYNC (1 << 1)
+#endif
+#ifndef STALL_CFG
+#define STALL_CFG (1 << 7)
+#endif
+#ifndef WAIT_UNPACK1
+#define WAIT_UNPACK1 (1 << 2)
+#endif
+
+static_assert(TT_TRISC_INDEX < 3u, "TT_TRISC_INDEX must be 0, 1, or 2");
+
+namespace {
+
+static inline volatile AuturboTriscMailbox &mailbox() {
+    return *(volatile AuturboTriscMailbox *)AT_TRISC_MAILBOX(TT_TRISC_INDEX);
+}
+
+static inline volatile AuturboMmDiag &diag() {
+    return *(volatile AuturboMmDiag *)AT_MM_DIAG_ADDR;
+}
+
+static inline uint32_t read_csr_7c0() {
+    uint32_t v = 0u;
+    __asm__ volatile("csrr %0, 0x7c0" : "=r"(v));
+    return v;
+}
+
+static inline void set_dma_reg(uint32_t value) {
+    tensix_instruction(TT_OP_SETDMAREG(0u, value & 0xFFFFu, 0u, 0u));
+    tensix_instruction(TT_OP_SETDMAREG(0u, value >> 16, 0u, 1u));
+}
+
+static inline void set_base_pipelined(L1Base base, uint32_t l1_addr) {
+    set_dma_reg(l1_addr / 16u - 1u);
+    tensix_instruction(TT_OP_WRCFG(0u, 0u, uint32_t(base)));
+}
+
+static inline void wait_tensix(uint32_t wait_mask) {
+    volatile uint32_t *done = (volatile uint32_t *)(TENSIX_REGFILE_BASE + 63u * sizeof(uint32_t));
+    *done = 0u;
+    while (*done) {
+    }
+    tensix_instruction(TT_OP_STALLWAIT(STALL_THCON, wait_mask));
+    tensix_instruction(TT_OP_SETDMAREG(0u, 1u, 0u, 126u));
+    while (!*done) {
+    }
+}
+
+static inline AuturboStripDesc load_strip_desc() {
+    AuturboStripDesc out;
+    FENCE();
+    const auto *src = (const volatile uint32_t *)AT_MM_DESC_ADDR;
+    auto *dst = (uint32_t *)&out;
+    for (uint32_t i = 0u; i < sizeof(AuturboStripDesc) / 4u; ++i) {
+        dst[i] = src[i];
+    }
+    return out;
+}
+
+[[gnu::noinline, gnu::optimize("Os")]] static void thread_setup() {
+    static constexpr uint32_t cleared[] = {0u, 1u, 2u, 3u, 7u, 11u, 41u};
+    for (const uint32_t reg : cleared) {
+        tensix_instruction(TT_OP_SETC16(reg, 0u));
+    }
+    tensix_instruction(TT_OP_SETRWC(0u, 0u, 0u, 0u, 0u, 15u));
+#if TT_TRISC_INDEX == 1
+    TTI_SETC16(12u, 0x0000u); // AddrMod0: nop
+    TTI_SETC16(28u, 0x0000u);
+    TTI_SETC16(15u, 0x0800u); // AddrMod3: SrcB += 8
+    TTI_SETC16(31u, 0x0000u);
+    TTI_SETC16(16u, 0x8000u); // AddrMod4: SrcA stay, SrcB=0, fidelity += 1
+    TTI_SETC16(32u, 0x2000u);
+    TTI_SETC16(18u, 0x8010u); // AddrMod6: SrcA += 16, SrcB=0, clear fidelity
+    TTI_SETC16(34u, 0x8000u);
+    TTI_SETC16(19u, 0x8080u); // AddrMod7: clear SrcA & SrcB, clear fidelity
+    TTI_SETC16(35u, 0x8000u);
+#elif TT_TRISC_INDEX == 2
+    TTI_SETC16(37u, 0x0000u); // AddrMod0: nop
+    TTI_SETC16(38u, 0x0004u); // AddrMod1: source Y += 4 rows
+    TTI_SETC16(39u, 0x0820u); // AddrMod2: clear source Y/carry and destination Y
+    TTI_SETC16(40u, 0x0041u); // AddrMod3: source Y += 1, destination Y += 1
+    TTI_SETADCXX(4u, 15u, 0u);
+    TTI_SETADCZW(4u, 0u, 0u, 0u, 0u, 15u);
+#endif
+    wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1 | WAIT_PACK | WAIT_FPU | WAIT_SFPU);
+}
+
+#if TT_TRISC_INDEX == 0
+
+[[gnu::noinline, gnu::optimize("Os")]] static void strip_init_trisc0(uint32_t x_datums) {
+    TTI_SETC16(5u, 4u);
+    TTI_SETADCXY(3u, 0u, 0u, 0u, 0u, 15u);
+    TTI_SETADCZW(3u, 0u, 0u, 0u, 0u, 15u);
+    tensix_instruction(TT_OP_SETADCXX(1u, 1023u, 0u));
+    tensix_instruction(TT_OP_SETADCXX(2u, x_datums - 1u, 0u));
+    tensix_instruction(TT_OP_SEMINIT(15u, 2u, AT_SEM_EMPTY));
+    tensix_instruction(TT_OP_SEMINIT(15u, 0u, AT_SEM_FILLED));
+    wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1);
+}
+
+static void run_strip_trisc0(const AuturboStripDesc &sd) {
+    const uint32_t g8 = (sd.nt + 7u) >> 3;
+    const uint32_t x_tile_bytes = g8 * 256u;
+    tensix_instruction(TT_OP_SETADCXX(1u, 1023u, 0u));
+    tensix_instruction(TT_OP_SETADCXX(2u, g8 * 128u - 1u, 0u));
+
+    for (uint32_t s = 0u; s < sd.n_strips; ++s) {
+        diag().bc[0] = s;
+        const uint32_t w_l1 = sd.w_base + s * sd.w_strip_bytes;
+        tensix_instruction(TT_OP_STALLWAIT(STALL_CFG | STALL_THCON, WAIT_UNPACK0));
+        set_base_pipelined(L1Base::Unpack0, w_l1);
+        TTI_NOP;
+        TTI_NOP;
+        TTI_NOP;
+        TTI_SETADCZW(1u, 0u, 0u, 0u, 0u, 15u);
+        for (uint32_t k0 = 0u; k0 < sd.k_tiles; k0 += 32u) {
+            const uint32_t k_end = (sd.k_tiles - k0 < 32u) ? (sd.k_tiles - k0) : 32u;
+            tensix_instruction(TT_OP_STALLWAIT(STALL_CFG | STALL_THCON, WAIT_UNPACK1));
+            set_base_pipelined(L1Base::Unpack1, sd.x_addr + k0 * x_tile_bytes);
+            TTI_NOP;
+            TTI_NOP;
+            TTI_NOP;
+            tensix_instruction(TT_OP_SETADC(2u, 0u, 1u, 0u));
+            for (uint32_t lk = 0u; lk < k_end; lk += 4u) {
+                tensix_instruction(TT_OP_SETADC(1u, 0u, 2u, k0 + lk));
+                TTI_UNPACR(0u, 0u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    TTI_UNPACR(1u, 4u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
+                }
+            }
+        }
+    }
+    wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1);
+}
+
+#elif TT_TRISC_INDEX == 1
+
+static void run_strip_trisc1(const AuturboStripDesc &sd) {
+    const uint32_t g8 = (sd.nt + 7u) >> 3;
+    const uint32_t d_last = (g8 - 1u) * 8u;
+    TTI_SETC16(1u, 0u);
+    TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 15u);
+    if (g8 > 1u) {
+        const uint32_t cnt = g8 - 1u;
+        tensix_instruction(TT_OP_REPLAY(0u, cnt, 0u, 1u));
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            tensix_instruction(TT_OP_MVMUL(0u, 0u, 3u, i * 8u));
+        }
+    }
+
+    for (uint32_t s = 0u; s < sd.n_strips; ++s) {
+        diag().bc[1] = s;
+        const uint32_t half = s & 1u;
+        const uint32_t d_off = half ? 256u : 0u;
+        tensix_instruction(TT_OP_SEMWAIT(STALL_MATH | STALL_SYNC, AT_SEM_EMPTY, 1u));
+        tensix_instruction(TT_OP_SEMGET(AT_SEM_EMPTY));
+        tensix_instruction(TT_OP_SETC16(1u, d_off));
+        tensix_instruction(TT_OP_ZEROACC(2u, 0u, 0u, 0u, half));
+        for (uint32_t q = 0u; q < (sd.k_tiles >> 2); ++q) {
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                for (uint32_t ph = 0u; ph + 1u < sd.phases; ++ph) {
+                    if (g8 > 1u) {
+                        tensix_instruction(TT_OP_REPLAY(0u, g8 - 1u, 0u, 0u));
+                    }
+                    tensix_instruction(TT_OP_MVMUL(0u, 0u, 4u, d_last));
+                }
+                if (g8 > 1u) {
+                    tensix_instruction(TT_OP_REPLAY(0u, g8 - 1u, 0u, 0u));
+                }
+                const bool last_j = (j == 3u);
+                tensix_instruction(TT_OP_MVMUL(last_j ? 3u : 2u, 0u, last_j ? 7u : 6u, d_last));
+            }
+        }
+        tensix_instruction(TT_OP_STALLWAIT(STALL_SYNC, WAIT_FPU));
+        tensix_instruction(TT_OP_SEMPOST(AT_SEM_FILLED));
+    }
+    wait_tensix(WAIT_FPU | WAIT_SFPU);
+    TTI_SETC16(1u, 0u);
+}
+
+#elif TT_TRISC_INDEX == 2
+
+static void run_strip_trisc2(const AuturboStripDesc &sd) {
+    const uint32_t g8 = (sd.nt + 7u) >> 3;
+    const uint32_t b4 = g8 << 1;
+    const uint32_t strip_out_b = g8 * 512u; // FP32 output: g8 * 8 rows * 16 cols * 4 B
+
+    TTI_SETC16(37u, 0u);
+    TTI_SETC16(38u, 0x0004u);
+    TTI_SETC16(39u, 0x0820u);
+    TTI_SETC16(40u, 0x0041u);
+    TTI_SETADCXX(4u, 15u, 0u);
+
+    for (uint32_t s = 0u; s < sd.n_strips; ++s) {
+        diag().bc[2] = s;
+        const uint32_t dst_row = (s & 1u) ? 256u : 0u;
+        tensix_instruction(TT_OP_SEMWAIT(STALL_PACK | STALL_THCON | STALL_CFG | STALL_SYNC, AT_SEM_FILLED, 1u));
+        tensix_instruction(TT_OP_SEMGET(AT_SEM_FILLED));
+        TTI_STALLWAIT(STALL_CFG | STALL_THCON, WAIT_PACK);
+        set_base_pipelined(L1Base::Pack, sd.out_addr + s * strip_out_b);
+        TTI_NOP;
+        TTI_NOP;
+        TTI_NOP;
+        tensix_instruction(TT_OP_SETADC(4u, 0u, 1u, dst_row));
+        for (uint32_t b = 0u; b + 1u < b4; ++b) {
+            TTI_PACR(0u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+        }
+        TTI_PACR(0u, 0u, 0u, 2u, 0u, 0u, 0xFu, 0u, 0u, 0u, 0u, 1u);
+        tensix_instruction(TT_OP_STALLWAIT(STALL_SYNC, WAIT_PACK));
+        tensix_instruction(TT_OP_SEMPOST(AT_SEM_EMPTY));
+    }
+    wait_tensix(WAIT_PACK);
+}
+
+#endif
+
+} // namespace
+
+extern "C" [[gnu::optimize("Os")]] void trisc_main() {
+    volatile AuturboTriscMailbox &box = mailbox();
+    uint32_t ping_count = 0u;
+    box.args[4] = AT_TRISC_ALIVE | TT_TRISC_INDEX;
+    FENCE();
+    uint32_t seen = box.done;
+    for (;;) {
+        FENCE();
+        const uint32_t seq = box.seq;
+        if (seq == seen) {
+            continue;
+        }
+        const uint32_t cmd = box.cmd;
+        if (cmd == AT_TRISC_CMD_PARK) {
+            box.done = seq;
+            FENCE();
+            for (;;) {
+                FENCE();
+            }
+        }
+        uint32_t args[4];
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            args[i] = box.args[i];
+        }
+        if (cmd == AT_TRISC_CMD_SETUP) {
+            thread_setup();
+            box.args[3] = 0x5E700000u | TT_TRISC_INDEX;
+        } else if (cmd == AT_TRISC_CMD_PING) {
+            ++ping_count;
+            box.args[1] = read_csr_7c0() & AT_CSR_CFG0_HARDENED_MASK;
+            box.args[2] = ping_count;
+            box.args[3] = (args[0] ^ (0x50494E00u | TT_TRISC_INDEX)) + (TT_TRISC_INDEX + 1u);
+#if TT_TRISC_INDEX == 0
+        } else if (cmd == AT_TRISC_CMD_STRIP_INIT) {
+            strip_init_trisc0(args[0]);
+#endif
+        } else if (cmd == AT_TRISC_CMD_STRIP_MM) {
+            const AuturboStripDesc sd = load_strip_desc();
+#if TT_TRISC_INDEX == 0
+            run_strip_trisc0(sd);
+#elif TT_TRISC_INDEX == 1
+            run_strip_trisc1(sd);
+#else
+            run_strip_trisc2(sd);
+#endif
+        }
+        FENCE();
+        box.done = seq;
+        FENCE();
+        seen = seq;
+    }
+}
