@@ -124,6 +124,8 @@
 #define AT_ACT_GELU            1u
 #define AT_ACT_SILU            2u
 #define AT_ACT_RELU            3u
+#define AT_ACT_SWIGLU_GU       4u
+#define AT_ACT_GEGLU_GU        5u
 
 #define AT_NORM_NONE           0u
 #define AT_NORM_LAYERNORM      1u
@@ -157,13 +159,15 @@ struct AuturboConfig {
     uint32_t col;
     uint32_t mcast_count;
     uint32_t mcast_rects[AT_MCAST_MAX_RECTS][2];
+    uint32_t active_mcast_count;
+    uint32_t active_mcast_rects[AT_MCAST_MAX_RECTS][2];
     uint32_t dram_noc0[AT_DRAM_CHANNELS];
     uint32_t dram_noc1[AT_DRAM_CHANNELS];
     uint32_t pcie_coord;
     uint32_t host_out_lo;
     uint32_t host_out_hi;
     uint32_t test_flags;
-    uint32_t pad[3];
+    uint32_t pad[2];
 };
 
 struct AuturboCmd {

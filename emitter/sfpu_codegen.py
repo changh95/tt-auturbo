@@ -440,10 +440,36 @@ def compile_sfpu_kernels(kernels: List[Tuple[str, SfpuExpr]]) -> Tuple[str, str]
 
 
 def default_sfpu_kernel_library() -> Tuple[str, str]:
-    """Generate the standard orthogonal SFPU activation library for TRISC1 in-DST fusion."""
-    return compile_sfpu_kernels([
+    """Generate the standard orthogonal SFPU activation + dual-DST gated library for TRISC1."""
+    sfpu_base, host_base = compile_sfpu_kernels([
         ("at_sfpu_gelu_tanh", gelu_tanh(var("x"))),
         ("at_sfpu_silu", silu(var("x"))),
         ("at_sfpu_relu", relu(var("x"))),
         ("at_sfpu_hard_swish", hard_swish(var("x"))),
     ])
+    sfpu_gated = """
+# Dual-DST in-place 32-lane Hardware SFPU SwiGLU & GeGLU (gate in g_row, up in u_row -> g_row).
+@sfpu(offsets=('g_row', 'u_row'))
+def at_sfpu_swiglu(g_row, u_row):
+    sfpstore(sfpmul(at_sfpu_silu_half(sfpload(g_row)), sfpload(u_row)), g_row)
+    sfpstore(sfpmul(at_sfpu_silu_half(sfpload(g_row + 2)), sfpload(u_row + 2)), g_row + 2)
+
+@sfpu(offsets=('g_row', 'u_row'))
+def at_sfpu_geglu(g_row, u_row):
+    sfpstore(sfpmul(at_sfpu_gelu_tanh_half(sfpload(g_row)), sfpload(u_row)), g_row)
+    sfpstore(sfpmul(at_sfpu_gelu_tanh_half(sfpload(g_row + 2)), sfpload(u_row + 2)), g_row + 2)
+"""
+    host_gated = """
+static inline float at_sfpu_swiglu_host_exact(float gf, float uf) {
+    const uint32_t g = q4_bits(at_sfpu_silu_host_exact(gf));
+    const uint32_t u = q4_bits(uf);
+    return q4_float(q4_sfpu_mul(g, u));
+}
+
+static inline float at_sfpu_geglu_host_exact(float gf, float uf) {
+    const uint32_t g = q4_bits(at_sfpu_gelu_tanh_host_exact(gf));
+    const uint32_t u = q4_bits(uf);
+    return q4_float(q4_sfpu_mul(g, u));
+}
+"""
+    return sfpu_base + sfpu_gated, host_base + host_gated

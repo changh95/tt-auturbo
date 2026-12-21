@@ -15,8 +15,9 @@ Architecture (mirrors ACT / Diffusion Policy-T / Pi-0.5 Action Expert):
               SwiGLU FFN: silu(W_gate(256->512)) * W_up(256->512) -> W_down(512->256) + Residual
   - Head:   RMSNorm(256) [folded into out_head] -> Linear(256 -> 32) velocity prediction
 
-Total: ~3.95M params, 44 Linear layers, 13 folded RMSNorms, 12 RoPEs, 6 FlashAttns, 6 SwiGLUs
--> 80 Persistent Megakernel steps in ONE single launch, 100% L1-pinned across 32 Blackhole tiles,
+Total: 3.36M params, 44 Linear layers, 13 folded RMSNorms, 12 RoPEs, 6 FlashAttns, 6 SwiGLUs
+-> 56 Persistent Megakernel steps in ONE single launch (via dual-DST HW SFPU SwiGLU fusion,
+   horizontal QKV fanout fusion, and direct-to-x_tiled fusion), 100% L1-pinned across 72 Blackhole tiles,
    formally certified by Anthropic's real AnTT Dual-Kernel (antt-judge + Aeneas antt-proved, axioms: none)!
 """
 
@@ -156,8 +157,8 @@ def main() -> int:
             golden_output=golden_out,
             out_root=args.out,
             target_pcc=0.999,
-            tile_candidates=[16, 32],
-            verify_top_k=1,
+            tile_candidates=[32, 36, 48, 60, 72, 120],
+            verify_top_k=2,
             run_sim=(not args.skip_sim),
         )
         return 0

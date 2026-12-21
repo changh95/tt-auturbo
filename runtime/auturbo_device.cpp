@@ -481,6 +481,33 @@ Device::Device(uint32_t id, const std::string &sim_path, uint32_t active_tiles)
     const size_t ntiles = coords_.size();
     cfgs_.assign(ntiles, AuturboConfig{});
     const auto &mrects = use_full_mcast_ ? mcast_full_ : mcast_safe_;
+    // Build compact active-subgrid multicast rectangles covering only active rows [0 .. active_rows-1].
+    const uint32_t active_rows = std::min(grid_rows_, (active_tiles_ + grid_cols_ - 1u) / grid_cols_);
+    std::vector<std::pair<uint32_t, uint32_t>> active_mrects;
+    const uint32_t ay_lo = ys.front();
+    const uint32_t ay_hi = ys[active_rows - 1u];
+    const auto rect_rows = [&](uint32_t x0, uint32_t x1) {
+        uint32_t dests = 0u;
+        for (uint32_t c : coords_) {
+            const uint32_t x = c & 63u, y = c >> 6;
+            dests += (x >= x0 && x <= x1 && y >= ay_lo && y <= ay_hi && c != coords_.front()) ? 1u : 0u;
+        }
+        const uint32_t coord = (x0 << 12) | (ay_lo << 18) | x1 | (ay_hi << 6);
+        return std::make_pair(coord, dests);
+    };
+    if (use_full_mcast_) {
+        active_mrects.push_back(rect_rows(xs.front(), xs.back()));
+    } else {
+        for (size_t i = 0; i < xs.size();) {
+            size_t j = i + 1;
+            while (j < xs.size() && xs[j] == xs[j - 1] + 1u && physical_of[xs[j]] == physical_of[xs[j - 1]] + 1u) {
+                ++j;
+            }
+            active_mrects.push_back(rect_rows(xs[i], xs[j - 1]));
+            i = j;
+        }
+    }
+
     for (size_t t = 0; t < ntiles; ++t) {
         AuturboConfig &pc = cfgs_[t];
         pc.tile_idx = uint32_t(t);
@@ -496,6 +523,11 @@ Device::Device(uint32_t id, const std::string &sim_path, uint32_t active_tiles)
         for (size_t r = 0; r < mrects.size() && r < AT_MCAST_MAX_RECTS; ++r) {
             pc.mcast_rects[r][0] = mrects[r].first;
             pc.mcast_rects[r][1] = mrects[r].second;
+        }
+        pc.active_mcast_count = uint32_t(active_mrects.size());
+        for (size_t r = 0; r < active_mrects.size() && r < AT_MCAST_MAX_RECTS; ++r) {
+            pc.active_mcast_rects[r][0] = active_mrects[r].first;
+            pc.active_mcast_rects[r][1] = active_mrects[r].second;
         }
         pc.pcie_coord = pcie_coord;
         pc.host_out_lo = uint32_t(d.host_physical);

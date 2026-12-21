@@ -138,6 +138,15 @@ def verify_schedule(
             fail(1, "LAYER_OUTPUT_ADDR", f"Layer {lyr.name} output_l1_addr 0x{lyr.output_l1_addr:x} outside scratch")
         if lyr.input_l1_addr == lyr.output_l1_addr:
             fail(1, "LAYER_INPLACE_CLOBBER", f"Layer {lyr.name} input and output share L1 addr 0x{lyr.input_l1_addr:x}")
+        if lyr.extra_output_l1_addrs:
+            all_outs = [lyr.output_l1_addr, *lyr.extra_output_l1_addrs]
+            if len(set(all_outs)) != len(all_outs):
+                fail(1, "LAYER_MULTI_OUT_ALIAS", f"Layer {lyr.name} horizontal fanout outputs alias in L1")
+            for ea in lyr.extra_output_l1_addrs:
+                if not (scratch_lo <= ea < scratch_hi):
+                    fail(1, "LAYER_EXTRA_OUT_ADDR", f"Layer {lyr.name} extra_output_l1_addr 0x{ea:x} outside scratch")
+                if ea == lyr.input_l1_addr:
+                    fail(1, "LAYER_INPLACE_CLOBBER", f"Layer {lyr.name} input aliases extra output 0x{ea:x}")
         if lyr.residual_l1_addr != 0:
             if lyr.residual_l1_addr == lyr.output_l1_addr:
                 fail(1, "LAYER_RESIDUAL_CLOBBER", f"Layer {lyr.name} residual overlaps output 0x{lyr.output_l1_addr:x}")

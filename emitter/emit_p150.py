@@ -33,7 +33,7 @@ from targets.target_spec import TargetSpec
 ROOT = Path(__file__).resolve().parent.parent
 
 FMT_CODE = {"BF16": 5, "BFP8": 6, "BFP4": 7}
-ACT_CODE = {"NONE": 0, "GELU": 1, "SILU": 2, "RELU": 3}
+ACT_CODE = {"NONE": 0, "GELU": 1, "SILU": 2, "RELU": 3, "SWIGLU_GU": 4, "GEGLU_GU": 5}
 NORM_CODE = {"NONE": 0, "LAYERNORM": 1, "RMSNORM": 2}
 KOP_CODE = {"LINEAR_FUSED": 0, "NORM": 1, "ROPE": 2, "FLASH_ATTN": 3, "GATED_ACT": 4, "IM2COL": 5, "CONCAT_C": 6}
 GATED_CODE = {"NONE": 0, "SWIGLU": 1, "GEGLU": 2, "MUL": 3, "ADD": 4}
@@ -120,7 +120,13 @@ def pack_weights_ttimg(
         strips: List[bytes] = []
 
         if lyr.op_kind == "LINEAR_FUSED":
-            w_raw = np.asarray(params[lyr.weight_param], dtype=np.float32)
+            if lyr.extra_weight_params:
+                w_raw = np.concatenate(
+                    [np.asarray(params[p], dtype=np.float32) for p in [lyr.weight_param, *lyr.extra_weight_params]],
+                    axis=0,
+                )
+            else:
+                w_raw = np.asarray(params[lyr.weight_param], dtype=np.float32)
             w_pad = np.zeros((lyr.n_padded, lyr.k_padded), dtype=np.float32)
             w_pad[: lyr.n_logical, : lyr.k_logical] = w_raw
             if lyr.bias_param is not None and lyr.bias_l1_bytes > 0:
@@ -129,10 +135,20 @@ def pack_weights_ttimg(
                 b_pad[: lyr.n_logical] = b_raw
                 b_bytes = np.ascontiguousarray(b_pad, dtype="<f4").tobytes()
             n_strips = lyr.n_padded // spec.compute.tile_dim
-            strips = [
-                pack_strip_16(w_pad[s * 16 : (s + 1) * 16, :], lyr.k_padded, lyr.weight_format)
-                for s in range(n_strips)
-            ]
+            if lyr.weight_param2 is not None:
+                w2_raw = np.asarray(params[lyr.weight_param2], dtype=np.float32)
+                w2_pad = np.zeros((lyr.n_padded, lyr.k_padded), dtype=np.float32)
+                w2_pad[: lyr.n_logical, : lyr.k_logical] = w2_raw
+                strips = [
+                    pack_strip_16(w_pad[s * 16 : (s + 1) * 16, :], lyr.k_padded, lyr.weight_format)
+                    + pack_strip_16(w2_pad[s * 16 : (s + 1) * 16, :], lyr.k_padded, lyr.weight_format)
+                    for s in range(n_strips)
+                ]
+            else:
+                strips = [
+                    pack_strip_16(w_pad[s * 16 : (s + 1) * 16, :], lyr.k_padded, lyr.weight_format)
+                    for s in range(n_strips)
+                ]
         elif lyr.op_kind == "ROPE":
             aux_bytes = _precompute_rope_table(lyr.m_logical, lyr.head_dim, lyr.rope_theta)
 
@@ -240,6 +256,13 @@ def generate_schedule_header(schedule: ATSchedule, spec: TargetSpec) -> str:
         "    uint32_t im2col_pw;",
         "    uint32_t concat_c0;",
         "    uint32_t concat_c1;",
+        "    uint32_t norm_to_xtiled;",
+        "    uint32_t out_to_xtiled;",
+        "    uint32_t shard_row;",
+        "    uint32_t out_count;",
+        "    uint32_t out_l1_addrs[3];",
+        "    uint32_t out_n_logical[3];",
+        "    uint32_t out_strip_end[3];",
         "};",
         "",
         "struct AtTileShard {",
@@ -249,6 +272,7 @@ def generate_schedule_header(schedule: ATSchedule, spec: TargetSpec) -> str:
         "};",
         "",
         f"static constexpr uint32_t AT_MODEL_NUM_LAYERS = {len(schedule.layers)}u;",
+        f"static constexpr uint32_t AT_MODEL_NUM_LINEAR_LAYERS = {max(1, sum(1 for l in schedule.layers if l.op_kind == 'LINEAR_FUSED'))}u;",
         f"static constexpr uint32_t AT_MODEL_ACTIVE_TILES = {schedule.active_tiles}u;",
         f"static constexpr uint32_t AT_MODEL_INPUT_L1_ADDR = 0x{in_region.addr:08x}u;",
         f"static constexpr uint32_t AT_MODEL_INPUT_BYTES = {in_elems * 4}u;",
@@ -264,8 +288,27 @@ def generate_schedule_header(schedule: ATSchedule, spec: TargetSpec) -> str:
         "static constexpr AtLayerDesc AT_MODEL_LAYERS[AT_MODEL_NUM_LAYERS] = {",
     ]
 
+    linear_layers_list = []
     for lyr in schedule.layers:
         sb = spec.strip_bytes(lyr.weight_format, lyr.k_padded) if lyr.op_kind == "LINEAR_FUSED" else 0
+        if lyr.op_kind == "LINEAR_FUSED":
+            shard_row = len(linear_layers_list)
+            linear_layers_list.append(lyr)
+        else:
+            shard_row = 0xFFFFFFFF
+        out_count = 1 + len(lyr.extra_output_l1_addrs)
+        n0 = lyr.n_logical - sum(lyr.extra_output_n_logical)
+        out_addrs = ([lyr.output_l1_addr, *lyr.extra_output_l1_addrs] + [0, 0, 0])[:3]
+        out_ns = ([n0, *lyr.extra_output_n_logical] + [0, 0, 0])[:3]
+        if out_count > 1:
+            acc_s = 0
+            se = []
+            for ni in [n0, *lyr.extra_output_n_logical]:
+                acc_s += ni // spec.compute.tile_dim
+                se.append(acc_s)
+            strip_ends = (se + [0, 0, 0])[:3]
+        else:
+            strip_ends = [lyr.n_padded // spec.compute.tile_dim, 0, 0]
         lines.append(
             f"    {{{KOP_CODE[lyr.op_kind]}u, {lyr.m_logical}u, {lyr.m_padded}u, "
             f"{lyr.k_logical}u, {lyr.k_padded}u, {lyr.n_logical}u, {lyr.n_padded}u, {sb}u, "
@@ -279,17 +322,27 @@ def generate_schedule_header(schedule: ATSchedule, spec: TargetSpec) -> str:
             f"{lyr.im2col_h_in}u, {lyr.im2col_w_in}u, {lyr.im2col_c_in}u, "
             f"{lyr.im2col_h_out}u, {lyr.im2col_w_out}u, {lyr.im2col_kh}u, {lyr.im2col_kw}u, "
             f"{lyr.im2col_sh}u, {lyr.im2col_sw}u, {lyr.im2col_ph}u, {lyr.im2col_pw}u, "
-            f"{lyr.concat_c0}u, {lyr.concat_c1}u}},"
+            f"{lyr.concat_c0}u, {lyr.concat_c1}u, {1 if lyr.norm_to_xtiled else 0}u, "
+            f"{1 if lyr.out_to_xtiled else 0}u, {shard_row}u, {out_count}u, "
+            f"{{0x{out_addrs[0]:08x}u, 0x{out_addrs[1]:08x}u, 0x{out_addrs[2]:08x}u}}, "
+            f"{{{out_ns[0]}u, {out_ns[1]}u, {out_ns[2]}u}}, "
+            f"{{{strip_ends[0]}u, {strip_ends[1]}u, {strip_ends[2]}u}}}},"
         )
     lines.append("};")
     lines.append("")
-    lines.append("static constexpr AtTileShard AT_MODEL_SHARDS[AT_MODEL_NUM_LAYERS][AT_MODEL_ACTIVE_TILES] = {")
-    for lyr in schedule.layers:
+    lines.append("static constexpr AtTileShard AT_MODEL_SHARDS[AT_MODEL_NUM_LINEAR_LAYERS][AT_MODEL_ACTIVE_TILES] = {")
+    if linear_layers_list:
+        for lyr in linear_layers_list:
+            lines.append("    {")
+            for sh in lyr.shards:
+                lines.append(
+                    f"        {{{sh.strip_start}u, {sh.strip_count}u, 0x{sh.pin_l1_addr:08x}u}},"
+                )
+            lines.append("    },")
+    else:
         lines.append("    {")
-        for sh in lyr.shards:
-            lines.append(
-                f"        {{{sh.strip_start}u, {sh.strip_count}u, 0x{sh.pin_l1_addr:08x}u}},"
-            )
+        for _ in range(schedule.active_tiles):
+            lines.append("        {0u, 0u, 0x00000000u},")
         lines.append("    },")
     lines.append("};")
     lines.append("")
@@ -510,12 +563,15 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
             }
             uint32_t a_face[16][16];
             uint32_t b_row[16];
+            const bool is_gu = (lyr.activation == AT_ACT_SWIGLU_GU || lyr.activation == AT_ACT_GEGLU_GU);
             const bool hw_sfpu_act = lw.bias.empty() && (lyr.activation != AT_ACT_NONE);
             for (const auto &sh : lw.shards) {
                 for (uint32_t s = 0u; s < sh.strip_count; ++s) {
-                    const uint8_t *strip = sh.bytes.data() + s * lyr.strip_bytes;
+                    const uint8_t *strip = sh.bytes.data() + s * (is_gu ? (2u * lyr.strip_bytes) : lyr.strip_bytes);
+                    const uint8_t *strip_u = is_gu ? (strip + lyr.strip_bytes) : nullptr;
                     for (uint32_t r = 0u; r < lyr.m_logical; ++r) {
                         uint32_t dst[16] = {};
+                        uint32_t dst_u[16] = {};
                         const uint16_t *xr = x_bf16.data() + r * lyr.k_padded;
                         for (uint32_t k = 0u; k < kt; ++k) {
                             unpack_strip_face_srca(strip, kt, k, lyr.weight_format, a_face);
@@ -526,11 +582,27 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
                                 tt_mvmul_row_phase(a_face, b_row, ph, dst);
                             }
                         }
+                        if (is_gu) {
+                            for (uint32_t k = 0u; k < kt; ++k) {
+                                unpack_strip_face_srca(strip_u, kt, k, lyr.weight_format, a_face);
+                                for (uint32_t i = 0u; i < 16u; ++i) {
+                                    b_row[i] = uint32_t(xr[k * 16u + i]) << 3;
+                                }
+                                for (uint32_t ph = 0u; ph < lyr.fidelity; ++ph) {
+                                    tt_mvmul_row_phase(a_face, b_row, ph, dst_u);
+                                }
+                            }
+                        }
                         for (uint32_t i = 0u; i < 16u; ++i) {
                             const uint32_t c_idx = (sh.strip_start + s) * 16u + i;
                             if (c_idx >= lyr.n_logical) continue;
                             float v = q4_float(dst[i]);
-                            if (hw_sfpu_act) {
+                            if (is_gu) {
+                                const float vu = q4_float(dst_u[i]);
+                                v = (lyr.activation == AT_ACT_SWIGLU_GU)
+                                        ? at_sfpu_swiglu_host_exact(v, vu)
+                                        : at_sfpu_geglu_host_exact(v, vu);
+                            } else if (hw_sfpu_act) {
                                 if (lyr.activation == AT_ACT_GELU) v = at_sfpu_gelu_tanh_host_exact(v);
                                 else if (lyr.activation == AT_ACT_SILU) v = at_sfpu_silu_host_exact(v);
                                 else if (lyr.activation == AT_ACT_RELU) v = at_sfpu_relu_host_exact(v);
@@ -539,7 +611,18 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
                                 v = at_apply_activation(v, lyr.activation);
                             }
                             if (res_v) v = q4_add(v, res_v[r * lyr.n_logical + c_idx]);
-                            out_v[r * lyr.n_logical + c_idx] = v;
+                            if (lyr.out_count > 1u) {
+                                const uint32_t g_s = sh.strip_start + s;
+                                uint32_t b = 0u, base_s = 0u;
+                                while (b + 1u < lyr.out_count && g_s >= lyr.out_strip_end[b]) {
+                                    base_s = lyr.out_strip_end[b];
+                                    ++b;
+                                }
+                                const uint32_t dst_col = (g_s - base_s) * 16u + i;
+                                l1_f32(lyr.out_l1_addrs[b])[r * lyr.out_n_logical[b] + dst_col] = v;
+                            } else {
+                                out_v[r * lyr.n_logical + c_idx] = v;
+                            }
                         }
                     }
                 }
@@ -911,7 +994,7 @@ def emit_and_build_p150(
     brisc_elf = out_dir / "brisc_auturbo.elf"
     _run(
         [
-            sfpi_gxx, *sfpi_opts, "-Wstack-usage=4096", "-fcallgraph-info=su",
+            sfpi_gxx, *sfpi_opts, "-Wstack-usage=5632", "-fcallgraph-info=su",
             "-nostdlib", f"-Wl,-T,{rt_dir / 'brisc.ld'}", "-Wl,--no-warn-rwx-segments",
             "-o", str(brisc_elf),
             str(rt_dir / "brisc_entry.S"), str(rt_dir / "brisc_auturbo.cpp"),

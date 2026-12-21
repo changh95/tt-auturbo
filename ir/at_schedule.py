@@ -152,6 +152,17 @@ class FusedLayerPlan:
     im2col_pw: int = 0
     concat_c0: int = 0
     concat_c1: int = 0
+    # Secondary weight param for fused dual-DST GATED_LINEAR (W_gate + W_up -> SwiGLU/GeGLU in TRISC1 SFPU).
+    weight_param2: Optional[str] = None
+    # True when a NORM step's output is consumed exclusively by LINEAR/GATED_LINEAR (enables direct BF16 x_tiled!).
+    norm_to_xtiled: bool = False
+    # True when a LINEAR_FUSED step's output is consumed exclusively by the immediately following LINEAR_FUSED.
+    out_to_xtiled: bool = False
+    # Horizontal fanout Linear fusion (e.g. Q/K/V or multi-branch Linear sharing identical input x_tiled).
+    extra_weight_params: List[str] = field(default_factory=list)
+    extra_output_tensors: List[str] = field(default_factory=list)
+    extra_output_l1_addrs: List[int] = field(default_factory=list)
+    extra_output_n_logical: List[int] = field(default_factory=list)
 
 
 @dataclass

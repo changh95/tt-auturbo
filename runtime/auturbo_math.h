@@ -233,9 +233,10 @@ static inline void at_rope_head(const float *in, float *out, uint32_t out_row_st
     }
 }
 
-// Online-Softmax Multi-Head / GQA / MQA FlashAttention for query rows [qi_start..qi_end) of head `hq_idx`.
-// Stages K_head, Q_row, and acc in 1-cycle local RISC-V SRAM when seq * dh <= 512,
-// strictly bit-exact (0 bit diffs) and within BRISC's 7,168 B callgraph stack limit.
+// 2-Pass Local-SRAM FlashAttention for query rows [qi_start..qi_end) of head `hq_idx`.
+// Stages K_head, V_head, Q_row, scores, and acc in 1-cycle local RISC-V SRAM when
+// seq * dh <= 512 && seq <= 64 && dh <= 64: eliminates repeated uncached L1 reads of V,
+// halves q4_exp calls, and preserves exact 0-bit-diff parity with the host proxy.
 AT_STACK_HELPER void at_flash_attn_rows(const float *Q, const float *K, const float *V,
                                         float *out, uint32_t out_row_stride, uint32_t out_head_offset,
                                         uint32_t seq, uint32_t hq, uint32_t hkv, uint32_t dh,
@@ -246,16 +247,31 @@ AT_STACK_HELPER void at_flash_attn_rows(const float *Q, const float *K, const fl
     const uint32_t rep = hq / hkv;
     const uint32_t kvh = hq_idx / rep;
 
-    if (seq * dh <= 512u && dh <= 64u) {
+    if (seq * dh <= 512u && dh <= 64u && seq <= 64u) {
         float k_loc[512];
+        float v_loc[512];
         float q_loc[64];
+        float scores[64];
         float acc[64];
         const uint32_t k_max = causal ? qi_end : seq;
+        const bool dh4 = ((dh & 3u) == 0u);
         for (uint32_t ki = 0u; ki < k_max; ++ki) {
             const float *kr = K + ki * kv_stride + kvh * dh;
+            const float *vr = V + ki * kv_stride + kvh * dh;
             float *kd = k_loc + ki * dh;
-            for (uint32_t d = 0u; d < dh; ++d) {
-                kd[d] = kr[d];
+            float *vd = v_loc + ki * dh;
+            if (dh4) {
+                for (uint32_t d = 0u; d < dh; d += 4u) {
+                    const float k0 = kr[d + 0u], k1 = kr[d + 1u], k2 = kr[d + 2u], k3 = kr[d + 3u];
+                    kd[d + 0u] = k0; kd[d + 1u] = k1; kd[d + 2u] = k2; kd[d + 3u] = k3;
+                    const float v0 = vr[d + 0u], v1 = vr[d + 1u], v2 = vr[d + 2u], v3 = vr[d + 3u];
+                    vd[d + 0u] = v0; vd[d + 1u] = v1; vd[d + 2u] = v2; vd[d + 3u] = v3;
+                }
+            } else {
+                for (uint32_t d = 0u; d < dh; ++d) {
+                    kd[d] = kr[d];
+                    vd[d] = vr[d];
+                }
             }
         }
         for (uint32_t qi = qi_start; qi < qi_end; ++qi) {
@@ -266,23 +282,24 @@ AT_STACK_HELPER void at_flash_attn_rows(const float *Q, const float *K, const fl
             }
             const uint32_t k_end = causal ? (qi + 1u) : seq;
             float m = -1.0e30f;
-            float l = 0.0f;
             for (uint32_t ki = 0u; ki < k_end; ++ki) {
                 const float *k_row = k_loc + ki * dh;
-                const float *v_row = V + ki * kv_stride + kvh * dh;
                 float dot = 0.0f;
                 for (uint32_t d = 0u; d < dh; ++d) {
                     dot = q4_fma(q_loc[d], k_row[d], dot);
                 }
-                const float score = q4_mul(dot, scale);
-                const float m_new = (score > m) ? score : m;
-                const float alpha = (ki == 0u) ? 0.0f : q4_exp(q4_sub(m, m_new));
-                const float p = q4_exp(q4_sub(score, m_new));
-                l = q4_fma(l, alpha, p);
+                const float sc = q4_mul(dot, scale);
+                scores[ki] = sc;
+                if (sc > m) m = sc;
+            }
+            float l = 0.0f;
+            for (uint32_t ki = 0u; ki < k_end; ++ki) {
+                const float p = q4_exp(q4_sub(scores[ki], m));
+                l = q4_add(l, p);
+                const float *v_row = v_loc + ki * dh;
                 for (uint32_t d = 0u; d < dh; ++d) {
-                    acc[d] = q4_fma(acc[d], alpha, q4_mul(p, v_row[d]));
+                    acc[d] = q4_fma(p, v_row[d], acc[d]);
                 }
-                m = m_new;
             }
             const float inv_l = q4_recip(l);
             float *o_row = out + (qi - qi_start) * out_row_stride + out_head_offset;

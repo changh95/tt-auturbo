@@ -4,10 +4,15 @@
 Compiles arbitrary static batch=1 SSA DAGs across the 4 orthogonal hardware
 execution families into ONE Descriptor-Driven Persistent Megakernel schedule:
   - LINEAR_FUSED: [Single-consumer Norm] -> 3-TRISC STRIP_MM -> [Bias] -> [SFPU/BRISC Act] -> [Residual Add]
-  - NORM:         Shared multi-consumer folded LayerNorm/RMSNorm (e.g. feeding Q/K/V or Gate/Up)
-  - ROPE:         Split-half Rotary Position Embeddings using precomputed L1 (cos, sin) tables
-  - FLASH_ATTN:   Head-sharded Online-Softmax Multi-Head / GQA / MQA Scaled Dot-Product Attention
+                  Supports Dual-DST Gated Linear (W_gate + W_up -> SwiGLU/GeGLU in TRISC1 HW SFPU),
+                  Horizontal Fanout Linear Fusion (up to 3 sibling Linears sharing x_tiled, e.g. Q/K/V),
+                  and Direct-to-x_tiled Linear->Linear producer-consumer fusion.
+  - NORM:         Shared multi-consumer folded LayerNorm/RMSNorm (direct BF16 x_tiled fast path)
+  - ROPE:         2D (head, pos)-sharded Split-Half Rotary Position Embeddings
+  - FLASH_ATTN:   Head-aligned 2D-sharded Local-SRAM Multi-Head / GQA / MQA FlashAttention
   - GATED_ACT:    SwiGLU, GeGLU, elementwise Mul, or general residual Add
+  - IM2COL:       NHWC row-sharded Conv2d lowering
+  - CONCAT_C:     NHWC channel concatenation
 """
 
 from __future__ import annotations
@@ -31,13 +36,18 @@ from optimizer.l1_planner import (
     build_base_persistent_regions,
     plan_weights_and_handoff,
 )
-from targets.blackhole_p150.cost_model import estimate_linear_layer
+from targets.blackhole_p150.cost_model import (
+    estimate_flash_attn_layer,
+    estimate_linear_layer,
+    estimate_norm_layer,
+    estimate_rope_layer,
+)
 from targets.target_spec import TargetSpec
 
 
 @dataclass
 class _RawStep:
-    op_kind: str  # LINEAR_FUSED | NORM | ROPE | FLASH_ATTN | GATED_ACT
+    op_kind: str  # LINEAR_FUSED | NORM | ROPE | FLASH_ATTN | GATED_ACT | IM2COL | CONCAT_C
     source_op_ids: List[str]
     input_tensor: str
     output_tensor: str
@@ -47,10 +57,15 @@ class _RawStep:
     pre_norm: str = "NONE"
     norm_eps: float = 1e-5
     weight_param: str = ""
+    weight_param2: Optional[str] = None
     bias_param: Optional[str] = None
     activation: str = "NONE"
     precision_hint: Optional[str] = None
     fidelity_hint: Optional[int] = None
+    norm_to_xtiled: bool = False
+    out_to_xtiled: bool = False
+    extra_weight_params: List[str] = field(default_factory=list)
+    extra_output_tensors: List[str] = field(default_factory=list)
     num_q_heads: int = 0
     num_kv_heads: int = 0
     head_dim: int = 0
@@ -66,16 +81,41 @@ class _RawStep:
 def _lower_dag_to_steps(graph: ATGraph) -> List[_RawStep]:
     """Fuse opportunistic Linear chains while preserving arbitrary DAG branches (QKV, Gate/Up, Residuals)."""
     consumers: Dict[str, List[OpNode]] = defaultdict(list)
+    prod_of: Dict[str, OpNode] = {}
     for n in graph.nodes:
+        for o in n.outputs:
+            prod_of[o] = n
         for inp in n.inputs:
             consumers[inp].append(n)
+
+    # Pre-detect dual-DST fused SwiGLU/GeGLU patterns:
+    #   SwiGLU(Linear(x, W_g, no_bias), Linear(x, W_u, no_bias)) -> ONE LINEAR_FUSED with TRISC1 HW SFPU!
+    fused_gu_gate_ids: Dict[str, Tuple[OpNode, OpNode, OpNode]] = {}  # gate_lin_id -> (gate_lin, up_lin, glu_node)
+    fused_gu_skip_ids = set()
+    fmt_rank = {"BFP4": 0, "BFP8": 1, "BF16": 2}
+    for n in graph.nodes:
+        if n.op_type in ("SwiGLU", "GeGLU"):
+            g_t, u_t = n.inputs[0], n.inputs[1]
+            pg, pu = prod_of.get(g_t), prod_of.get(u_t)
+            if (
+                pg is not None and pu is not None
+                and pg.op_type == "Linear" and pu.op_type == "Linear"
+                and pg.inputs[0] == pu.inputs[0]
+                and "bias" not in pg.params and "bias" not in pu.params
+                and len(consumers[g_t]) == 1 and len(consumers[u_t]) == 1
+                and g_t not in graph.outputs and u_t not in graph.outputs
+                and graph.tensors[g_t].shape == graph.tensors[u_t].shape
+            ):
+                fused_gu_gate_ids[pg.op_id] = (pg, pu, n)
+                fused_gu_skip_ids.add(pu.op_id)
+                fused_gu_skip_ids.add(n.op_id)
 
     graph_outputs = set(graph.outputs)
     consumed_ids = set()
     steps: List[_RawStep] = []
 
     for n in graph.nodes:
-        if n.op_id in consumed_ids:
+        if n.op_id in consumed_ids or n.op_id in fused_gu_skip_ids:
             continue
 
         # 1. LayerNorm / RMSNorm: fuse into Linear if single-consumer Linear; else emit shared NORM step.
@@ -88,7 +128,12 @@ def _lower_dag_to_steps(graph: ATGraph) -> List[_RawStep]:
             norm_cons = consumers.get(norm_out, [])
             norm_kind = "LAYERNORM" if n.op_type == "LayerNorm" else "RMSNORM"
             eps = float(n.attrs.get("eps", 1e-5))
-            if len(norm_cons) == 1 and norm_cons[0].op_type == "Linear" and norm_out not in graph_outputs:
+            if (
+                len(norm_cons) == 1
+                and norm_cons[0].op_type == "Linear"
+                and norm_cons[0].op_id not in fused_gu_gate_ids
+                and norm_out not in graph_outputs
+            ):
                 lin = norm_cons[0]
                 consumed_ids.add(n.op_id)
                 consumed_ids.add(lin.op_id)
@@ -97,6 +142,11 @@ def _lower_dag_to_steps(graph: ATGraph) -> List[_RawStep]:
                 ))
             else:
                 consumed_ids.add(n.op_id)
+                only_linears = (
+                    (norm_out not in graph_outputs)
+                    and bool(norm_cons)
+                    and all(c.op_type == "Linear" for c in norm_cons)
+                )
                 steps.append(
                     _RawStep(
                         op_kind="NORM",
@@ -105,11 +155,39 @@ def _lower_dag_to_steps(graph: ATGraph) -> List[_RawStep]:
                         output_tensor=norm_out,
                         pre_norm=norm_kind,
                         norm_eps=eps,
+                        norm_to_xtiled=only_linears,
                     )
                 )
             continue
 
-        # 2. Standalone Linear (+ optional Act + optional Residual Add).
+        # 2a. Fused Dual-DST Gated Linear (W_gate + W_up -> SwiGLU/GeGLU in TRISC1 32-lane Hardware SFPU!).
+        if n.op_id in fused_gu_gate_ids:
+            pg, pu, glu = fused_gu_gate_ids[n.op_id]
+            consumed_ids.update((pg.op_id, pu.op_id, glu.op_id))
+            p_g, p_u = pg.precision_hint, pu.precision_hint
+            if p_g and p_u:
+                prec = p_g if fmt_rank.get(p_g, 1) >= fmt_rank.get(p_u, 1) else p_u
+            else:
+                prec = p_g or p_u
+            f_g = int(pg.attrs["fidelity_hint"]) if "fidelity_hint" in pg.attrs else None
+            f_u = int(pu.attrs["fidelity_hint"]) if "fidelity_hint" in pu.attrs else None
+            fid = max(f_g, f_u) if (f_g is not None and f_u is not None) else (f_g or f_u)
+            steps.append(
+                _RawStep(
+                    op_kind="LINEAR_FUSED",
+                    source_op_ids=[pg.op_id, pu.op_id, glu.op_id],
+                    input_tensor=pg.inputs[0],
+                    output_tensor=glu.outputs[0],
+                    weight_param=pg.params["weight"],
+                    weight_param2=pu.params["weight"],
+                    activation="SWIGLU_GU" if glu.op_type == "SwiGLU" else "GEGLU_GU",
+                    precision_hint=prec,
+                    fidelity_hint=fid,
+                )
+            )
+            continue
+
+        # 2b. Standalone Linear (+ optional Act + optional Residual Add).
         if n.op_type == "Linear":
             consumed_ids.add(n.op_id)
             steps.append(_fuse_linear_tail(
@@ -133,7 +211,7 @@ def _lower_dag_to_steps(graph: ATGraph) -> List[_RawStep]:
             )
             continue
 
-        # 4. ScaledDotProductAttn (Head-sharded L1 FlashAttention)
+        # 4. ScaledDotProductAttn (Head-aligned 2D Local-SRAM FlashAttention)
         if n.op_type == "ScaledDotProductAttn":
             consumed_ids.add(n.op_id)
             steps.append(
@@ -208,6 +286,137 @@ def _lower_dag_to_steps(graph: ATGraph) -> List[_RawStep]:
     return steps
 
 
+def _fuse_horizontal_linears(steps: List[_RawStep], graph: ATGraph, spec: TargetSpec) -> List[_RawStep]:
+    """General Horizontal Fanout Linear Fusion: merge up to 3 pure sibling Linear steps sharing x_tiled.
+
+    Automatically fuses Q/K/V attention projections, multi-branch 1x1 convs, and multi-head policy outputs
+    into ONE width-sharded 3-TRISC STRIP_MM step with up to 3 independent output L1 slices.
+    """
+    tile_d = spec.compute.tile_dim
+    fmt_rank = {"BFP4": 0, "BFP8": 1, "BF16": 2}
+
+    def _eligible(st: _RawStep) -> bool:
+        if st.op_kind != "LINEAR_FUSED":
+            return False
+        if (
+            st.pre_norm != "NONE"
+            or st.bias_param is not None
+            or st.residual_tensor is not None
+            or st.activation != "NONE"
+            or st.weight_param2 is not None
+            or bool(st.extra_output_tensors)
+        ):
+            return False
+        _, n_log = _tensor_rows_cols(graph.tensors[st.output_tensor].shape)
+        return (n_log > 0) and ((n_log % tile_d) == 0)
+
+    merged: List[_RawStep] = []
+    skip: set[int] = set()
+    for i, st in enumerate(steps):
+        if i in skip:
+            continue
+        if not _eligible(st):
+            merged.append(st)
+            continue
+
+        group = [st]
+        for j in range(i + 1, len(steps)):
+            if len(group) >= 3:
+                break
+            if j in skip:
+                continue
+            cand = steps[j]
+            if _eligible(cand) and cand.input_tensor == st.input_tensor:
+                group.append(cand)
+                skip.add(j)
+
+        if len(group) == 1:
+            merged.append(st)
+            continue
+
+        # Merge into one horizontal LINEAR_FUSED step using the safest precision/fidelity in the group.
+        precs = [g.precision_hint for g in group if g.precision_hint is not None]
+        prec = max(precs, key=lambda p: fmt_rank.get(p, 1)) if precs else None
+        fids = [g.fidelity_hint for g in group if g.fidelity_hint is not None]
+        fid = max(fids) if fids else None
+        src_ids: List[str] = []
+        for g in group:
+            src_ids.extend(g.source_op_ids)
+        merged.append(
+            _RawStep(
+                op_kind="LINEAR_FUSED",
+                source_op_ids=src_ids,
+                input_tensor=st.input_tensor,
+                output_tensor=st.output_tensor,
+                weight_param=st.weight_param,
+                precision_hint=prec,
+                fidelity_hint=fid,
+                extra_weight_params=[g.weight_param for g in group[1:]],
+                extra_output_tensors=[g.output_tensor for g in group[1:]],
+            )
+        )
+    return merged
+
+
+def _mark_xtiled_producer_consumer(steps: List[_RawStep], graph: ATGraph, spec: TargetSpec) -> None:
+    """Enable direct-to-x_tiled BF16 handoff on NORM and LINEAR_FUSED steps when statically safe."""
+    graph_outputs = set(graph.outputs)
+    tile_d = spec.compute.tile_dim
+
+    # Map tensor -> list of (step_idx, role) consumers in lowered step order.
+    step_consumers: Dict[str, List[Tuple[int, str]]] = defaultdict(list)
+    for idx, st in enumerate(steps):
+        step_consumers[st.input_tensor].append((idx, "input"))
+        if st.src1_tensor is not None:
+            step_consumers[st.src1_tensor].append((idx, "src1"))
+        if st.src2_tensor is not None:
+            step_consumers[st.src2_tensor].append((idx, "src2"))
+        if st.residual_tensor is not None:
+            step_consumers[st.residual_tensor].append((idx, "residual"))
+
+    for i, st in enumerate(steps):
+        if st.output_tensor in graph_outputs or st.extra_output_tensors:
+            st.norm_to_xtiled = False
+            st.out_to_xtiled = False
+            continue
+
+        cons = step_consumers.get(st.output_tensor, [])
+        if not cons:
+            st.norm_to_xtiled = False
+            st.out_to_xtiled = False
+            continue
+
+        # Every consumer must be a LINEAR_FUSED reading `st.output_tensor` as `input` with pre_norm == NONE,
+        # and no intervening step before the last consumer may overwrite x_tiled!
+        all_lin_input = all(
+            role == "input" and steps[cidx].op_kind == "LINEAR_FUSED" and steps[cidx].pre_norm == "NONE"
+            for cidx, role in cons
+        )
+        max_cidx = max(cidx for cidx, _ in cons)
+        xt_clobbered = any(
+            steps[k].op_kind == "LINEAR_FUSED" and steps[k].input_tensor != st.output_tensor
+            or (steps[k].op_kind == "NORM" and steps[k].norm_to_xtiled)
+            for k in range(i + 1, max_cidx)
+        )
+
+        if st.op_kind == "NORM":
+            st.norm_to_xtiled = all_lin_input and (not xt_clobbered)
+        elif st.op_kind == "LINEAR_FUSED":
+            m_out, n_log = _tensor_rows_cols(graph.tensors[st.output_tensor].shape)
+            n_pad = spec.pad_n(n_log)
+            k_pad_next = spec.pad_k(n_log)
+            # Direct strip-to-x_tiled requires exact 16-col strip alignment and matching k_padded.
+            st.out_to_xtiled = (
+                all_lin_input
+                and (not xt_clobbered)
+                and (n_log > 0)
+                and ((n_log % tile_d) == 0)
+                and (n_pad == k_pad_next)
+                and (len(cons) == 1)
+                and (cons[0][0] == i + 1)
+            )
+
+
 def _fuse_linear_tail(
     lin: OpNode,
     inp_tensor: str,
@@ -238,7 +447,6 @@ def _fuse_linear_tail(
         if len(cons) == 1 and cons[0].op_type == "Add":
             add = cons[0]
             other = add.inputs[1] if add.inputs[0] == out_tensor else add.inputs[0]
-            # Fuse Add into Linear epilogue when `other` is already live before this Add (always true for residual skips).
             if other != out_tensor:
                 residual_tensor = other
                 source_ids.append(add.op_id)
@@ -291,19 +499,23 @@ def schedule_graph(
     steps = _lower_dag_to_steps(graph)
     if not steps:
         raise ValueError("Graph contains zero schedulable steps")
+    steps = _fuse_horizontal_linears(steps, graph, spec)
+    _mark_xtiled_producer_consumer(steps, graph, spec)
 
     # Identify last LINEAR_FUSED index for optional BF16 output head protection.
     last_linear_idx = max((i for i, st in enumerate(steps) if st.op_kind == "LINEAR_FUSED"), default=-1)
 
     # First pass: compute dimensions and parallelism across all steps.
-    step_dims: List[Tuple[int, int, int, int, int, int, str, int]] = []
+    step_dims: List[Tuple[int, int, int, int, int, int, str, int, List[int]]] = []
     max_parallelism = 1
     max_k_padded = spec.compute.tile_dim * spec.compute.k_tile_multiple
     max_m_padded = spec.compute.min_m_group_rows
 
     for i, st in enumerate(steps):
         m_in, k_log = _tensor_rows_cols(graph.tensors[st.input_tensor].shape)
-        m_out, n_log = _tensor_rows_cols(graph.tensors[st.output_tensor].shape)
+        m_out, n0_log = _tensor_rows_cols(graph.tensors[st.output_tensor].shape)
+        extra_n_logs = [_tensor_rows_cols(graph.tensors[et].shape)[1] for et in st.extra_output_tensors]
+        n_log = n0_log + sum(extra_n_logs)
         m_log = m_out
         m_pad = spec.pad_m(m_log)
         k_pad = spec.pad_k(k_log)
@@ -324,15 +536,13 @@ def schedule_graph(
             l_fmt = "BF16"
             l_fid = 1
             if st.op_kind in ("FLASH_ATTN", "ROPE"):
-                max_parallelism = max(max_parallelism, st.num_q_heads)
+                max_parallelism = max(max_parallelism, st.num_q_heads * m_log)
 
-        step_dims.append((m_log, m_pad, k_log, k_pad, n_log, n_pad, l_fmt, l_fid))
+        step_dims.append((m_log, m_pad, k_log, k_pad, n_log, n_pad, l_fmt, l_fid, extra_n_logs))
 
     active_tiles = _choose_active_tiles(spec, max_parallelism, max_tiles)
 
     # Compute exact SSA tensor lifetimes [birth_step, last_use_step] across the DAG.
-    # Input tensor is born at step 0; each step's output is born at step `i`.
-    # Every tensor consumed at step `i` stays live through step `i` (so input != output address!).
     birth: Dict[str, int] = {graph.inputs[0]: 0}
     last_use: Dict[str, int] = {graph.inputs[0]: 0}
     ordered_tensors: List[str] = [graph.inputs[0]]
@@ -341,12 +551,11 @@ def schedule_graph(
         for t in (st.input_tensor, st.src1_tensor, st.src2_tensor, st.residual_tensor):
             if t is not None:
                 last_use[t] = max(last_use.get(t, 0), i)
-        out_t = st.output_tensor
-        birth[out_t] = i
-        last_use[out_t] = i
-        if out_t not in ordered_tensors:
-            ordered_tensors.append(out_t)
-    # Graph output remains live until the final step so host can read/DMA it safely.
+        for out_t in [st.output_tensor, *st.extra_output_tensors]:
+            birth[out_t] = i
+            last_use[out_t] = i
+            if out_t not in ordered_tensors:
+                ordered_tensors.append(out_t)
     last_use[graph.outputs[0]] = len(steps) - 1
 
     tensor_lifetimes: List[Tuple[str, int, int, int]] = []
@@ -360,11 +569,12 @@ def schedule_graph(
     max_strips_per_tile_global = 1
 
     for i, st in enumerate(steps):
-        m_log, m_pad, k_log, k_pad, n_log, n_pad, l_fmt, l_fid = step_dims[i]
+        m_log, m_pad, k_log, k_pad, n_log, n_pad, l_fmt, l_fid, _extra_ns = step_dims[i]
         reuse_count = int(graph.metadata.get("reuse_steps", 1))
         if st.op_kind == "LINEAR_FUSED":
             n_strips = n_pad // spec.compute.tile_dim
-            strip_b = spec.strip_bytes(l_fmt, k_pad)
+            gu_mult = 2 if st.weight_param2 is not None else 1
+            strip_b = spec.strip_bytes(l_fmt, k_pad) * gu_mult
             shards_raw: List[Tuple[int, int, int]] = []
             base = n_strips // active_tiles
             rem = n_strips % active_tiles
@@ -381,7 +591,6 @@ def schedule_graph(
             handoff_weight_reqs.append((i, max_s * strip_b, bias_bytes, 0, reuse_count))
         elif st.op_kind == "ROPE":
             per_step_shards.append([(t, 0, 0) for t in range(active_tiles)])
-            # Precomputed FP32 (cos, sin) table: [seq, head_dim] floats (half cos + half sin per position).
             aux_bytes = m_log * st.head_dim * 4
             handoff_weight_reqs.append((i, 0, 0, aux_bytes, reuse_count))
         else:
@@ -414,12 +623,16 @@ def schedule_graph(
     total_epilogue_cyc = 0.0
     total_cyc = 0.0
 
+    # Track x_tiled cache mirror during cost estimation so Auto-Tuner accurately scores xt_hit!
+    sim_last_xt_tensor: Optional[str] = None
+
     for i, st in enumerate(steps):
-        m_log, m_pad, k_log, k_pad, n_log, n_pad, l_fmt, l_fid = step_dims[i]
+        m_log, m_pad, k_log, k_pad, n_log, n_pad, l_fmt, l_fid, extra_ns = step_dims[i]
         wa = weight_allocs[i]
 
         in_addr = scratch.tensor_addrs[st.input_tensor]
         out_addr = scratch.tensor_addrs[st.output_tensor]
+        extra_out_addrs = [scratch.tensor_addrs[et] for et in st.extra_output_tensors]
         src1_addr = scratch.tensor_addrs[st.src1_tensor] if st.src1_tensor else 0
         src2_addr = scratch.tensor_addrs[st.src2_tensor] if st.src2_tensor else 0
         res_addr = scratch.tensor_addrs[st.residual_tensor] if st.residual_tensor else 0
@@ -428,7 +641,8 @@ def schedule_graph(
         max_trips = 0
 
         if st.op_kind == "LINEAR_FUSED":
-            strip_b = spec.strip_bytes(l_fmt, k_pad)
+            gu_mult = 2 if st.weight_param2 is not None else 1
+            strip_b = spec.strip_bytes(l_fmt, k_pad) * gu_mult
             for tile_idx, s_start, s_cnt in per_step_shards[i]:
                 p_bytes = align_up(s_cnt * strip_b, spec.memory.l1_align_bytes) if (wa.l1_pinned and s_cnt > 0) else 0
                 d_bytes = (
@@ -485,6 +699,8 @@ def schedule_graph(
                     bounded_wait=True,
                 )
             )
+            xt_hit = (st.pre_norm == "NONE") and (st.input_tensor == sim_last_xt_tensor)
+            hw_sfpu_act = (st.bias_param is None) and (st.activation != "NONE")
             cost = estimate_linear_layer(
                 spec=spec,
                 m_rows=m_log,
@@ -497,7 +713,18 @@ def schedule_graph(
                 has_activation=(st.activation != "NONE"),
                 has_residual=(st.residual_tensor is not None),
                 has_pre_norm=(st.pre_norm != "NONE"),
+                dual_dst_gu=(st.weight_param2 is not None),
+                xt_cached=xt_hit,
+                out_to_xtiled=st.out_to_xtiled,
+                has_bias=(st.bias_param is not None),
+                hw_sfpu_act=hw_sfpu_act,
             )
+            if st.out_to_xtiled:
+                sim_last_xt_tensor = st.output_tensor
+            elif st.pre_norm == "NONE":
+                sim_last_xt_tensor = st.input_tensor
+            else:
+                sim_last_xt_tensor = None
             step_cyc = cost.total_cycles
             total_compute_cyc += cost.compute_cycles
             total_dram_cyc += cost.dram_cycles
@@ -507,18 +734,16 @@ def schedule_graph(
         else:
             for t in range(active_tiles):
                 tile_shards.append(TileShard(t, 0, 0, 0, 0, 0, 0, 0, 0, 0))
-            # Analytical cycle estimate for non-Linear orthogonal ops (NORM / ROPE / FLASH_ATTN / GATED_ACT).
             if st.op_kind == "FLASH_ATTN":
-                heads_per_tile = (st.num_q_heads + active_tiles - 1) // active_tiles
-                # Online softmax FlashAttention: O(S^2 * d_h) per head
-                step_cyc = 3000.0 + heads_per_tile * (m_log * m_log * st.head_dim * 2.5)
+                step_cyc = estimate_flash_attn_layer(spec, m_log, st.num_q_heads, st.head_dim, active_tiles)
                 template = "L1_FLASH_ATTN_HEAD_SHARDED"
             elif st.op_kind == "ROPE":
-                heads_per_tile = (st.num_q_heads + active_tiles - 1) // active_tiles
-                step_cyc = 2000.0 + heads_per_tile * (m_log * st.head_dim * 12.0)
+                step_cyc = estimate_rope_layer(spec, m_log, st.num_q_heads, st.head_dim, active_tiles)
                 template = "L1_ROPE_SPLIT_HALF"
             elif st.op_kind == "NORM":
-                step_cyc = 2000.0 + m_log * k_log * 36.0
+                step_cyc = estimate_norm_layer(spec, m_log, k_log, k_pad, active_tiles, st.norm_to_xtiled)
+                if st.norm_to_xtiled:
+                    sim_last_xt_tensor = st.output_tensor
                 template = f"L1_{st.pre_norm}"
             elif st.op_kind == "IM2COL":
                 rows_per_tile = (m_log + active_tiles - 1) // active_tiles
@@ -626,7 +851,7 @@ def schedule_graph(
                 input_l1_addr=in_addr,
                 output_l1_addr=out_addr,
                 residual_l1_addr=res_addr,
-                save_residual_l1_addr=0,  # Interval coloring natively preserves residual tensors in L1!
+                save_residual_l1_addr=0,
                 bias_l1_addr=wa.bias_l1_addr,
                 bias_l1_bytes=wa.bias_l1_bytes,
                 shards=tile_shards,
@@ -656,12 +881,18 @@ def schedule_graph(
                 im2col_pw=st.im2col_attrs.get("pad_w", 0),
                 concat_c0=st.concat_c0,
                 concat_c1=st.concat_c1,
+                weight_param2=st.weight_param2,
+                norm_to_xtiled=st.norm_to_xtiled,
+                out_to_xtiled=st.out_to_xtiled,
+                extra_weight_params=list(st.extra_weight_params),
+                extra_output_tensors=list(st.extra_output_tensors),
+                extra_output_l1_addrs=extra_out_addrs,
+                extra_output_n_logical=extra_ns,
             )
         )
 
     linear_layers = [lyr for lyr in layers if lyr.op_kind == "LINEAR_FUSED"]
     pinned_layers = sum(1 for lyr in linear_layers if lyr.l1_pinned)
-    # Compute peak L1 usage across base + handoff + pin + peak scratch end
     max_scratch_end = max((r.end for r in scratch.regions), default=spec.l1_layout_defaults["scratch_base"])
     peak_scratch_used = max_scratch_end - spec.l1_layout_defaults["scratch_base"]
     persistent_used = sum(r.size for r in base_regions + weight_regions)
