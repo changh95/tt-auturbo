@@ -322,6 +322,32 @@ def eval_at_graph_fp32(
             env[node.outputs[0]] = y.astype(np.float32)
         elif op == "ReLU":
             env[node.outputs[0]] = np.maximum(env[node.inputs[0]], 0.0).astype(np.float32)
+        elif op == "LeakyReLU":
+            x = env[node.inputs[0]]
+            slope = float(node.attrs.get("negative_slope", 0.01))
+            env[node.outputs[0]] = np.where(x >= 0.0, x, x * slope).astype(np.float32)
+        elif op == "HardSwish":
+            x = env[node.inputs[0]]
+            env[node.outputs[0]] = (x * np.clip(x + 3.0, 0.0, 6.0) / 6.0).astype(np.float32)
+        elif op == "Sigmoid":
+            x = env[node.inputs[0]]
+            env[node.outputs[0]] = (1.0 / (1.0 + np.exp(-np.clip(x, -86.0, 86.0)))).astype(np.float32)
+        elif op == "Abs":
+            env[node.outputs[0]] = np.abs(env[node.inputs[0]]).astype(np.float32)
+        elif op == "Neg":
+            env[node.outputs[0]] = (-env[node.inputs[0]]).astype(np.float32)
+        elif op == "Clamp":
+            lo = float(node.attrs.get("min", -1e30))
+            hi = float(node.attrs.get("max", 1e30))
+            env[node.outputs[0]] = np.clip(env[node.inputs[0]], lo, hi).astype(np.float32)
+        elif op == "Scale":
+            alpha = float(node.attrs["alpha"])
+            env[node.outputs[0]] = (env[node.inputs[0]] * alpha).astype(np.float32)
+        elif op == "AddConst":
+            beta = float(node.attrs["beta"])
+            env[node.outputs[0]] = (env[node.inputs[0]] + beta).astype(np.float32)
+        elif op == "Sub":
+            env[node.outputs[0]] = (env[node.inputs[0]] - env[node.inputs[1]]).astype(np.float32)
         elif op == "Add":
             env[node.outputs[0]] = (env[node.inputs[0]] + env[node.inputs[1]]).astype(np.float32)
         elif op == "Mul":

@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Dict, List
 import numpy as np
 
-from emitter.sfpu_codegen import default_sfpu_kernel_library
+from emitter.sfpu_codegen import compile_model_sfpu_library
 from ir.at_schedule import ATSchedule
 from targets.target_spec import TargetSpec
 
@@ -195,7 +195,11 @@ def pack_weights_ttimg(
     return sha.hex()
 
 
-def generate_schedule_header(schedule: ATSchedule, spec: TargetSpec) -> str:
+def generate_schedule_header(
+    schedule: ATSchedule,
+    spec: TargetSpec,
+    custom_act_codes: Dict[int, int] | None = None,
+) -> str:
     """Generate `model_schedule_gen.h` shared by Persistent Megakernel firmware and host runner."""
     scratch_map = {r.name: r for r in schedule.l1_regions}
     x_tiled_addr = scratch_map["scratch_x_tiled"].addr
@@ -266,9 +270,9 @@ def generate_schedule_header(schedule: ATSchedule, spec: TargetSpec) -> str:
         "    uint32_t out_to_xtiled;",
         "    uint32_t shard_row;",
         "    uint32_t out_count;",
-        "    uint32_t out_l1_addrs[3];",
-        "    uint32_t out_n_logical[3];",
-        "    uint32_t out_strip_end[3];",
+        "    uint32_t out_l1_addrs[4];",
+        "    uint32_t out_n_logical[4];",
+        "    uint32_t out_strip_end[4];",
         "    uint32_t attn_fpu;",
         "    uint32_t bmm_transpose_b;",
         "    uint32_t m_groups;",
@@ -314,22 +318,27 @@ def generate_schedule_header(schedule: ATSchedule, spec: TargetSpec) -> str:
             shard_row = 0xFFFFFFFF
         out_count = 1 + len(lyr.extra_output_l1_addrs)
         n0 = lyr.n_logical - sum(lyr.extra_output_n_logical)
-        out_addrs = ([lyr.output_l1_addr, *lyr.extra_output_l1_addrs] + [0, 0, 0])[:3]
-        out_ns = ([n0, *lyr.extra_output_n_logical] + [0, 0, 0])[:3]
+        out_addrs = ([lyr.output_l1_addr, *lyr.extra_output_l1_addrs] + [0, 0, 0, 0])[:4]
+        out_ns = ([n0, *lyr.extra_output_n_logical] + [0, 0, 0, 0])[:4]
         if out_count > 1:
             acc_s = 0
             se = []
             for ni in [n0, *lyr.extra_output_n_logical]:
                 acc_s += ni // spec.compute.tile_dim
                 se.append(acc_s)
-            strip_ends = (se + [0, 0, 0])[:3]
+            strip_ends = (se + [0, 0, 0, 0])[:4]
         else:
-            strip_ends = [lyr.n_padded // spec.compute.tile_dim, 0, 0]
+            strip_ends = [lyr.n_padded // spec.compute.tile_dim, 0, 0, 0]
+        act_code = (
+            custom_act_codes[lyr.step_idx]
+            if (custom_act_codes is not None and lyr.step_idx in custom_act_codes)
+            else ACT_CODE[lyr.activation.upper()]
+        )
         lines.append(
             f"    {{{KOP_CODE[lyr.op_kind]}u, {lyr.m_logical}u, {lyr.m_padded}u, "
             f"{lyr.k_logical}u, {lyr.k_padded}u, {lyr.n_logical}u, {lyr.n_padded}u, {sb}u, "
             f"{FMT_CODE[lyr.weight_format]}u, {lyr.fidelity}u, "
-            f"{NORM_CODE[lyr.pre_norm.upper()]}u, {lyr.norm_eps:.8e}f, {ACT_CODE[lyr.activation.upper()]}u, "
+            f"{NORM_CODE[lyr.pre_norm.upper()]}u, {lyr.norm_eps:.8e}f, {act_code}u, "
             f"0x{lyr.input_l1_addr:08x}u, 0x{lyr.output_l1_addr:08x}u, "
             f"0x{lyr.residual_l1_addr:08x}u, 0x{lyr.bias_l1_addr:08x}u, "
             f"0x{lyr.src1_l1_addr:08x}u, 0x{lyr.src2_l1_addr:08x}u, 0x{lyr.aux_l1_addr:08x}u, "
@@ -340,9 +349,9 @@ def generate_schedule_header(schedule: ATSchedule, spec: TargetSpec) -> str:
             f"{lyr.im2col_sh}u, {lyr.im2col_sw}u, {lyr.im2col_ph}u, {lyr.im2col_pw}u, "
             f"{lyr.concat_c0}u, {lyr.concat_c1}u, {1 if lyr.norm_to_xtiled else 0}u, "
             f"{1 if lyr.out_to_xtiled else 0}u, {shard_row}u, {out_count}u, "
-            f"{{0x{out_addrs[0]:08x}u, 0x{out_addrs[1]:08x}u, 0x{out_addrs[2]:08x}u}}, "
-            f"{{{out_ns[0]}u, {out_ns[1]}u, {out_ns[2]}u}}, "
-            f"{{{strip_ends[0]}u, {strip_ends[1]}u, {strip_ends[2]}u}}, "
+            f"{{0x{out_addrs[0]:08x}u, 0x{out_addrs[1]:08x}u, 0x{out_addrs[2]:08x}u, 0x{out_addrs[3]:08x}u}}, "
+            f"{{{out_ns[0]}u, {out_ns[1]}u, {out_ns[2]}u, {out_ns[3]}u}}, "
+            f"{{{strip_ends[0]}u, {strip_ends[1]}u, {strip_ends[2]}u, {strip_ends[3]}u}}, "
             f"{1 if lyr.attn_fpu else 0}u, {1 if lyr.bmm_transpose_b else 0}u, "
             f"{max(1, lyr.m_groups)}u, {max(1, lyr.n_groups) if lyr.m_groups > 1 else schedule.active_tiles}u, "
             f"{1 if lyr.in_placement == 'HEIGHT_SHARDED' else 0}u, "
@@ -585,7 +594,8 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
             }
             uint32_t a_face[16][16];
             uint32_t b_row[16];
-            const bool is_gu = (lyr.activation == AT_ACT_SWIGLU_GU || lyr.activation == AT_ACT_GEGLU_GU);
+            const bool is_gu = (lyr.activation == AT_ACT_SWIGLU_GU || lyr.activation == AT_ACT_GEGLU_GU ||
+                                lyr.activation >= AT_ACT_CUSTOM_DUAL_BASE);
             const bool hw_sfpu_act = lw.bias.empty() && (lyr.activation != AT_ACT_NONE);
             const uint32_t proxy_n_tiles = (lyr.m_groups > 1u) ? lyr.n_groups : AT_MODEL_ACTIVE_TILES;
             for (const auto &sh : lw.shards) {
@@ -623,13 +633,14 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
                             float v = q4_float(dst[i]);
                             if (is_gu) {
                                 const float vu = q4_float(dst_u[i]);
-                                v = (lyr.activation == AT_ACT_SWIGLU_GU)
-                                        ? at_sfpu_swiglu_host_exact(v, vu)
-                                        : at_sfpu_geglu_host_exact(v, vu);
+                                if (lyr.activation == AT_ACT_SWIGLU_GU) v = at_sfpu_swiglu_host_exact(v, vu);
+                                else if (lyr.activation == AT_ACT_GEGLU_GU) v = at_sfpu_geglu_host_exact(v, vu);
+                                else v = at_sfpu_custom_host_dual(lyr.activation, v, vu);
                             } else if (hw_sfpu_act) {
                                 if (lyr.activation == AT_ACT_GELU) v = at_sfpu_gelu_tanh_host_exact(v);
                                 else if (lyr.activation == AT_ACT_SILU) v = at_sfpu_silu_host_exact(v);
                                 else if (lyr.activation == AT_ACT_RELU) v = at_sfpu_relu_host_exact(v);
+                                else if (lyr.activation >= AT_ACT_CUSTOM_UNARY_BASE) v = at_sfpu_custom_host_unary(lyr.activation, v);
                             } else {
                                 if (!lw.bias.empty()) v = q4_add(v, lw.bias[c_idx]);
                                 v = at_apply_activation(v, lyr.activation);
@@ -1207,8 +1218,15 @@ def emit_and_build_p150(
     rt_dir = ROOT / "runtime"
     tools_dir = ROOT / "tools"
 
+    # Gate 0a: Phase 3 Programmable Blackhole 32-lane SFPU DAG codegen + interlock verification
+    sfpu_src_str, sfpu_host_h_str, sfpu_dispatch_h_str, custom_act_codes = compile_model_sfpu_library(schedule)
+    sfpu_src = out_dir / "kernels_auturbo_gen.sfpu"
+    sfpu_src.write_text(sfpu_src_str, encoding="utf-8")
+    (out_dir / "sfpu_host_proxy_gen.h").write_text(sfpu_host_h_str, encoding="utf-8")
+    (out_dir / "sfpu_custom_dispatch_gen.h").write_text(sfpu_dispatch_h_str, encoding="utf-8")
+
     sched_h = out_dir / "model_schedule_gen.h"
-    sched_h.write_text(generate_schedule_header(schedule, spec), encoding="utf-8")
+    sched_h.write_text(generate_schedule_header(schedule, spec, custom_act_codes), encoding="utf-8")
 
     ttimg_path = out_dir / f"{schedule.model_name}.ttimg"
     sha_hex = pack_weights_ttimg(schedule, params, spec, ttimg_path)
@@ -1216,11 +1234,6 @@ def emit_and_build_p150(
     main_cpp = out_dir / "auturbo_main.cpp"
     main_cpp.write_text(generate_host_runner_cpp(schedule), encoding="utf-8")
 
-    # Gate 0a: Programmable Blackhole 32-lane SFPU codegen + interlock verification
-    sfpu_src_str, sfpu_host_h_str = default_sfpu_kernel_library()
-    sfpu_src = out_dir / "kernels_auturbo_gen.sfpu"
-    sfpu_src.write_text(sfpu_src_str, encoding="utf-8")
-    (out_dir / "sfpu_host_proxy_gen.h").write_text(sfpu_host_h_str, encoding="utf-8")
     sfpu_inc = out_dir / "kernels_auturbo_sfpu.inc"
     _run(
         ["python3", str(tools_dir / "sfpu.py"), str(sfpu_src), "-o", str(sfpu_inc)],

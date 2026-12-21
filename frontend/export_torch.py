@@ -417,14 +417,39 @@ def export_pytorch_model(
                     axis = -1  # Channel dim in NHWC flat [1, H*W, C]
                 else:
                     axis = dim
-                reg_tensor(out_name, out_shape)
-                nodes.append(OpNode(
-                    op_id=f"op_{op_counter:03d}_concat",
-                    op_type="Concat",
-                    inputs=in_list,
-                    outputs=[out_name],
-                    attrs={"axis": axis},
-                ))
+                if len(in_list) <= 2:
+                    reg_tensor(out_name, out_shape)
+                    nodes.append(OpNode(
+                        op_id=f"op_{op_counter:03d}_concat",
+                        op_type="Concat",
+                        inputs=in_list,
+                        outputs=[out_name],
+                        attrs={"axis": axis},
+                    ))
+                else:
+                    # Automatically lower N-way concat (e.g. 4-head policy) into chained binary Concats!
+                    cur = in_list[0]
+                    cur_shape = list(tensors[cur].shape)
+                    for ci, nxt in enumerate(in_list[1:], 1):
+                        nxt_shape = list(tensors[nxt].shape)
+                        new_shape = list(cur_shape)
+                        new_shape[-1] = cur_shape[-1] + nxt_shape[-1]
+                        is_last = (ci == len(in_list) - 1)
+                        t_out = out_name if is_last else f"{out_name}_c{ci}"
+                        if is_last:
+                            reg_tensor(t_out, out_shape)
+                        else:
+                            tensors[t_out] = TensorDesc(name=t_out, shape=new_shape, dtype="FP32")
+                        op_counter += 1
+                        nodes.append(OpNode(
+                            op_id=f"op_{op_counter:03d}_concat",
+                            op_type="Concat",
+                            inputs=[cur, nxt],
+                            outputs=[t_out],
+                            attrs={"axis": axis},
+                        ))
+                        cur = t_out
+                        cur_shape = new_shape
 
             elif "gelu" in tname:
                 reg_tensor(out_name, out_shape)
@@ -436,6 +461,15 @@ def export_pytorch_model(
                     attrs={"approximate": fx_node.kwargs.get("approximate", "tanh")},
                 ))
 
+            elif "hardswish" in tname:
+                reg_tensor(out_name, out_shape)
+                nodes.append(OpNode(
+                    op_id=f"op_{op_counter:03d}_hardswish",
+                    op_type="HardSwish",
+                    inputs=[resolve(fx_node.args[0])],
+                    outputs=[out_name],
+                ))
+
             elif "silu" in tname:
                 reg_tensor(out_name, out_shape)
                 nodes.append(OpNode(
@@ -443,6 +477,17 @@ def export_pytorch_model(
                     op_type="SiLU",
                     inputs=[resolve(fx_node.args[0])],
                     outputs=[out_name],
+                ))
+
+            elif "leaky_relu" in tname:
+                slope = float(fx_node.args[1]) if len(fx_node.args) > 1 and fx_node.args[1] is not None else 0.01
+                reg_tensor(out_name, out_shape)
+                nodes.append(OpNode(
+                    op_id=f"op_{op_counter:03d}_leaky_relu",
+                    op_type="LeakyReLU",
+                    inputs=[resolve(fx_node.args[0])],
+                    outputs=[out_name],
+                    attrs={"negative_slope": slope},
                 ))
 
             elif "relu" in tname:
@@ -454,23 +499,117 @@ def export_pytorch_model(
                     outputs=[out_name],
                 ))
 
-            elif tname in ("add.Tensor", "add"):
+            elif "sigmoid" in tname:
                 reg_tensor(out_name, out_shape)
                 nodes.append(OpNode(
-                    op_id=f"op_{op_counter:03d}_add",
-                    op_type="Add",
-                    inputs=[resolve(fx_node.args[0]), resolve(fx_node.args[1])],
+                    op_id=f"op_{op_counter:03d}_sigmoid",
+                    op_type="Sigmoid",
+                    inputs=[resolve(fx_node.args[0])],
                     outputs=[out_name],
                 ))
 
-            elif tname in ("mul.Tensor", "mul"):
+            elif tname in ("abs.default", "abs"):
                 reg_tensor(out_name, out_shape)
                 nodes.append(OpNode(
-                    op_id=f"op_{op_counter:03d}_mul",
-                    op_type="Mul",
-                    inputs=[resolve(fx_node.args[0]), resolve(fx_node.args[1])],
+                    op_id=f"op_{op_counter:03d}_abs",
+                    op_type="Abs",
+                    inputs=[resolve(fx_node.args[0])],
                     outputs=[out_name],
                 ))
+
+            elif tname in ("neg.default", "neg"):
+                reg_tensor(out_name, out_shape)
+                nodes.append(OpNode(
+                    op_id=f"op_{op_counter:03d}_neg",
+                    op_type="Neg",
+                    inputs=[resolve(fx_node.args[0])],
+                    outputs=[out_name],
+                ))
+
+            elif "clamp" in tname:
+                lo = fx_node.args[1] if len(fx_node.args) > 1 and fx_node.args[1] is not None else fx_node.kwargs.get("min", -1e30)
+                hi = fx_node.args[2] if len(fx_node.args) > 2 and fx_node.args[2] is not None else fx_node.kwargs.get("max", 1e30)
+                reg_tensor(out_name, out_shape)
+                nodes.append(OpNode(
+                    op_id=f"op_{op_counter:03d}_clamp",
+                    op_type="Clamp",
+                    inputs=[resolve(fx_node.args[0])],
+                    outputs=[out_name],
+                    attrs={"min": float(lo), "max": float(hi)},
+                ))
+
+            elif tname in ("add.Tensor", "add.Scalar", "add"):
+                a0, a1 = fx_node.args[0], fx_node.args[1]
+                reg_tensor(out_name, out_shape)
+                if isinstance(a1, (int, float)):
+                    nodes.append(OpNode(
+                        op_id=f"op_{op_counter:03d}_addc",
+                        op_type="AddConst",
+                        inputs=[resolve(a0)],
+                        outputs=[out_name],
+                        attrs={"beta": float(a1)},
+                    ))
+                elif isinstance(a0, (int, float)):
+                    nodes.append(OpNode(
+                        op_id=f"op_{op_counter:03d}_addc",
+                        op_type="AddConst",
+                        inputs=[resolve(a1)],
+                        outputs=[out_name],
+                        attrs={"beta": float(a0)},
+                    ))
+                else:
+                    nodes.append(OpNode(
+                        op_id=f"op_{op_counter:03d}_add",
+                        op_type="Add",
+                        inputs=[resolve(a0), resolve(a1)],
+                        outputs=[out_name],
+                    ))
+
+            elif tname in ("sub.Tensor", "sub.Scalar", "sub"):
+                a0, a1 = fx_node.args[0], fx_node.args[1]
+                reg_tensor(out_name, out_shape)
+                if isinstance(a1, (int, float)):
+                    nodes.append(OpNode(
+                        op_id=f"op_{op_counter:03d}_addc",
+                        op_type="AddConst",
+                        inputs=[resolve(a0)],
+                        outputs=[out_name],
+                        attrs={"beta": -float(a1)},
+                    ))
+                else:
+                    nodes.append(OpNode(
+                        op_id=f"op_{op_counter:03d}_sub",
+                        op_type="Sub",
+                        inputs=[resolve(a0), resolve(a1)],
+                        outputs=[out_name],
+                    ))
+
+            elif tname in ("mul.Tensor", "mul.Scalar", "mul"):
+                a0, a1 = fx_node.args[0], fx_node.args[1]
+                reg_tensor(out_name, out_shape)
+                if isinstance(a1, (int, float)):
+                    nodes.append(OpNode(
+                        op_id=f"op_{op_counter:03d}_scale",
+                        op_type="Scale",
+                        inputs=[resolve(a0)],
+                        outputs=[out_name],
+                        attrs={"alpha": float(a1)},
+                    ))
+                elif isinstance(a0, (int, float)):
+                    nodes.append(OpNode(
+                        op_id=f"op_{op_counter:03d}_scale",
+                        op_type="Scale",
+                        inputs=[resolve(a1)],
+                        outputs=[out_name],
+                        attrs={"alpha": float(a0)},
+                    ))
+                else:
+                    nodes.append(OpNode(
+                        op_id=f"op_{op_counter:03d}_mul",
+                        op_type="Mul",
+                        inputs=[resolve(a0), resolve(a1)],
+                        outputs=[out_name],
+                    ))
 
             else:
                 raise NotImplementedError(

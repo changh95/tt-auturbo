@@ -128,6 +128,8 @@
 #define AT_ACT_RELU            3u
 #define AT_ACT_SWIGLU_GU       4u
 #define AT_ACT_GEGLU_GU        5u
+#define AT_ACT_CUSTOM_UNARY_BASE 16u
+#define AT_ACT_CUSTOM_DUAL_BASE  128u
 
 #define AT_NORM_NONE           0u
 #define AT_NORM_LAYERNORM      1u

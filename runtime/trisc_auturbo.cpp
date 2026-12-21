@@ -15,6 +15,7 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
 #include "kernels_auturbo_sfpu.inc"
+#include "sfpu_custom_dispatch_gen.h"
 #pragma GCC diagnostic pop
 #endif
 
@@ -147,7 +148,8 @@ static inline void strip_unpack_one(uint32_t x_addr, uint32_t w_l1, uint32_t k_t
 static void run_strip_trisc0(const AuturboStripDesc &sd) {
     const uint32_t g8 = (sd.nt + 7u) >> 3;
     const uint32_t x_tile_bytes = g8 * 256u;
-    const bool is_gu = (sd.sfpu_act == AT_ACT_SWIGLU_GU || sd.sfpu_act == AT_ACT_GEGLU_GU);
+    const bool is_gu = (sd.sfpu_act == AT_ACT_SWIGLU_GU || sd.sfpu_act == AT_ACT_GEGLU_GU ||
+                        sd.sfpu_act >= AT_ACT_CUSTOM_DUAL_BASE);
     const uint32_t slot_stride = is_gu ? (2u * sd.w_strip_bytes) : sd.w_strip_bytes;
     tensix_instruction(TT_OP_SETADCXX(1u, 1023u, 0u));
     tensix_instruction(TT_OP_SETADCXX(2u, g8 * 128u - 1u, 0u));
@@ -187,7 +189,8 @@ static void run_strip_trisc1(const AuturboStripDesc &sd) {
     const uint32_t g8 = (sd.nt + 7u) >> 3;
     const uint32_t d_last = (g8 - 1u) * 8u;
     const uint32_t b4 = g8 << 1;
-    const bool is_gu = (sd.sfpu_act == AT_ACT_SWIGLU_GU || sd.sfpu_act == AT_ACT_GEGLU_GU);
+    const bool is_gu = (sd.sfpu_act == AT_ACT_SWIGLU_GU || sd.sfpu_act == AT_ACT_GEGLU_GU ||
+                        sd.sfpu_act >= AT_ACT_CUSTOM_DUAL_BASE);
     TTI_SETC16(1u, 0u);
     TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 15u);
     if (g8 > 1u) {
@@ -262,9 +265,13 @@ static void run_strip_trisc1(const AuturboStripDesc &sd) {
                 for (uint32_t b = 0u; b < b4; ++b) {
                     at_sfpu_swiglu(4u * b, 256u + 4u * b);
                 }
-            } else {
+            } else if (sd.sfpu_act == AT_ACT_GEGLU_GU) {
                 for (uint32_t b = 0u; b < b4; ++b) {
                     at_sfpu_geglu(4u * b, 256u + 4u * b);
+                }
+            } else {
+                for (uint32_t b = 0u; b < b4; ++b) {
+                    AT_DISPATCH_CUSTOM_SFPU_DUAL(sd.sfpu_act, 4u * b, 256u + 4u * b);
                 }
             }
             TTI_STALLWAIT(STALL_SYNC, WAIT_SFPU);
@@ -296,6 +303,10 @@ static void run_strip_trisc1(const AuturboStripDesc &sd) {
                 for (uint32_t b = 0u; b < b4; ++b) at_sfpu_silu(d_off + 4u * b);
             } else if (sd.sfpu_act == AT_ACT_RELU) {
                 for (uint32_t b = 0u; b < b4; ++b) at_sfpu_relu(d_off + 4u * b);
+            } else if (sd.sfpu_act >= AT_ACT_CUSTOM_UNARY_BASE && sd.sfpu_act < AT_ACT_CUSTOM_DUAL_BASE) {
+                for (uint32_t b = 0u; b < b4; ++b) {
+                    AT_DISPATCH_CUSTOM_SFPU_UNARY(sd.sfpu_act, d_off + 4u * b);
+                }
             }
             TTI_STALLWAIT(STALL_SYNC, WAIT_SFPU);
         } else {
@@ -320,7 +331,8 @@ static void run_strip_trisc2(const AuturboStripDesc &sd) {
     TTI_SETC16(40u, 0x0041u);
     TTI_SETADCXX(4u, 15u, 0u);
 
-    const bool is_gu = (sd.sfpu_act == AT_ACT_SWIGLU_GU || sd.sfpu_act == AT_ACT_GEGLU_GU);
+    const bool is_gu = (sd.sfpu_act == AT_ACT_SWIGLU_GU || sd.sfpu_act == AT_ACT_GEGLU_GU ||
+                        sd.sfpu_act >= AT_ACT_CUSTOM_DUAL_BASE);
     if (sd.mode == AT_STRIP_MODE_ATTN_QK) {
         const uint32_t stride_rows = g8 << 3;
         tensix_instruction(TT_OP_SEMWAIT(STALL_PACK | STALL_THCON | STALL_CFG | STALL_SYNC, AT_SEM_FILLED, 1u));

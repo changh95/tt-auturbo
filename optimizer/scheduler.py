@@ -21,6 +21,25 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
+from emitter.sfpu_codegen import (
+    SfpuExpr,
+    abs_,
+    add,
+    add_const,
+    clamp,
+    expr_to_dict,
+    gelu_tanh,
+    hard_swish,
+    leaky_relu,
+    mul,
+    neg,
+    relu,
+    scale,
+    sigmoid,
+    silu,
+    sub,
+    var,
+)
 from ir.at_graph import ATGraph, OpNode
 from ir.at_schedule import (
     ATSchedule,
@@ -80,6 +99,68 @@ class _RawStep:
     concat_c0: int = 0
     concat_c1: int = 0
     bmm_transpose_b: bool = False
+    sfpu_dag: Optional[Dict[str, object]] = None
+    sfpu_dual_dst: bool = False
+
+
+_UNARY_SFPU_OPS = frozenset({
+    "ReLU", "LeakyReLU", "GELU", "SiLU", "HardSwish", "Sigmoid",
+    "Abs", "Neg", "Clamp", "Scale", "AddConst",
+})
+
+
+def _apply_unary_to_sfpu_expr(node: OpNode, x: SfpuExpr) -> SfpuExpr:
+    op = node.op_type
+    if op == "ReLU":
+        return relu(x)
+    if op == "LeakyReLU":
+        return leaky_relu(x, float(node.attrs.get("negative_slope", 0.01)))
+    if op == "GELU":
+        return gelu_tanh(x)
+    if op == "SiLU":
+        return silu(x)
+    if op == "HardSwish":
+        return hard_swish(x)
+    if op == "Sigmoid":
+        return sigmoid(x)
+    if op == "Abs":
+        return abs_(x)
+    if op == "Neg":
+        return neg(x)
+    if op == "Clamp":
+        return clamp(x, float(node.attrs.get("min", -1e30)), float(node.attrs.get("max", 1e30)))
+    if op == "Scale":
+        return scale(x, float(node.attrs["alpha"]))
+    if op == "AddConst":
+        return add_const(x, float(node.attrs["beta"]))
+    raise ValueError(f"Unsupported unary SFPU op {op!r}")
+
+
+def _walk_back_to_linear(
+    tname: str,
+    prod_of: Dict[str, OpNode],
+    consumers: Dict[str, List[OpNode]],
+    graph_outputs: set,
+) -> Tuple[Optional[OpNode], List[OpNode]]:
+    """Walk backward from tensor `tname` through single-consumer unary SFPU ops to a bias-free Linear."""
+    chain: List[OpNode] = []
+    cur = tname
+    while True:
+        if cur in graph_outputs or len(consumers.get(cur, [])) != 1:
+            return None, []
+        p = prod_of.get(cur)
+        if p is None:
+            return None, []
+        if p.op_type == "Linear":
+            if "bias" in p.params:
+                return None, []
+            chain.reverse()
+            return p, chain
+        if p.op_type in _UNARY_SFPU_OPS:
+            chain.append(p)
+            cur = p.inputs[0]
+            continue
+        return None, []
 
 
 def _lower_dag_to_steps(graph: ATGraph) -> List[_RawStep]:
@@ -92,29 +173,85 @@ def _lower_dag_to_steps(graph: ATGraph) -> List[_RawStep]:
         for inp in n.inputs:
             consumers[inp].append(n)
 
-    # Pre-detect dual-DST fused SwiGLU/GeGLU patterns:
-    #   SwiGLU(Linear(x, W_g, no_bias), Linear(x, W_u, no_bias)) -> ONE LINEAR_FUSED with TRISC1 HW SFPU!
-    fused_gu_gate_ids: Dict[str, Tuple[OpNode, OpNode, OpNode]] = {}  # gate_lin_id -> (gate_lin, up_lin, glu_node)
+    # Phase 3 Axiom 2: General Dual-DST Gated Binary DAG Fusion!
+    # Automatically fuses ANY F(unary_chain_a(Linear(x, W_a)), unary_chain_b(Linear(x, W_b))) + post_chain + residual
+    # into ONE single dual-DST 3-TRISC Hardware SFPU step (zero hardcoded GLU/activation patterns!).
+    graph_outputs = set(graph.outputs)
+    node_order = {n.op_id: idx for idx, n in enumerate(graph.nodes)}
+    fused_gu_gate_ids: Dict[str, Tuple[OpNode, OpNode, List[OpNode], str, Optional[Dict[str, object]], str, Optional[str]]] = {}
     fused_gu_skip_ids = set()
     fmt_rank = {"BFP4": 0, "BFP8": 1, "BF16": 2}
     for n in graph.nodes:
-        if n.op_type in ("SwiGLU", "GeGLU"):
-            g_t, u_t = n.inputs[0], n.inputs[1]
-            pg, pu = prod_of.get(g_t), prod_of.get(u_t)
+        if n.op_type in ("SwiGLU", "GeGLU", "Mul", "Add", "Sub"):
+            pg, chain_g = _walk_back_to_linear(n.inputs[0], prod_of, consumers, graph_outputs)
+            pu, chain_u = _walk_back_to_linear(n.inputs[1], prod_of, consumers, graph_outputs)
             if (
                 pg is not None and pu is not None
-                and pg.op_type == "Linear" and pu.op_type == "Linear"
+                and pg.op_id != pu.op_id
+                and pg.op_id not in fused_gu_gate_ids and pg.op_id not in fused_gu_skip_ids
+                and pu.op_id not in fused_gu_gate_ids and pu.op_id not in fused_gu_skip_ids
                 and pg.inputs[0] == pu.inputs[0]
-                and "bias" not in pg.params and "bias" not in pu.params
-                and len(consumers[g_t]) == 1 and len(consumers[u_t]) == 1
-                and g_t not in graph.outputs and u_t not in graph.outputs
-                and graph.tensors[g_t].shape == graph.tensors[u_t].shape
+                and graph.tensors[pg.outputs[0]].shape == graph.tensors[pu.outputs[0]].shape
             ):
-                fused_gu_gate_ids[pg.op_id] = (pg, pu, n)
-                fused_gu_skip_ids.add(pu.op_id)
-                fused_gu_skip_ids.add(n.op_id)
+                # Ensure `anchor` is whichever of (pg, pu) appears earlier in topological order.
+                if node_order[pu.op_id] < node_order[pg.op_id] and n.op_type in ("Mul", "Add"):
+                    pg, pu = pu, pg
+                    chain_g, chain_u = chain_u, chain_g
+                eg: SfpuExpr = var("g")
+                for u in chain_g:
+                    eg = _apply_unary_to_sfpu_expr(u, eg)
+                eu: SfpuExpr = var("u")
+                for u in chain_u:
+                    eu = _apply_unary_to_sfpu_expr(u, eu)
+                if n.op_type == "SwiGLU":
+                    comb = mul(silu(eg), eu)
+                elif n.op_type == "GeGLU":
+                    comb = mul(gelu_tanh(eg), eu)
+                elif n.op_type == "Mul":
+                    comb = mul(eg, eu)
+                elif n.op_type == "Add":
+                    comb = add(eg, eu)
+                else:
+                    comb = sub(eg, eu)
 
-    graph_outputs = set(graph.outputs)
+                out_t = n.outputs[0]
+                post_nodes: List[OpNode] = []
+                while out_t not in graph_outputs:
+                    cons = consumers.get(out_t, [])
+                    if len(cons) == 1 and cons[0].op_type in _UNARY_SFPU_OPS:
+                        pn = cons[0]
+                        comb = _apply_unary_to_sfpu_expr(pn, comb)
+                        post_nodes.append(pn)
+                        out_t = pn.outputs[0]
+                    else:
+                        break
+
+                res_t: Optional[str] = None
+                res_node: Optional[OpNode] = None
+                if out_t not in graph_outputs:
+                    cons = consumers.get(out_t, [])
+                    if len(cons) == 1 and cons[0].op_type == "Add":
+                        add_n = cons[0]
+                        other = add_n.inputs[1] if add_n.inputs[0] == out_t else add_n.inputs[0]
+                        other_p = prod_of.get(other)
+                        if other != out_t and (other_p is None or node_order[other_p.op_id] < node_order[pg.op_id]):
+                            res_t = other
+                            res_node = add_n
+                            out_t = add_n.outputs[0]
+
+                all_extra = list(chain_g) + [pu] + list(chain_u) + [n] + post_nodes + ([res_node] if res_node else [])
+                # Keep canonical SWIGLU_GU / GEGLU_GU when exact standard pattern (zero extra TRISC1 bytes).
+                if n.op_type == "SwiGLU" and not chain_g and not chain_u and not post_nodes:
+                    act_name, dag_dict = "SWIGLU_GU", None
+                elif n.op_type == "GeGLU" and not chain_g and not chain_u and not post_nodes:
+                    act_name, dag_dict = "GEGLU_GU", None
+                else:
+                    act_name, dag_dict = "CUSTOM_DUAL_DAG", expr_to_dict(comb)
+
+                fused_gu_gate_ids[pg.op_id] = (pg, pu, all_extra, act_name, dag_dict, out_t, res_t)
+                for ex in all_extra:
+                    fused_gu_skip_ids.add(ex.op_id)
+
     consumed_ids = set()
     steps: List[_RawStep] = []
 
@@ -164,10 +301,12 @@ def _lower_dag_to_steps(graph: ATGraph) -> List[_RawStep]:
                 )
             continue
 
-        # 2a. Fused Dual-DST Gated Linear (W_gate + W_up -> SwiGLU/GeGLU in TRISC1 32-lane Hardware SFPU!).
+        # 2a. Fused Dual-DST Gated Linear (arbitrary F(chain_g(W_g(x)), chain_u(W_u(x))) in TRISC1 32-lane HW SFPU!).
         if n.op_id in fused_gu_gate_ids:
-            pg, pu, glu = fused_gu_gate_ids[n.op_id]
-            consumed_ids.update((pg.op_id, pu.op_id, glu.op_id))
+            pg, pu, all_extra, act_name, dag_dict, out_t, res_t = fused_gu_gate_ids[n.op_id]
+            consumed_ids.add(pg.op_id)
+            for ex in all_extra:
+                consumed_ids.add(ex.op_id)
             p_g, p_u = pg.precision_hint, pu.precision_hint
             if p_g and p_u:
                 prec = p_g if fmt_rank.get(p_g, 1) >= fmt_rank.get(p_u, 1) else p_u
@@ -179,14 +318,17 @@ def _lower_dag_to_steps(graph: ATGraph) -> List[_RawStep]:
             steps.append(
                 _RawStep(
                     op_kind="LINEAR_FUSED",
-                    source_op_ids=[pg.op_id, pu.op_id, glu.op_id],
+                    source_op_ids=[pg.op_id] + [ex.op_id for ex in all_extra],
                     input_tensor=pg.inputs[0],
-                    output_tensor=glu.outputs[0],
+                    output_tensor=out_t,
+                    residual_tensor=res_t,
                     weight_param=pg.params["weight"],
                     weight_param2=pu.params["weight"],
-                    activation="SWIGLU_GU" if glu.op_type == "SwiGLU" else "GEGLU_GU",
+                    activation=act_name,
                     precision_hint=prec,
                     fidelity_hint=fid,
+                    sfpu_dag=dag_dict,
+                    sfpu_dual_dst=True,
                 )
             )
             continue
@@ -344,7 +486,7 @@ def _fuse_horizontal_linears(steps: List[_RawStep], graph: ATGraph, spec: Target
 
         group = [st]
         for j in range(i + 1, len(steps)):
-            if len(group) >= 3:
+            if len(group) >= 4:
                 break
             if j in skip:
                 continue
@@ -484,29 +626,57 @@ def _fuse_linear_tail(
 ) -> _RawStep:
     out_tensor = lin.outputs[0]
     activation = "NONE"
+    sfpu_dag: Optional[Dict[str, object]] = None
+    has_bias = "bias" in lin.params
 
-    # Fuse single-consumer activation (GELU / SiLU / ReLU).
-    if out_tensor not in graph_outputs:
-        cons = consumers.get(out_tensor, [])
-        if len(cons) == 1 and cons[0].op_type in ("GELU", "SiLU", "ReLU"):
-            act = cons[0]
-            activation = act.op_type.upper()
-            source_ids.append(act.op_id)
-            consumed_ids.add(act.op_id)
-            out_tensor = act.outputs[0]
+    # Phase 3 Axiom 1: Greedily fuse ANY arbitrary chain of single-consumer unary/scalar SFPU ops!
+    chain: List[OpNode] = []
+    cur = out_tensor
+    while cur not in graph_outputs:
+        cons = consumers.get(cur, [])
+        if len(cons) != 1:
+            break
+        nxt = cons[0]
+        if has_bias:
+            # With bias present, BRISC epilogue supports single GELU/SiLU/ReLU.
+            if not chain and nxt.op_type in ("GELU", "SiLU", "ReLU"):
+                chain.append(nxt)
+                cur = nxt.outputs[0]
+            break
+        if nxt.op_type in _UNARY_SFPU_OPS:
+            chain.append(nxt)
+            cur = nxt.outputs[0]
+        else:
+            break
+
+    if len(chain) == 1 and chain[0].op_type in ("GELU", "SiLU", "ReLU"):
+        act = chain[0]
+        activation = act.op_type.upper()
+        source_ids.append(act.op_id)
+        consumed_ids.add(act.op_id)
+        out_tensor = act.outputs[0]
+    elif len(chain) >= 1:
+        expr: SfpuExpr = var("x")
+        for u in chain:
+            expr = _apply_unary_to_sfpu_expr(u, expr)
+            source_ids.append(u.op_id)
+            consumed_ids.add(u.op_id)
+        activation = "CUSTOM_UNARY_DAG"
+        sfpu_dag = expr_to_dict(expr)
+        out_tensor = chain[-1].outputs[0]
 
     # Fuse single-consumer residual Add only if the other operand is ALREADY produced earlier in SSA order.
     residual_tensor: Optional[str] = None
     if out_tensor not in graph_outputs:
         cons = consumers.get(out_tensor, [])
         if len(cons) == 1 and cons[0].op_type == "Add":
-            add = cons[0]
-            other = add.inputs[1] if add.inputs[0] == out_tensor else add.inputs[0]
+            add_n = cons[0]
+            other = add_n.inputs[1] if add_n.inputs[0] == out_tensor else add_n.inputs[0]
             if other != out_tensor:
                 residual_tensor = other
-                source_ids.append(add.op_id)
-                consumed_ids.add(add.op_id)
-                out_tensor = add.outputs[0]
+                source_ids.append(add_n.op_id)
+                consumed_ids.add(add_n.op_id)
+                out_tensor = add_n.outputs[0]
 
     return _RawStep(
         op_kind="LINEAR_FUSED",
@@ -521,6 +691,8 @@ def _fuse_linear_tail(
         activation=activation,
         precision_hint=lin.precision_hint,
         fidelity_hint=int(lin.attrs["fidelity_hint"]) if "fidelity_hint" in lin.attrs else None,
+        sfpu_dag=sfpu_dag,
+        sfpu_dual_dst=False,
     )
 
 
@@ -1043,6 +1215,8 @@ def schedule_graph(
                 src1_placement=sp.src1_placement,
                 res_placement=sp.res_placement,
                 out_placement=sp.out_placement,
+                sfpu_dag=st.sfpu_dag,
+                sfpu_dual_dst=st.sfpu_dual_dst,
             )
         )
 

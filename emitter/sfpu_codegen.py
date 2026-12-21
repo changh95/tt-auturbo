@@ -15,10 +15,11 @@ assembly or C++ kernels — just compose the DAG in AT-Graph and compile.
 
 from __future__ import annotations
 
+import json
 import math
 import struct
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import Any, Dict, List, Tuple
 
 
 def _f32_hex(v: float) -> str:
@@ -91,6 +92,73 @@ def hard_swish(a: SfpuExpr) -> SfpuExpr:
 
 def silu(a: SfpuExpr) -> SfpuExpr:
     return SfpuExpr("SILU", (a,))
+
+
+def sigmoid(a: SfpuExpr) -> SfpuExpr:
+    return SfpuExpr("SIGMOID", (a,))
+
+
+def expr_to_dict(e: SfpuExpr) -> Dict[str, Any]:
+    return {
+        "op": e.op,
+        "args": [expr_to_dict(a) for a in e.args],
+        "const": float(e.const),
+        "const2": float(e.const2),
+        "name": e.name,
+    }
+
+
+def expr_from_dict(d: Dict[str, Any]) -> SfpuExpr:
+    return SfpuExpr(
+        op=str(d["op"]),
+        args=tuple(expr_from_dict(a) for a in d.get("args", [])),
+        const=float(d.get("const", 0.0)),
+        const2=float(d.get("const2", 0.0)),
+        name=str(d.get("name", "")),
+    )
+
+
+def eval_sfpu_expr_np(e: SfpuExpr, env: Dict[str, Any]):
+    """NumPy FP32 reference evaluator for an arbitrary SfpuExpr DAG (used by auto_quant)."""
+    import numpy as np
+    op = e.op
+    if op == "VAR":
+        return env[e.name]
+    if op == "NEG":
+        return -eval_sfpu_expr_np(e.args[0], env)
+    if op == "ABS":
+        return np.abs(eval_sfpu_expr_np(e.args[0], env))
+    if op == "ADD":
+        return eval_sfpu_expr_np(e.args[0], env) + eval_sfpu_expr_np(e.args[1], env)
+    if op == "SUB":
+        return eval_sfpu_expr_np(e.args[0], env) - eval_sfpu_expr_np(e.args[1], env)
+    if op == "MUL":
+        return eval_sfpu_expr_np(e.args[0], env) * eval_sfpu_expr_np(e.args[1], env)
+    if op == "SCALE":
+        return eval_sfpu_expr_np(e.args[0], env) * np.float32(e.const)
+    if op == "ADD_CONST":
+        return eval_sfpu_expr_np(e.args[0], env) + np.float32(e.const)
+    if op == "RELU":
+        return np.maximum(eval_sfpu_expr_np(e.args[0], env), np.float32(0.0))
+    if op == "LEAKY_RELU":
+        a = eval_sfpu_expr_np(e.args[0], env)
+        return np.where(a >= 0.0, a, a * np.float32(e.const))
+    if op == "CLAMP":
+        return np.clip(eval_sfpu_expr_np(e.args[0], env), np.float32(e.const), np.float32(e.const2))
+    if op == "HARD_SWISH":
+        a = eval_sfpu_expr_np(e.args[0], env)
+        return a * np.clip(a + np.float32(3.0), np.float32(0.0), np.float32(6.0)) / np.float32(6.0)
+    if op == "SIGMOID":
+        a = eval_sfpu_expr_np(e.args[0], env)
+        return np.float32(1.0) / (np.float32(1.0) + np.exp(-np.clip(a, -86.0, 86.0)))
+    if op == "SILU":
+        a = eval_sfpu_expr_np(e.args[0], env)
+        return a / (np.float32(1.0) + np.exp(-np.clip(a, -86.0, 86.0)))
+    if op == "GELU_TANH":
+        a = eval_sfpu_expr_np(e.args[0], env)
+        c = np.float32(math.sqrt(2.0 / math.pi))
+        return np.float32(0.5) * a * (np.float32(1.0) + np.tanh(c * (a + np.float32(0.044715) * (a ** 3))))
+    raise ValueError(f"Unknown SfpuExpr op {op!r}")
 
 
 def activation_expr(act_name: str, x: SfpuExpr | None = None) -> SfpuExpr:
@@ -252,6 +320,11 @@ class _SfpuEmitter:
                 f"    {r} = sfpadd({rl}, {h}, negate_b=True)",
             ])
             return r
+        if op == "SIGMOID":
+            a = self.emit(e.args[0])
+            r = self._fresh("sig")
+            self.lines.append(f"    {r} = at_sfpu_sigmoid_half({a})")
+            return r
         raise ValueError(f"Unknown SfpuExpr op {op!r}")
 
 
@@ -387,6 +460,11 @@ class _HostBitExactEmitter:
                 f"    uint32_t {r} = q4_sfpu_mad({rl}, 0x3F800000u, {h} ^ 0x80000000u);",
             ])
             return r
+        if op == "SIGMOID":
+            a = self.emit(e.args[0])
+            r = self._fresh("sig")
+            self.lines.append(f"    uint32_t {r} = at_sfpu_sigmoid_bits_host_exact({a});")
+            return r
         raise ValueError(f"Unknown SfpuExpr op {op!r}")
 
 
@@ -504,6 +582,23 @@ def at_sfpu_exp_neg_half(x):
     p = sfpmad(p, r, sfploadi(0x3F800000))
     return sfpmul(p, s2)
 
+@sfpu_helper()
+def at_sfpu_recip_nr(a):
+    y = sfprecip(a)
+    y = sfpmul(y, sfpmad(a, y, sfploadi(0x40000000), negate_product=True))
+    y = sfpmul(y, sfpmad(a, y, sfploadi(0x40000000), negate_product=True))
+    return y
+
+@sfpu_helper()
+def at_sfpu_sigmoid_half(x):
+    nt = sfpsetsgn(x, sign=1)
+    e = at_sfpu_exp_neg_half(nt)
+    inv = at_sfpu_recip_nr(sfpadd(e, sfploadi(0x3F800000)))
+    r = inv
+    with sfpsetcc(x, cc='lt0'):
+        r = sfpmul(e, inv)
+    return r
+
 @sfpu(offsets=('row',), bits=('scale_bits',))
 def at_sfpu_scale_inplace(row, scale_bits):
     s = sfploadi(scale_bits)
@@ -610,5 +705,157 @@ static inline uint32_t at_sfpu_reduce_sum_16_host_exact(const uint32_t row16[16]
     for (uint32_t j = 0u; j < 8u; ++j) t[j] = q4_sfpu_mad(v[j], 0x3F800000u, v[(j + 4u) & 7u]);
     return t[0];
 }}
+
+static inline uint32_t at_sfpu_approx_recip_bits(uint32_t x) {{
+    static constexpr uint8_t lut[128] = {{
+        127, 125, 123, 121, 119, 117, 116, 114, 112, 110, 109, 107, 105, 104, 102, 100, 99,
+        97, 96, 94, 93, 91, 90, 88, 87, 85, 84, 83, 81, 80, 79, 77, 76, 75, 74, 72, 71, 70,
+        69, 68, 66, 65, 64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48,
+        47, 46, 45, 44, 43, 42, 41, 40, 40, 39, 38, 37, 36, 35, 35, 34, 33, 32, 31, 31, 30,
+        29, 28, 28, 27, 26, 25, 25, 24, 23, 23, 22, 21, 21, 20, 19, 19, 18, 17, 17, 16, 15,
+        15, 14, 14, 13, 12, 12, 11, 11, 10, 9, 9, 8, 8, 7, 7, 6, 5, 5, 4, 4, 3, 3, 2, 2, 1,
+        1, 0
+    }};
+    const uint32_t sign = x & 0x80000000u;
+    const uint32_t mag = x & 0x7FFFFFFFu;
+    if (mag < 0x800000u) return sign | 0x7F800000u;
+    if (mag < 0x7E800000u) return sign | (((253u - (mag >> 23)) << 23) | (uint32_t(lut[(mag >> 16) & 0x7Fu]) << 16));
+    return sign;
+}}
+
+static inline uint32_t at_sfpu_recip_nr_bits(uint32_t a) {{
+    uint32_t y = at_sfpu_approx_recip_bits(a);
+    y = q4_sfpu_mul(y, q4_sfpu_mad(a ^ 0x80000000u, y, 0x40000000u));
+    y = q4_sfpu_mul(y, q4_sfpu_mad(a ^ 0x80000000u, y, 0x40000000u));
+    return y;
+}}
+
+static inline uint32_t at_sfpu_sigmoid_bits_host_exact(uint32_t x) {{
+    const uint32_t nt = x | 0x80000000u;
+    const uint32_t e = at_sfpu_exp_neg_bits_host_exact(nt);
+    const uint32_t inv = at_sfpu_recip_nr_bits(q4_sfpu_mad(e, 0x3F800000u, 0x3F800000u));
+    return at_sfpu_is_lt0(x) ? q4_sfpu_mul(e, inv) : inv;
+}}
 """
     return sfpu_base + sfpu_extra, host_base + host_extra
+
+
+def compile_model_sfpu_library(schedule: Any) -> Tuple[str, str, str, Dict[int, int]]:
+    """Synthesize model-specialized 32-lane Hardware SFPU kernels for ALL custom DAGs in `schedule`.
+
+    Returns:
+      (sfpu_src, host_proxy_header, trisc_dispatch_header, step_idx_to_custom_act_code)
+    """
+    sfpu_base, host_base = default_sfpu_kernel_library()
+    custom_sfpu_lines: List[str] = ["", "# Phase 3: Model-specialized auto-compiled arbitrary SFPU DAGs."]
+    custom_host_lines: List[str] = ["", "// Phase 3: Model-specialized bit-exact host SFPU DAG evaluators."]
+    unary_dispatch_cases: List[str] = []
+    dual_dispatch_cases: List[str] = []
+    unary_host_cases: List[str] = []
+    dual_host_cases: List[str] = []
+
+    seen: Dict[Tuple[bool, str], int] = {}
+    step_to_code: Dict[int, int] = {}
+    u_next = 16  # AT_ACT_CUSTOM_UNARY_BASE
+    d_next = 128 # AT_ACT_CUSTOM_DUAL_BASE
+
+    for lyr in schedule.layers:
+        if lyr.sfpu_dag is None:
+            continue
+        is_dual = bool(lyr.sfpu_dual_dst)
+        canon = json.dumps(lyr.sfpu_dag, sort_keys=True)
+        key = (is_dual, canon)
+        if key not in seen:
+            expr = expr_from_dict(lyr.sfpu_dag)
+            if is_dual:
+                code = d_next
+                d_next += 1
+                fname = f"at_sfpu_custom_d{code}"
+                se = _SfpuEmitter()
+                res_var = se.emit(expr)
+                custom_sfpu_lines.append("@sfpu_helper()")
+                custom_sfpu_lines.append(f"def {fname}_half(g, u):")
+                custom_sfpu_lines.extend(se.lines)
+                custom_sfpu_lines.append(f"    return {res_var}")
+                custom_sfpu_lines.append("")
+                custom_sfpu_lines.append("@sfpu(offsets=('g_row', 'u_row'))")
+                custom_sfpu_lines.append(f"def {fname}(g_row, u_row):")
+                custom_sfpu_lines.append(f"    sfpstore({fname}_half(sfpload(g_row), sfpload(u_row)), g_row)")
+                custom_sfpu_lines.append(f"    sfpstore({fname}_half(sfpload(g_row + 2), sfpload(u_row + 2)), g_row + 2)")
+                custom_sfpu_lines.append("")
+
+                he = _HostBitExactEmitter()
+                h_res = he.emit(expr)
+                custom_host_lines.append(f"static inline float {fname}_host_exact(float gf, float uf) {{")
+                custom_host_lines.append("    uint32_t g = q4_bits(gf);")
+                custom_host_lines.append("    uint32_t u = q4_bits(uf);")
+                custom_host_lines.extend(he.lines)
+                custom_host_lines.append(f"    return q4_float({h_res});")
+                custom_host_lines.append("}")
+                custom_host_lines.append("")
+
+                dual_dispatch_cases.append(f"    else if ((act) == {code}u) {{ {fname}((g_row), (u_row)); }} \\")
+                dual_host_cases.append(f"    if (act == {code}u) return {fname}_host_exact(gf, uf);")
+            else:
+                code = u_next
+                u_next += 1
+                fname = f"at_sfpu_custom_u{code}"
+                se = _SfpuEmitter()
+                res_var = se.emit(expr)
+                custom_sfpu_lines.append("@sfpu_helper()")
+                custom_sfpu_lines.append(f"def {fname}_half(x):")
+                custom_sfpu_lines.extend(se.lines)
+                custom_sfpu_lines.append(f"    return {res_var}")
+                custom_sfpu_lines.append("")
+                custom_sfpu_lines.append("@sfpu(offsets=('row',))")
+                custom_sfpu_lines.append(f"def {fname}(row):")
+                custom_sfpu_lines.append(f"    sfpstore({fname}_half(sfpload(row)), row)")
+                custom_sfpu_lines.append(f"    sfpstore({fname}_half(sfpload(row + 2)), row + 2)")
+                custom_sfpu_lines.append("")
+
+                he = _HostBitExactEmitter()
+                h_res = he.emit(expr)
+                custom_host_lines.append(f"static inline float {fname}_host_exact(float xf) {{")
+                custom_host_lines.append("    uint32_t x = q4_bits(xf);")
+                custom_host_lines.extend(he.lines)
+                custom_host_lines.append(f"    return q4_float({h_res});")
+                custom_host_lines.append("}")
+                custom_host_lines.append("")
+
+                unary_dispatch_cases.append(f"    else if ((act) == {code}u) {{ {fname}((row)); }} \\")
+                unary_host_cases.append(f"    if (act == {code}u) return {fname}_host_exact(xf);")
+            seen[key] = code
+        step_to_code[lyr.step_idx] = seen[key]
+
+    custom_host_lines.append("static inline float at_sfpu_custom_host_unary(uint32_t act, float xf) {")
+    custom_host_lines.extend(unary_host_cases)
+    custom_host_lines.append("    (void)act; return xf;")
+    custom_host_lines.append("}")
+    custom_host_lines.append("")
+    custom_host_lines.append("static inline float at_sfpu_custom_host_dual(uint32_t act, float gf, float uf) {")
+    custom_host_lines.extend(dual_host_cases)
+    custom_host_lines.append("    (void)act; (void)uf; return gf;")
+    custom_host_lines.append("}")
+    custom_host_lines.append("")
+
+    dispatch_lines = [
+        "// Auto-generated Phase 3 custom 32-lane Hardware SFPU dispatch macros for TRISC1.",
+        "#pragma once",
+        "#define AT_DISPATCH_CUSTOM_SFPU_UNARY(act, row) \\",
+        "    if (false) {} \\",
+        *unary_dispatch_cases,
+        "    else {}",
+        "",
+        "#define AT_DISPATCH_CUSTOM_SFPU_DUAL(act, g_row, u_row) \\",
+        "    if (false) {} \\",
+        *dual_dispatch_cases,
+        "    else {}",
+        "",
+    ]
+
+    return (
+        sfpu_base + "\n".join(custom_sfpu_lines),
+        host_base + "\n".join(custom_host_lines),
+        "\n".join(dispatch_lines),
+        step_to_code,
+    )

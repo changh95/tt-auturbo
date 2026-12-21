@@ -174,6 +174,9 @@ class FusedLayerPlan:
     src1_placement: str = "REPLICATED"
     res_placement: str = "REPLICATED"
     out_placement: str = "REPLICATED"
+    # Phase 3: General programmable 32-lane Hardware SFPU DAG (replaces hardcoded activation/GLU patterns!).
+    sfpu_dag: Optional[Dict[str, Any]] = None
+    sfpu_dual_dst: bool = False
 
 
 @dataclass
