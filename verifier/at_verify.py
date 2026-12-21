@@ -385,9 +385,13 @@ def verify_schedule(
         if lyr.fidelity not in spec.compute.supported_fidelities:
             fail(4, "UNSUPPORTED_FIDELITY", f"Layer {lyr.name} unsupported fidelity {lyr.fidelity}")
 
-        # Verify shards partition [0, n_padded / tile_dim) disjointly and completely.
+        # Verify shards partition [0, n_padded / tile_dim) disjointly and completely
+        # (for BLOCK_2D / HEIGHT_SHARDED with m_groups > 1, verify EVERY row-group mg in [0..m_groups)).
         expected_strips = lyr.n_padded // tile_d
-        covered: List[Tuple[int, int]] = []
+        m_g = max(1, lyr.m_groups)
+        n_g = lyr.n_groups if m_g > 1 else schedule.active_tiles
+        if m_g * n_g > schedule.active_tiles:
+            fail(4, "SHARD_2D_OVERFLOW", f"Layer {lyr.name} m_groups*n_groups={m_g}*{n_g} > active_tiles={schedule.active_tiles}")
         seen_tiles: Set[int] = set()
         for sh in lyr.shards:
             if sh.tile_idx in seen_tiles:
@@ -397,25 +401,32 @@ def verify_schedule(
                 fail(4, "SHARD_N_STRIP_MISMATCH", f"Layer {lyr.name} tile {sh.tile_idx} n/strip mismatch")
             if sh.strip_count < 0:
                 fail(4, "SHARD_NEGATIVE_STRIPS", f"Layer {lyr.name} tile {sh.tile_idx} negative strips")
-            if sh.strip_count > 0:
-                covered.append((sh.strip_start, sh.strip_start + sh.strip_count))
-        covered.sort()
-        cursor = 0
-        for lo, hi in covered:
-            if lo != cursor:
+        shard_by_tile = {sh.tile_idx: sh for sh in lyr.shards}
+        for mg in range(m_g):
+            covered: List[Tuple[int, int]] = []
+            t_lo = mg * n_g
+            t_hi = t_lo + n_g
+            for tid in range(t_lo, t_hi):
+                sh = shard_by_tile.get(tid)
+                if sh is not None and sh.strip_count > 0:
+                    covered.append((sh.strip_start, sh.strip_start + sh.strip_count))
+            covered.sort()
+            cursor = 0
+            for lo, hi in covered:
+                if lo != cursor:
+                    fail(
+                        4,
+                        "SHARD_PARTITION_GAP_OR_OVERLAP",
+                        f"Layer {lyr.name} mg={mg} shards fail exact partition at strip {cursor} (got [{lo}, {hi}))",
+                    )
+                    break
+                cursor = hi
+            if cursor != expected_strips:
                 fail(
                     4,
-                    "SHARD_PARTITION_GAP_OR_OVERLAP",
-                    f"Layer {lyr.name} shards fail exact partition at strip {cursor} (got [{lo}, {hi}))",
+                    "SHARD_INCOMPLETE_COVERAGE",
+                    f"Layer {lyr.name} mg={mg} shards cover {cursor} strips != expected {expected_strips}",
                 )
-                break
-            cursor = hi
-        if cursor != expected_strips:
-            fail(
-                4,
-                "SHARD_INCOMPLETE_COVERAGE",
-                f"Layer {lyr.name} shards cover {cursor} strips != expected {expected_strips}",
-            )
 
     if graph is not None:
         graph_op_ids = [n.op_id for n in graph.nodes]

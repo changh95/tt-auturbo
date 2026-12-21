@@ -271,6 +271,12 @@ def generate_schedule_header(schedule: ATSchedule, spec: TargetSpec) -> str:
         "    uint32_t out_strip_end[3];",
         "    uint32_t attn_fpu;",
         "    uint32_t bmm_transpose_b;",
+        "    uint32_t m_groups;",
+        "    uint32_t n_groups;",
+        "    uint32_t in_hs;",
+        "    uint32_t src1_hs;",
+        "    uint32_t res_hs;",
+        "    uint32_t out_hs;",
         "};",
         "",
         "struct AtTileShard {",
@@ -337,7 +343,12 @@ def generate_schedule_header(schedule: ATSchedule, spec: TargetSpec) -> str:
             f"{{0x{out_addrs[0]:08x}u, 0x{out_addrs[1]:08x}u, 0x{out_addrs[2]:08x}u}}, "
             f"{{{out_ns[0]}u, {out_ns[1]}u, {out_ns[2]}u}}, "
             f"{{{strip_ends[0]}u, {strip_ends[1]}u, {strip_ends[2]}u}}, "
-            f"{1 if lyr.attn_fpu else 0}u, {1 if lyr.bmm_transpose_b else 0}u}},"
+            f"{1 if lyr.attn_fpu else 0}u, {1 if lyr.bmm_transpose_b else 0}u, "
+            f"{max(1, lyr.m_groups)}u, {max(1, lyr.n_groups) if lyr.m_groups > 1 else schedule.active_tiles}u, "
+            f"{1 if lyr.in_placement == 'HEIGHT_SHARDED' else 0}u, "
+            f"{1 if lyr.src1_placement == 'HEIGHT_SHARDED' else 0}u, "
+            f"{1 if lyr.res_placement == 'HEIGHT_SHARDED' else 0}u, "
+            f"{1 if lyr.out_placement == 'HEIGHT_SHARDED' else 0}u}},"
         )
     lines.append("};")
     lines.append("")
@@ -576,7 +587,9 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
             uint32_t b_row[16];
             const bool is_gu = (lyr.activation == AT_ACT_SWIGLU_GU || lyr.activation == AT_ACT_GEGLU_GU);
             const bool hw_sfpu_act = lw.bias.empty() && (lyr.activation != AT_ACT_NONE);
+            const uint32_t proxy_n_tiles = (lyr.m_groups > 1u) ? lyr.n_groups : AT_MODEL_ACTIVE_TILES;
             for (const auto &sh : lw.shards) {
+                if (sh.tile_idx >= proxy_n_tiles) continue;
                 for (uint32_t s = 0u; s < sh.strip_count; ++s) {
                     const uint8_t *strip = sh.bytes.data() + s * (is_gu ? (2u * lyr.strip_bytes) : lyr.strip_bytes);
                     const uint8_t *strip_u = is_gu ? (strip + lyr.strip_bytes) : nullptr;

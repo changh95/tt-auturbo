@@ -121,11 +121,16 @@ def render_schedule_certificate_antt(schedule: ATSchedule, spec: TargetSpec) -> 
         if lyr.op_kind != "LINEAR_FUSED":
             continue
         expected_strips = lyr.n_padded // spec.compute.tile_dim
-        ordered = sorted(lyr.shards, key=lambda s: (s.strip_start, s.tile_idx))
-        pairs = [f"({sh.strip_start}, {sh.strip_count})" for sh in ordered]
-        shard_plan_items.append(
-            f"record {{ expected_strips = {expected_strips}; shards = {_list_antt(pairs)}; }}"
-        )
+        m_g = max(1, lyr.m_groups)
+        n_g = lyr.n_groups if m_g > 1 else schedule.active_tiles
+        by_tile = {sh.tile_idx: sh for sh in lyr.shards}
+        for mg in range(m_g):
+            grp = [by_tile[t] for t in range(mg * n_g, (mg + 1) * n_g) if t in by_tile]
+            ordered = sorted(grp, key=lambda s: (s.strip_start, s.tile_idx))
+            pairs = [f"({sh.strip_start}, {sh.strip_count})" for sh in ordered]
+            shard_plan_items.append(
+                f"record {{ expected_strips = {expected_strips}; shards = {_list_antt(pairs)}; }}"
+            )
 
     lines = [
         "-- Auto-generated AnTT formal schedule certificate by tt-auturbo (verifier/antt_cert.py).",

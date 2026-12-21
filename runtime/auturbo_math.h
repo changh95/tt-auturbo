@@ -384,6 +384,114 @@ static inline void at_pack_x_tiled_rows(const float *in_f32, uint32_t x_tiled_ad
     }
 }
 
+// 4-CPU on-tile parallel [optional Pre-Norm] + BF16 x_tiled packer (zero NoC traffic for BLOCK_2D / HEIGHT_SHARDED!).
+AT_STACK_HELPER void at_norm_pack_x_tiled_rows(const float *in_f32, uint32_t x_tiled_addr,
+                                               uint32_t pre_norm, float norm_eps,
+                                               uint32_t k_logical, uint32_t k_padded, uint32_t nt,
+                                               uint32_t r0, uint32_t r1) {
+    if (pre_norm == 0u) {
+        at_pack_x_tiled_rows(in_f32, x_tiled_addr, k_logical, k_padded, nt, r0, r1);
+        return;
+    }
+    auto *xt16 = (uint16_t *)x_tiled_addr;
+    for (uint32_t r = r0; r < r1; ++r) {
+        const float *in_row = in_f32 + r * k_logical;
+        if (k_logical <= 512u) {
+            float local[512];
+            if (pre_norm == 1u) {
+                float sum = 0.0f;
+                for (uint32_t i = 0u; i < k_logical; ++i) {
+                    const float v = in_row[i];
+                    local[i] = v;
+                    sum = q4_add(sum, v);
+                }
+                const float inv_k = q4_recip(float(k_logical));
+                const float mean = q4_mul(sum, inv_k);
+                float var_sum = 0.0f;
+                for (uint32_t i = 0u; i < k_logical; ++i) {
+                    const float d = q4_sub(local[i], mean);
+                    local[i] = d;
+                    var_sum = q4_fma(d, d, var_sum);
+                }
+                const float rstd = q4_rsqrt(q4_add(q4_mul(var_sum, inv_k), norm_eps));
+                if ((k_logical & 15u) == 0u) {
+                    auto *xt32 = (uint32_t *)x_tiled_addr;
+                    const uint32_t kt_v = k_logical >> 4;
+                    for (uint32_t kt = 0u; kt < kt_v; ++kt) {
+                        uint32_t *df = xt32 + (kt * nt + r) * 8u;
+                        const float *sf = local + (kt << 4);
+                        for (uint32_t w = 0u; w < 8u; ++w) {
+                            const uint32_t b0 = at_pack_bf16(q4_mul(sf[w * 2u], rstd));
+                            const uint32_t b1 = at_pack_bf16(q4_mul(sf[w * 2u + 1u], rstd));
+                            df[w] = b0 | (b1 << 16);
+                        }
+                    }
+                } else {
+                    for (uint32_t i = 0u; i < k_logical; ++i) {
+                        xt16[((i >> 4) * nt + r) * 16u + (i & 15u)] = at_pack_bf16(q4_mul(local[i], rstd));
+                    }
+                }
+            } else {
+                float sq_sum = 0.0f;
+                for (uint32_t i = 0u; i < k_logical; ++i) {
+                    const float v = in_row[i];
+                    local[i] = v;
+                    sq_sum = q4_fma(v, v, sq_sum);
+                }
+                const float inv_k = q4_recip(float(k_logical));
+                const float rstd = q4_rsqrt(q4_add(q4_mul(sq_sum, inv_k), norm_eps));
+                if ((k_logical & 15u) == 0u) {
+                    auto *xt32 = (uint32_t *)x_tiled_addr;
+                    const uint32_t kt_v = k_logical >> 4;
+                    for (uint32_t kt = 0u; kt < kt_v; ++kt) {
+                        uint32_t *df = xt32 + (kt * nt + r) * 8u;
+                        const float *sf = local + (kt << 4);
+                        for (uint32_t w = 0u; w < 8u; ++w) {
+                            const uint32_t b0 = at_pack_bf16(q4_mul(sf[w * 2u], rstd));
+                            const uint32_t b1 = at_pack_bf16(q4_mul(sf[w * 2u + 1u], rstd));
+                            df[w] = b0 | (b1 << 16);
+                        }
+                    }
+                } else {
+                    for (uint32_t i = 0u; i < k_logical; ++i) {
+                        xt16[((i >> 4) * nt + r) * 16u + (i & 15u)] = at_pack_bf16(q4_mul(local[i], rstd));
+                    }
+                }
+            }
+        } else {
+            if (pre_norm == 1u) {
+                float sum = 0.0f;
+                for (uint32_t i = 0u; i < k_logical; ++i) sum = q4_add(sum, in_row[i]);
+                const float inv_k = q4_recip(float(k_logical));
+                const float mean = q4_mul(sum, inv_k);
+                float var_sum = 0.0f;
+                for (uint32_t i = 0u; i < k_logical; ++i) {
+                    const float d = q4_sub(in_row[i], mean);
+                    var_sum = q4_fma(d, d, var_sum);
+                }
+                const float rstd = q4_rsqrt(q4_add(q4_mul(var_sum, inv_k), norm_eps));
+                for (uint32_t i = 0u; i < k_logical; ++i) {
+                    xt16[((i >> 4) * nt + r) * 16u + (i & 15u)] = at_pack_bf16(q4_mul(q4_sub(in_row[i], mean), rstd));
+                }
+            } else {
+                float sq_sum = 0.0f;
+                for (uint32_t i = 0u; i < k_logical; ++i) {
+                    const float v = in_row[i];
+                    sq_sum = q4_fma(v, v, sq_sum);
+                }
+                const float inv_k = q4_recip(float(k_logical));
+                const float rstd = q4_rsqrt(q4_add(q4_mul(sq_sum, inv_k), norm_eps));
+                for (uint32_t i = 0u; i < k_logical; ++i) {
+                    xt16[((i >> 4) * nt + r) * 16u + (i & 15u)] = at_pack_bf16(q4_mul(in_row[i], rstd));
+                }
+            }
+        }
+        for (uint32_t i = k_logical; i < k_padded; ++i) {
+            xt16[((i >> 4) * nt + r) * 16u + (i & 15u)] = 0u;
+        }
+    }
+}
+
 static inline void at_gated_act_slice(const float *a, const float *b, float *out,
                                       uint32_t start, uint32_t count, uint32_t mode) {
     for (uint32_t i = 0u; i < count; ++i) {

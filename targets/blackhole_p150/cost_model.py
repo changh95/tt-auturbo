@@ -72,13 +72,15 @@ def estimate_linear_layer(
     n_strips = n_padded // spec.compute.tile_dim
     max_strips_per_tile = (n_strips + active_tiles - 1) // active_tiles
     k_tiles = k_padded // spec.compute.tile_dim
-    g8 = spec.pad_m(m_rows) // spec.compute.min_m_group_rows
+    chunks = max(1, (m_rows + 63) // 64)
+    chunk_rows = min(64, m_rows)
+    g8 = max(1, (spec.pad_m(chunk_rows) // spec.compute.min_m_group_rows))
     gu_mult = 2 if dual_dst_gu else 1
 
-    # 3-TRISC Tensix FPU MVMUL + mailbox handshake & Tensix config amortization.
+    # 3-TRISC Tensix FPU MVMUL + mailbox handshake & Tensix config amortization (per 64-row SrcB chunk).
     mvmul_cycles_per_strip = max(1, k_tiles) * g8 * (14.0 * fidelity) * gu_mult + (320.0 if dual_dst_gu else 120.0)
     trisc_dispatch_overhead = 1800.0
-    compute_cycles = trisc_dispatch_overhead + max_strips_per_tile * mvmul_cycles_per_strip
+    compute_cycles = chunks * (trisc_dispatch_overhead + max_strips_per_tile * mvmul_cycles_per_strip)
 
     # DRAM streaming cost if weights are not pinned in tile L1.
     strip_b = spec.strip_bytes(weight_format, k_padded) * gu_mult
@@ -93,10 +95,10 @@ def estimate_linear_layer(
     epilogue_cycles = 0.0
     noc_cycles = 0.0
     if not xt_cached:
-        rows_per_tile = max(1, (m_rows + active_tiles - 1) // active_tiles)
+        rows_per_tile = max(1, (chunk_rows + active_tiles - 1) // active_tiles)
         pack_per_elem = 26.0 if has_pre_norm else 18.0
-        epilogue_cycles += rows_per_tile * k_padded * pack_per_elem
-        noc_cycles += _sync_mcast_cycles(spec, active_tiles, m_rows * k_padded * 2)
+        epilogue_cycles += chunks * rows_per_tile * k_padded * pack_per_elem
+        noc_cycles += chunks * _sync_mcast_cycles(spec, active_tiles, chunk_rows * k_padded * 2)
 
     # Output epilogue & gather/broadcast.
     elems_per_tile = max_strips_per_tile * spec.compute.tile_dim * m_rows
@@ -114,6 +116,75 @@ def estimate_linear_layer(
             epilogue_cycles += elems_per_tile * per_elem
         noc_cycles += _sync_mcast_cycles(spec, active_tiles, m_rows * n_padded * 4)
 
+    total_cycles = max(compute_cycles, dram_cycles) + epilogue_cycles + noc_cycles
+    return LayerCost(
+        compute_cycles=compute_cycles,
+        dram_cycles=dram_cycles,
+        noc_cycles=noc_cycles,
+        epilogue_cycles=epilogue_cycles,
+        total_cycles=total_cycles,
+        l1_pinned=l1_pinned,
+    )
+
+
+def estimate_linear_block2d_layer(
+    spec: TargetSpec,
+    m_rows: int,
+    k_padded: int,
+    n_padded: int,
+    active_tiles: int,
+    m_groups: int,
+    n_groups: int,
+    weight_format: str,
+    fidelity: int,
+    l1_pinned: bool,
+    has_activation: bool,
+    has_residual: bool,
+    has_pre_norm: bool = False,
+    dual_dst_gu: bool = False,
+    has_bias: bool = False,
+    hw_sfpu_act: bool = False,
+    out_height_sharded: bool = False,
+) -> LayerCost:
+    """Estimate critical-path cycles for 2D BLOCK_2D(M_G x N_G) or HEIGHT_SHARDED(P x 1) Linear."""
+    n_strips = n_padded // spec.compute.tile_dim
+    max_strips_per_tile = (n_strips + n_groups - 1) // n_groups
+    rows_per_tile = max(1, (m_rows + m_groups - 1) // m_groups)
+    chunks = max(1, (rows_per_tile + 63) // 64)
+    chunk_rows = min(64, rows_per_tile)
+    k_tiles = k_padded // spec.compute.tile_dim
+    g8 = max(1, ((chunk_rows + 7) // 8))
+    gu_mult = 2 if dual_dst_gu else 1
+
+    # 3-TRISC Tensix FPU MVMUL on local rows_per_tile (no cross-tile x_tiled barrier!).
+    mvmul_per_strip = max(1, k_tiles) * g8 * (14.0 * fidelity) * gu_mult + (320.0 if dual_dst_gu else 120.0)
+    compute_cycles = chunks * (1800.0 + max_strips_per_tile * mvmul_per_strip)
+
+    strip_b = spec.strip_bytes(weight_format, k_padded) * gu_mult
+    if l1_pinned:
+        dram_cycles = 0.0
+    else:
+        bytes_per_cycle = (spec.memory.dram_sustained_gbps * 1e9) / (spec.clock_ghz * 1e9)
+        dram_cycles = (n_strips * strip_b) / bytes_per_cycle + 300.0
+
+    # Local 4-CPU on-tile parallel pack (BRISC + TRISC0/1/2): calibrated for single-tile L1 port contention (~1.8x eff).
+    eff_cores = 1.8 if rows_per_tile >= 4 else 1.0
+    pack_per_elem = 42.0 if has_pre_norm else 30.0
+    local_pack_cyc = (chunks * 1800.0 if rows_per_tile >= 4 else 0.0) + (rows_per_tile / eff_cores) * k_padded * pack_per_elem
+
+    elems_per_tile = max_strips_per_tile * spec.compute.tile_dim * rows_per_tile
+    passthrough = (not has_bias) and (not has_residual) and ((not has_activation) or hw_sfpu_act)
+    if passthrough:
+        ep_out = elems_per_tile * 3.0
+    else:
+        per_elem = 22.0 if (has_residual and not has_bias and not (has_activation and not hw_sfpu_act)) else 32.0
+        if has_activation and not hw_sfpu_act:
+            per_elem += 30.0
+        ep_out = elems_per_tile * per_elem
+    epilogue_cycles = local_pack_cyc + ep_out
+
+    # Zero NoC & zero barrier when output stays HEIGHT_SHARDED; 1 gather+mcast when REPLICATED!
+    noc_cycles = 0.0 if out_height_sharded else _sync_mcast_cycles(spec, active_tiles, m_rows * n_padded * 4)
     total_cycles = max(compute_cycles, dram_cycles) + epilogue_cycles + noc_cycles
     return LayerCost(
         compute_cycles=compute_cycles,

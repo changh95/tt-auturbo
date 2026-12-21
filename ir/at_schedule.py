@@ -166,6 +166,14 @@ class FusedLayerPlan:
     # Phase 1: Tiled 3-TRISC Tensix FPU + 32-lane HW SFPU FlashAttention & general BatchedMatMul.
     attn_fpu: bool = False
     bmm_transpose_b: bool = False
+    # Phase 2: First-Class Placement IR (WIDTH_SHARDED | BLOCK_2D | HEIGHT_SHARDED | REPLICATED).
+    placement: str = "WIDTH_SHARDED"
+    m_groups: int = 1
+    n_groups: int = 1
+    in_placement: str = "REPLICATED"
+    src1_placement: str = "REPLICATED"
+    res_placement: str = "REPLICATED"
+    out_placement: str = "REPLICATED"
 
 
 @dataclass
