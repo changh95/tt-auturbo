@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Stage 2: AT-Graph — Hardware-agnostic static batch=1 Primitive Tensor IR.
 
-Represents a normalized neural network graph as a topological list of static-shape
-primitive ops with folded FP32 parameters stored separately in a parameter dict or
-`.npz` companion file.
+Represents a normalized neural network graph as a topologically ordered SSA list
+of static-shape primitive ops. Folded FP32 parameters are stored externally in a
+parameter dictionary or companion ``.npz`` archive.
 """
 
 from __future__ import annotations
@@ -11,8 +11,7 @@ from __future__ import annotations
 import json
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
-
+from typing import Any, Dict, List, Optional
 
 SUPPORTED_OPS = frozenset({
     "Linear",
@@ -57,11 +56,14 @@ SUPPORTED_OPS = frozenset({
 
 @dataclass
 class TensorDesc:
+    """Static shape and dtype metadata for a single SSA value in an ``ATGraph``."""
+
     name: str
     shape: List[int]
     dtype: str = "FP32"
 
     def numel(self) -> int:
+        """Return total element count across all dimensions."""
         n = 1
         for d in self.shape:
             n *= d
@@ -70,17 +72,21 @@ class TensorDesc:
 
 @dataclass
 class OpNode:
+    """Single primitive operator node in topological SSA order."""
+
     op_id: str
     op_type: str
     inputs: List[str]
     outputs: List[str]
     attrs: Dict[str, Any] = field(default_factory=dict)
-    params: Dict[str, str] = field(default_factory=dict)  # role -> param tensor key
-    precision_hint: Optional[str] = None  # optional override: BF16 / BFP8 / BFP4
+    params: Dict[str, str] = field(default_factory=dict)
+    precision_hint: Optional[str] = None
 
 
 @dataclass
 class ATGraph:
+    """Hardware-agnostic static batch=1 SSA tensor computation graph."""
+
     model_name: str
     batch_size: int
     inputs: List[str]
@@ -91,6 +97,7 @@ class ATGraph:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def validate(self) -> None:
+        """Verify batch=1, op support, tensor metadata completeness, and SSA ordering."""
         if self.batch_size != 1:
             raise ValueError(f"ATGraph requires batch_size == 1, got {self.batch_size}")
         defined = set(self.inputs)
@@ -116,6 +123,7 @@ class ATGraph:
                 raise ValueError(f"Graph output {out!r} is not produced by any node")
 
     def to_dict(self) -> Dict[str, Any]:
+        """Serialize the graph to a JSON-compatible dictionary."""
         return {
             "model_name": self.model_name,
             "batch_size": self.batch_size,
@@ -129,6 +137,7 @@ class ATGraph:
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "ATGraph":
+        """Reconstruct an ``ATGraph`` from a serialized dictionary."""
         return cls(
             model_name=d["model_name"],
             batch_size=int(d["batch_size"]),
@@ -141,11 +150,13 @@ class ATGraph:
         )
 
     def save(self, path: Path) -> None:
+        """Validate and write the graph as formatted JSON."""
         self.validate()
         path.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
 
     @classmethod
     def load(cls, path: Path) -> "ATGraph":
+        """Load and validate an ``ATGraph`` from a JSON file."""
         g = cls.from_dict(json.loads(path.read_text(encoding="utf-8")))
         g.validate()
         return g

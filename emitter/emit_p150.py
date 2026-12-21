@@ -39,7 +39,7 @@ KOP_CODE = {
     "LINEAR_FUSED": 0, "NORM": 1, "ROPE": 2, "FLASH_ATTN": 3,
     "GATED_ACT": 4, "IM2COL": 5, "CONCAT_C": 6, "BMM": 7,
 }
-GATED_CODE = {"NONE": 0, "SWIGLU": 1, "GEGLU": 2, "MUL": 3, "ADD": 4}
+GATED_CODE = {"NONE": 0, "SWIGLU": 1, "GEGLU": 2, "MUL": 3, "ADD": 4, "RELU": 5, "SILU": 6, "GELU": 7}
 
 
 def _pack_bf16_u16(arr: np.ndarray) -> np.ndarray:
@@ -70,13 +70,23 @@ def _round_shift_u32(mant: np.ndarray, d: np.ndarray) -> np.ndarray:
 def pack_strip_16(w_rows: np.ndarray, k_padded: int, fmt: str) -> bytes:
     """Pack a [16, k_padded] FP32 weight strip into Blackhole hardware strip layout."""
     assert w_rows.shape == (16, k_padded)
-    bf16 = _pack_bf16_u16(w_rows)
     kt = k_padded // 16
 
     if fmt == "BF16":
+        bf16 = _pack_bf16_u16(w_rows)
         reshaped = bf16.reshape(16, kt, 16).transpose(1, 2, 0)
         return np.ascontiguousarray(reshaped, dtype="<u2").tobytes()
 
+    # Blackhole BFP Unpacker enforces first_datum + count <= 65536 (256 faces = 4,096 cols).
+    # Chunk strips >256 k_tiles into sequential <=256-tile sub-strips of identical total size.
+    if kt > 256:
+        parts = []
+        for kb in range(0, kt, 256):
+            kc = min(256, kt - kb)
+            parts.append(pack_strip_16(w_rows[:, kb * 16 : (kb + kc) * 16], kc * 16, fmt))
+        return b"".join(parts)
+
+    bf16 = _pack_bf16_u16(w_rows)
     four = (fmt == "BFP4")
     faces = bf16.reshape(16, kt, 16).transpose(1, 0, 2).astype(np.uint32)
     exps_all = (faces >> np.uint32(7)) & np.uint32(255)
@@ -133,7 +143,16 @@ def pack_weights_ttimg(
                 w_raw = np.asarray(params[lyr.weight_param], dtype=np.float32)
             w_pad = np.zeros((lyr.n_padded, lyr.k_padded), dtype=np.float32)
             w_pad[: lyr.n_logical, : lyr.k_logical] = w_raw
-            if lyr.bias_param is not None and lyr.bias_l1_bytes > 0:
+            if lyr.bias_in_k and lyr.bias_param is not None:
+                if lyr.extra_bias_params:
+                    b_raw = np.concatenate(
+                        [np.asarray(params[bp], dtype=np.float32) for bp in [lyr.bias_param, *lyr.extra_bias_params] if bp is not None],
+                        axis=0,
+                    )
+                else:
+                    b_raw = np.asarray(params[lyr.bias_param], dtype=np.float32)
+                w_pad[: lyr.n_logical, lyr.k_logical] = b_raw
+            elif lyr.bias_param is not None and lyr.bias_l1_bytes > 0:
                 b_raw = np.asarray(params[lyr.bias_param], dtype=np.float32)
                 b_pad = np.zeros((lyr.n_padded,), dtype=np.float32)
                 b_pad[: lyr.n_logical] = b_raw
@@ -237,19 +256,19 @@ def generate_schedule_header(
         '#include "auturbo_fw_abi.h"',
         "",
         "struct AtLayerDesc {",
-        "    uint32_t op_kind;",
-        "    uint32_t m_logical;",
-        "    uint32_t m_padded;",
-        "    uint32_t k_logical;",
-        "    uint32_t k_padded;",
-        "    uint32_t n_logical;",
-        "    uint32_t n_padded;",
+        "    uint8_t op_kind;",
+        "    uint16_t m_logical;",
+        "    uint16_t m_padded;",
+        "    uint16_t k_logical;",
+        "    uint16_t k_padded;",
+        "    uint16_t n_logical;",
+        "    uint16_t n_padded;",
         "    uint32_t strip_bytes;",
-        "    uint32_t weight_format;",
-        "    uint32_t fidelity;",
-        "    uint32_t pre_norm;",
+        "    uint8_t weight_format;",
+        "    uint8_t fidelity;",
+        "    uint8_t pre_norm;",
         "    float norm_eps;",
-        "    uint32_t activation;",
+        "    uint8_t activation;",
         "    uint32_t input_l1_addr;",
         "    uint32_t output_l1_addr;",
         "    uint32_t residual_l1_addr;",
@@ -257,43 +276,47 @@ def generate_schedule_header(
         "    uint32_t src1_l1_addr;",
         "    uint32_t src2_l1_addr;",
         "    uint32_t aux_l1_addr;",
-        "    uint32_t num_q_heads;",
-        "    uint32_t num_kv_heads;",
-        "    uint32_t head_dim;",
-        "    uint32_t causal;",
+        "    uint16_t num_q_heads;",
+        "    uint16_t num_kv_heads;",
+        "    uint16_t head_dim;",
+        "    uint8_t causal;",
         "    float attn_scale;",
-        "    uint32_t gated_mode;",
-        "    uint32_t im2col_h_in;",
-        "    uint32_t im2col_w_in;",
-        "    uint32_t im2col_c_in;",
-        "    uint32_t im2col_h_out;",
-        "    uint32_t im2col_w_out;",
-        "    uint32_t im2col_kh;",
-        "    uint32_t im2col_kw;",
-        "    uint32_t im2col_sh;",
-        "    uint32_t im2col_sw;",
-        "    uint32_t im2col_ph;",
-        "    uint32_t im2col_pw;",
-        "    uint32_t concat_c0;",
-        "    uint32_t concat_c1;",
-        "    uint32_t norm_to_xtiled;",
-        "    uint32_t out_to_xtiled;",
-        "    uint32_t shard_row;",
-        "    uint32_t out_count;",
+        "    uint8_t gated_mode;",
+        "    uint16_t im2col_h_in;",
+        "    uint16_t im2col_w_in;",
+        "    uint16_t im2col_c_in;",
+        "    uint16_t im2col_h_out;",
+        "    uint16_t im2col_w_out;",
+        "    uint8_t im2col_kh;",
+        "    uint8_t im2col_kw;",
+        "    uint8_t im2col_sh;",
+        "    uint8_t im2col_sw;",
+        "    uint8_t im2col_ph;",
+        "    uint8_t im2col_pw;",
+        "    uint16_t concat_c0;",
+        "    uint16_t concat_c1;",
+        "    uint8_t norm_to_xtiled;",
+        "    uint8_t out_to_xtiled;",
+        "    uint32_t pin_l1_addr;",
+        "    uint8_t out_count;",
         "    uint32_t out_l1_addrs[4];",
-        "    uint32_t out_n_logical[4];",
-        "    uint32_t out_strip_end[4];",
-        "    uint32_t attn_fpu;",
-        "    uint32_t bmm_transpose_b;",
-        "    uint32_t m_groups;",
-        "    uint32_t n_groups;",
-        "    uint32_t in_hs;",
-        "    uint32_t src1_hs;",
-        "    uint32_t res_hs;",
-        "    uint32_t out_hs;",
-        "    uint32_t dram_row;",
-        "    uint32_t shared_pack;",
-        "    uint32_t next_m_groups;",
+        "    uint16_t out_n_logical[4];",
+        "    uint16_t out_strip_end[4];",
+        "    uint8_t attn_fpu;",
+        "    uint8_t bmm_transpose_b;",
+        "    uint8_t m_groups;",
+        "    uint8_t n_groups;",
+        "    uint8_t in_hs;",
+        "    uint8_t src1_hs;",
+        "    uint8_t res_hs;",
+        "    uint8_t out_hs;",
+        "    uint32_t dram_base_offset;",
+        "    uint32_t dram_bytes;",
+        "    uint16_t step_idx;",
+        "    uint8_t shared_pack;",
+        "    uint8_t next_m_groups;",
+        "    uint8_t bias_in_k;",
+        "    uint8_t next_bias_in_k;",
         "};",
         "",
         "struct AtTileShard {",
@@ -308,9 +331,7 @@ def generate_schedule_header(
         "};",
         "",
         f"static constexpr uint32_t AT_MODEL_NUM_LAYERS = {len(schedule.layers)}u;",
-        f"static constexpr uint32_t AT_MODEL_NUM_LINEAR_LAYERS = {max(1, sum(1 for l in schedule.layers if l.op_kind == 'LINEAR_FUSED'))}u;",
         f"static constexpr uint32_t AT_MODEL_HAS_DRAM_LAYERS = {len(dram_layers_list)}u;",
-        f"static constexpr uint32_t AT_MODEL_NUM_DRAM_LAYERS = {max(1, len(dram_layers_list))}u;",
         f"static constexpr uint32_t AT_MODEL_DRAM_PING_A = 0x{dram_ping_a:08x}u;",
         f"static constexpr uint32_t AT_MODEL_DRAM_PING_B = 0x{dram_ping_b:08x}u;",
         f"static constexpr uint32_t AT_MODEL_DRAM_PING_BYTES = {dram_ping_bytes}u;",
@@ -329,18 +350,44 @@ def generate_schedule_header(
         f"static constexpr uint32_t AT_MODEL_FPU_DYN_ADDR = 0x{fpu_dyn_addr:08x}u;",
         f"static constexpr uint32_t AT_MODEL_FPU_DYN_BYTES = {fpu_dyn_bytes}u;",
         "",
+        "static inline AtTileShard at_tile_shard(const AtLayerDesc &lyr, uint32_t tile) {",
+        "    if (lyr.op_kind != 0u) return {0u, 0u, 0u};",
+        "    const uint32_t n_strips = lyr.n_padded / 16u;",
+        "    const uint32_t m_g = (lyr.m_groups > 1u) ? lyr.m_groups : 1u;",
+        "    const uint32_t n_g = (m_g > 1u) ? lyr.n_groups : AT_MODEL_ACTIVE_TILES;",
+        "    const uint32_t mg = tile / n_g;",
+        "    if (mg >= m_g) return {0u, 0u, 0u};",
+        "    const uint32_t ng = tile - mg * n_g;",
+        "    const uint32_t base = n_strips / n_g;",
+        "    const uint32_t rem = n_strips - base * n_g;",
+        "    const uint32_t s_start = ng * base + ((ng < rem) ? ng : rem);",
+        "    const uint32_t s_count = base + ((ng < rem) ? 1u : 0u);",
+        "    return {uint16_t(s_start), uint16_t(s_count), (s_count > 0u) ? lyr.pin_l1_addr : 0u};",
+        "}",
+        "",
+        "static inline AtDramShard at_dram_shard(const AtLayerDesc &lyr, uint32_t tile) {",
+        "    if (lyr.dram_base_offset == 0xFFFFFFFFu) return {0u, 0u};",
+        "    const uint32_t ch = (lyr.step_idx + tile) & 7u;",
+        "    const uint32_t off = lyr.dram_base_offset + (tile >> 3) * lyr.dram_bytes;",
+        "    return {off, ((ch & 0xFu) << 28) | (lyr.dram_bytes & 0x0FFFFFFFu)};",
+        "}",
+        "",
         "static constexpr AtLayerDesc AT_MODEL_LAYERS[AT_MODEL_NUM_LAYERS] = {",
     ]
 
-    linear_layers_list = []
-    dram_row_map = {lyr.step_idx: idx for idx, lyr in enumerate(dram_layers_list)}
     for lyr in schedule.layers:
         sb = spec.strip_bytes(lyr.weight_format, lyr.k_padded) if lyr.op_kind == "LINEAR_FUSED" else 0
+        pin_addr = 0
+        dram_base = 0xFFFFFFFF
+        dram_bytes = 0
         if lyr.op_kind == "LINEAR_FUSED":
-            shard_row = len(linear_layers_list)
-            linear_layers_list.append(lyr)
-        else:
-            shard_row = 0xFFFFFFFF
+            if lyr.l1_pinned:
+                pin_addr = next((s.pin_l1_addr for s in lyr.shards if s.strip_count > 0), 0)
+            else:
+                non_empty = [s for s in lyr.shards if s.strip_count > 0]
+                if non_empty:
+                    dram_base = min(s.dram_offset for s in non_empty)
+                    dram_bytes = non_empty[0].dram_bytes
         out_count = 1 + len(lyr.extra_output_l1_addrs)
         n0 = lyr.n_logical - sum(lyr.extra_output_n_logical)
         out_addrs = ([lyr.output_l1_addr, *lyr.extra_output_l1_addrs] + [0, 0, 0, 0])[:4]
@@ -373,7 +420,7 @@ def generate_schedule_header(
             f"{lyr.im2col_h_out}u, {lyr.im2col_w_out}u, {lyr.im2col_kh}u, {lyr.im2col_kw}u, "
             f"{lyr.im2col_sh}u, {lyr.im2col_sw}u, {lyr.im2col_ph}u, {lyr.im2col_pw}u, "
             f"{lyr.concat_c0}u, {lyr.concat_c1}u, {1 if lyr.norm_to_xtiled else 0}u, "
-            f"{1 if lyr.out_to_xtiled else 0}u, {shard_row}u, {out_count}u, "
+            f"{1 if lyr.out_to_xtiled else 0}u, 0x{pin_addr:08x}u, {out_count}u, "
             f"{{0x{out_addrs[0]:08x}u, 0x{out_addrs[1]:08x}u, 0x{out_addrs[2]:08x}u, 0x{out_addrs[3]:08x}u}}, "
             f"{{{out_ns[0]}u, {out_ns[1]}u, {out_ns[2]}u, {out_ns[3]}u}}, "
             f"{{{strip_ends[0]}u, {strip_ends[1]}u, {strip_ends[2]}u, {strip_ends[3]}u}}, "
@@ -383,42 +430,10 @@ def generate_schedule_header(
             f"{1 if lyr.src1_placement == 'HEIGHT_SHARDED' else 0}u, "
             f"{1 if lyr.res_placement == 'HEIGHT_SHARDED' else 0}u, "
             f"{1 if lyr.out_placement == 'HEIGHT_SHARDED' else 0}u, "
-            f"{dram_row_map.get(lyr.step_idx, 0xFFFFFFFF)}u, "
-            f"{1 if lyr.shared_pack else 0}u, {max(1, lyr.next_m_groups)}u}},"
+            f"0x{dram_base:08x}u, {dram_bytes}u, {lyr.step_idx}u, "
+            f"{1 if lyr.shared_pack else 0}u, {max(1, lyr.next_m_groups)}u, "
+            f"{1 if lyr.bias_in_k else 0}u, {1 if lyr.next_bias_in_k else 0}u}},"
         )
-    lines.append("};")
-    lines.append("")
-    lines.append("static constexpr AtTileShard AT_MODEL_SHARDS[AT_MODEL_NUM_LINEAR_LAYERS][AT_MODEL_ACTIVE_TILES] = {")
-    if linear_layers_list:
-        for lyr in linear_layers_list:
-            lines.append("    {")
-            for sh in lyr.shards:
-                lines.append(
-                    f"        {{{sh.strip_start}u, {sh.strip_count}u, 0x{sh.pin_l1_addr:08x}u}},"
-                )
-            lines.append("    },")
-    else:
-        lines.append("    {")
-        for _ in range(schedule.active_tiles):
-            lines.append("        {0u, 0u, 0x00000000u},")
-        lines.append("    },")
-    lines.append("};")
-    lines.append("")
-    lines.append("static constexpr AtDramShard AT_MODEL_DRAM_SHARDS[AT_MODEL_NUM_DRAM_LAYERS][AT_MODEL_ACTIVE_TILES] = {")
-    if dram_layers_list:
-        for lyr in dram_layers_list:
-            lines.append("    {")
-            for sh in lyr.shards:
-                bc = ((sh.dram_channel & 0xF) << 28) | (sh.dram_bytes & 0x0FFFFFFF)
-                lines.append(
-                    f"        {{0x{sh.dram_offset:08x}u, 0x{bc:08x}u}},"
-                )
-            lines.append("    },")
-    else:
-        lines.append("    {")
-        for _ in range(schedule.active_tiles):
-            lines.append("        {0u, 0u},")
-        lines.append("    },")
     lines.append("};")
     lines.append("")
     lines.append("static_assert(AT_MODEL_NUM_LAYERS > 0u, \"model must have at least one step\");")
@@ -555,9 +570,14 @@ void unpack_strip_face_srca(const uint8_t *strip, size_t kt, size_t k, uint32_t 
         }
         return;
     }
-    const uint8_t *exps = strip + k * 16u;
+    const size_t kb = k & ~size_t(255);
+    const size_t kl = k - kb;
+    const size_t kc = (kt - kb < 256u) ? (kt - kb) : 256u;
+    const size_t blk_off = kb * ((fmt == AT_FMT_BFP8) ? 272u : 144u);
+    const uint8_t *blk = strip + blk_off;
+    const uint8_t *exps = blk + kl * 16u;
     if (fmt == AT_FMT_BFP8) {
-        const uint8_t *dat = strip + kt * 16u + k * 256u;
+        const uint8_t *dat = blk + kc * 16u + kl * 256u;
         for (size_t r = 0; r < 16; ++r) {
             const uint32_t se = exps[r];
             for (size_t kk = 0; kk < 16; ++kk) {
@@ -577,7 +597,7 @@ void unpack_strip_face_srca(const uint8_t *strip, size_t kt, size_t k, uint32_t 
         }
         return;
     }
-    const uint8_t *dat = strip + kt * 16u + k * 128u;
+    const uint8_t *dat = blk + kc * 16u + kl * 128u;
     for (size_t r = 0; r < 16; ++r) {
         const uint32_t se = exps[r];
         for (size_t kk = 0; kk < 16; ++kk) {
@@ -617,12 +637,16 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
         }
     }
 
+    uint32_t virt_im2col_addr = 0u;
+    std::vector<float> virt_im2col_buf;
+
     for (uint32_t l = 0u; l < AT_MODEL_NUM_LAYERS; ++l) {
         const AtLayerDesc &lyr = AT_MODEL_LAYERS[l];
         const auto &lw = weights[l];
 
         if (lyr.op_kind == AT_KOP_LINEAR_FUSED) {
-            const float *in_v = l1_f32(lyr.input_l1_addr);
+            const bool used_virt = (lyr.input_l1_addr == virt_im2col_addr && !virt_im2col_buf.empty());
+            const float *in_v = used_virt ? virt_im2col_buf.data() : l1_f32(lyr.input_l1_addr);
             float *out_v = l1_f32(lyr.output_l1_addr);
             const float *res_v = lyr.residual_l1_addr ? l1_f32(lyr.residual_l1_addr) : nullptr;
             const uint32_t kt = lyr.k_padded / 16u;
@@ -648,6 +672,13 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
                         dst_b[k] = at_pack_bf16(src[k]);
                     }
                 }
+                if (lyr.bias_in_k != 0u) {
+                    dst_b[lyr.k_logical] = 0x3F80u;
+                }
+            }
+            if (used_virt) {
+                virt_im2col_addr = 0u;
+                virt_im2col_buf.clear();
             }
             uint32_t a_face[16][16];
             uint32_t b_row[16];
@@ -751,7 +782,7 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
             const float *V = l1_f32(lyr.src2_l1_addr);
             float *out_v = l1_f32(lyr.output_l1_addr);
             if (lyr.attn_fpu != 0u) {
-                // Bit-exact Host Proxy for Tiled 3-TRISC Tensix FPU + 32-lane HW SFPU FlashAttention!
+                // Bit-exact host proxy for tiled 3-TRISC Tensix FPU + 32-lane SFPU FlashAttention.
                 const uint32_t seq = lyr.m_logical;
                 const uint32_t hq = lyr.num_q_heads;
                 const uint32_t hkv = lyr.num_kv_heads;
@@ -821,7 +852,7 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
                                     }
                                 }
 
-                                // Q @ K_blk^T (FPU HiFi2 BF16) + scale!
+                                // Q @ K_blk^T (FPU HiFi2 BF16) + scale.
                                 std::vector<uint32_t> s_bits(k_strips * nt * 16u, 0u);
                                 for (uint32_t ks = 0u; ks < k_strips; ++ks) {
                                     const uint8_t *strip = k_blk.data() + ks * kt_d * 512u;
@@ -843,7 +874,7 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
                                 std::vector<float> l_blk(bq, 0.0f);
                                 std::vector<uint16_t> p_xt(4u * nt * 16u, 0u);
                                 if (full_unmasked) {
-                                    // Bit-exact match of TRISC1 32-lane Hardware SFPU scale_rowmax + sub_exp_rowsum!
+                                    // Bit-exact match of TRISC1 32-lane hardware SFPU softmax reduction.
                                     for (uint32_t r = 0u; r < bq; ++r) {
                                         uint32_t mb = at_sfpu_reduce_max_16_host_exact(&s_bits[r * 16u]);
                                         for (uint32_t ks = 1u; ks < 4u; ++ks) {
@@ -871,7 +902,7 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
                                                                  m_blk.data(), l_blk.data(), p_xt.data());
                                 }
 
-                                // O_blk = P_blk @ V_blk (FPU HiFi2 BF16) + online FlashAttention merge!
+                                // O_blk = P_blk @ V_blk (FPU HiFi2 BF16) + online FlashAttention merge.
                                 std::vector<float> o_blk(d_strips * nt * 16u, 0.0f);
                                 for (uint32_t ds = 0u; ds < d_strips; ++ds) {
                                     const uint8_t *strip = v_blk.data() + ds * 4u * 512u;
@@ -933,7 +964,7 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
                 }
             }
         } else if (lyr.op_kind == AT_KOP_BMM) {
-            // Bit-exact Host Proxy for general 3-TRISC Tensix FPU BatchedMatMul!
+            // Bit-exact host proxy for general 3-TRISC Tensix FPU BatchedMatMul.
             const float *A = l1_f32(lyr.input_l1_addr);
             const float *B = l1_f32(lyr.src1_l1_addr);
             float *out_v = l1_f32(lyr.output_l1_addr);
@@ -1004,7 +1035,14 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
             at_gated_act_slice(a, b, out_v, 0u, lyr.m_logical * lyr.n_logical, lyr.gated_mode);
         } else if (lyr.op_kind == AT_KOP_IM2COL) {
             const auto *in_u32 = reinterpret_cast<const uint32_t *>(l1.data() + lyr.input_l1_addr);
-            auto *out_u32 = reinterpret_cast<uint32_t *>(l1.data() + lyr.output_l1_addr);
+            uint32_t *out_u32 = nullptr;
+            if (lyr.norm_to_xtiled != 0u) {
+                virt_im2col_buf.assign(lyr.m_logical * lyr.n_logical, 0.0f);
+                virt_im2col_addr = lyr.output_l1_addr;
+                out_u32 = reinterpret_cast<uint32_t *>(virt_im2col_buf.data());
+            } else {
+                out_u32 = reinterpret_cast<uint32_t *>(l1.data() + lyr.output_l1_addr);
+            }
             for (uint32_t r = 0u; r < lyr.m_logical; ++r) {
                 at_im2col_one_row(in_u32, out_u32 + r * lyr.n_logical,
                                   lyr.im2col_h_in, lyr.im2col_w_in, lyr.im2col_c_in,
@@ -1147,9 +1185,9 @@ int main(int argc, char **argv) {
             if (sh.strip_count > 0u && !sh.bytes.empty()) {
                 if (sh.pin_l1_addr != 0u) {
                     dev.write_l1(sh.tile_idx, sh.pin_l1_addr, sh.bytes.data(), sh.bytes.size());
-                } else if (AT_MODEL_LAYERS[l].dram_row != 0xFFFFFFFFu) {
+                } else if (AT_MODEL_LAYERS[l].dram_base_offset != 0xFFFFFFFFu) {
                     if constexpr (AT_MODEL_HAS_DRAM_LAYERS > 0u) {
-                        const AtDramShard &ds = AT_MODEL_DRAM_SHARDS[AT_MODEL_LAYERS[l].dram_row][sh.tile_idx];
+                        const AtDramShard ds = at_dram_shard(AT_MODEL_LAYERS[l], sh.tile_idx);
                         const uint32_t d_ch = ds.dram_bytes_and_ch >> 28;
                         const uint32_t d_bytes = ds.dram_bytes_and_ch & 0x0FFFFFFFu;
                         std::vector<uint8_t> padded(d_bytes, 0u);
@@ -1291,11 +1329,12 @@ def emit_and_build_p150(
     out_dir: Path,
 ) -> Dict[str, Path]:
     """Emit all 4 lockstep artifacts, compile RISC-V firmware, enforce Gate 0, build host binary."""
+    out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     rt_dir = ROOT / "runtime"
     tools_dir = ROOT / "tools"
 
-    # Gate 0a: Phase 3 Programmable Blackhole 32-lane SFPU DAG codegen + interlock verification
+    # Gate 0a: Programmable Blackhole 32-lane SFPU DAG codegen and interlock verification.
     sfpu_src_str, sfpu_host_h_str, sfpu_dispatch_h_str, custom_act_codes = compile_model_sfpu_library(schedule)
     sfpu_src = out_dir / "kernels_auturbo_gen.sfpu"
     sfpu_src.write_text(sfpu_src_str, encoding="utf-8")

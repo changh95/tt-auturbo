@@ -1,0 +1,73 @@
+# Benchmarks: `tt-auturbo` vs `tt-nn` Traced on Blackhole p150b
+
+## Methodology
+
+All six canonical edge-AI workloads are defined as deterministic, `batch=1` PyTorch `nn.Module`s in `benchmarks/models.py` (`seed = 2026`). Both stacks execute the **exact same weights and inputs** on the same physical **Tenstorrent Blackhole p150b** (`12×10 = 120` usable Tensix tiles, `1.35 GHz` AICLK, 8 GDDR6 channels):
+
+- **`tt-nn` Traced** (`benchmarks/bench_ttnn.py`):
+  - `tt-metal` pinned at commit `44d6650`, ETH dispatch (`12×10` grid), `BFP8` weights, `HiFi2`, `fp32_dest_acc_en=True`, `packer_l1_acc=True`.
+  - BatchNorm2d folded into Conv2d in FP64 -> FP32 prior to device upload for fair deployment parity.
+  - Captured once via `ttnn.begin_trace_capture` / `ttnn.end_trace_capture`; device-only latency times warm `ttnn.execute_trace` loops, and E2E latency includes `from_torch` + `copy_host_to_device_tensor` + `execute_trace` + `to_torch`.
+- **`tt-auturbo`** (`benchmarks/bench_auturbo.py`):
+  - Compiled automatically from PyTorch via `torch.export -> AT-Graph -> AT-Turbo -> at-verify-rs (Verus + Kani) -> AT-Emit`.
+  - Zero `tt-metal` runtime; standalone C++20 `auturbo_run` executable using direct KMD ioctl and a 2 MiB pinned Host DMA buffer (`1 MiB` input + `1 MiB` output).
+  - Every model is verified on silicon with `--check` (`bit_diffs = 0` against the lockstep host proxy) and compared against eager PyTorch FP32 (`PCC`).
+
+---
+
+## Model Specifications
+
+| Key | Model | Architecture | Input Shape | Params | `.ttimg` Size | L1 / DRAM Split |
+|---|---|---|---|---:|---:|---|
+| `yolox` | **YOLO-X** (`YOLOX-S`) | CSP-Darknet Stages 2–5 (`64→128→256→512`) + Decoupled Head (`19` Conv2d+BN+SiLU) | `[1, 64, 16, 16]` | 3.85M | 4.26 MiB | `18/18` L1-pinned (`685.9 KiB/tile`) |
+| `bevformer` | **BEVFormer** (`Small`) | 6-layer BEV Transformer (`seq=128`, `d=256`, `8h×32`, FFN `512`, LayerNorm, ReLU) + 3D Head | `[1, 128, 256]` | 3.16M | 20.81 MiB | `25/25` L1-pinned (`1,493.3 KiB/tile`) |
+| `meteor2` | **METEOR 2** | ResNet-34 FPN (`64/128/256/512→160ch`) + BEV Decoder + 4 Parallel Heads (`Lane/Depth/Det3D/E2E`) | `[1, 64, 16, 16]` | 12.27M | 12.88 MiB | `21/21` L1-pinned (`1,150.2 KiB/tile`) |
+| `pi05` | **Pi-0.5** (`Action Expert`) | Full 18-layer Gemma-300M Action Expert (`d=1024`, MQA `8Q/1KV × dh=256`, GeGLU `4096`, RoPE, `H=16`) | `[1, 16, 32]` | **311.53M** | 315.96 MiB | `8/74` L1-pinned + `66` DRAM (5-core NCRISC) |
+| `wall_oss_05` | **Wall-OSS-0.5** | Full 24-layer Qwen2.5-0.5B VLA Backbone (`d=896`, GQA `14Q/2KV × dh=64`, SwiGLU `4864`, RoPE, `seq=16`) | `[1, 16, 896]` | **357.90M** | 362.97 MiB | `27/97` L1-pinned + `70` DRAM (5-core NCRISC) |
+| `groot_n17` | **GR00T-N1.7** (`DiT Expert`) | Full 16-layer DiT Flow-Matching Expert (`d=1536`, `24h×64`, SwiGLU `4096`, RoPE, `H=16`, `act=32`) | `[1, 16, 32]` | **453.13M** | 459.42 MiB | `12/66` L1-pinned + `54` DRAM (5-core NCRISC) |
+
+---
+
+## Measured Blackhole p150b Silicon Results
+
+| Model | `tt-nn` Traced Dev (us) | `tt-auturbo` Dev (us) | Dev Speedup | `tt-nn` Traced E2E (us) | `tt-auturbo` E2E (us) | E2E Speedup | `tt-nn` PCC | `tt-auturbo` PCC | Bit Diffs |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **YOLO-X** (`YOLOX-S`) | 347.40 | 359.76 | 0.97x | 534.68 | **366.23** | **1.46x** | 0.999904 | **0.999972** | **0** |
+| **BEVFormer** (`Small`) | 1,044.02 | 1,358.00 | 0.77x | 1,296.63 | 1,367.48 | 0.95x | 0.999955 | **0.999991** | **0** |
+| **METEOR 2** | 641.77 | **565.51** | **1.13x** | 837.63 | **572.00** | **1.46x** | 0.999902 | **0.999967** | **0** |
+| **Pi-0.5** (`311.5M`) | 6,278.11 | **4,638.20** | **1.35x** | 6,435.84 | **4,642.90** | **1.39x** | 0.999792 | **0.999916** | **0** |
+| **Wall-OSS-0.5** (`357.9M`) | 7,537.67 | **4,826.14** | **1.56x** | 7,804.12 | **4,831.94** | **1.61x** | 0.999837 | **0.999967** | **0** |
+| **GR00T-N1.7** (`453.1M`) | 7,196.59 | **5,810.75** | **1.24x** | 7,354.03 | **5,815.42** | **1.26x** | 0.999699 | **0.999866** | **0** |
+
+---
+
+## Performance Analysis
+
+1. **Large `>L1` VLAs (Pi-0.5, Wall-OSS-0.5, GR00T-N1.7)**:
+   - All three models exceed Blackhole's `180 MiB` aggregate L1 capacity by 1.8x–2.6x.
+   - `tt-auturbo` pins early hot layers in L1 and streams the remaining layers via resident `NCRISC` (`NoC1`) striped across all 8 GDDR6 channels into ping-pong L1 double-buffers with inter-layer prefetch, overlapping DRAM loads with `BRISC` packing and `TRISC0/1/2` FPU/SFPU execution.
+   - Combined with zero-BAR0 Host DMA (`< 6 us` host overhead vs `158–266 us` in `tt-nn`), `tt-auturbo` delivers **1.26x–1.61x** end-to-end speedup and **higher numerical PCC** than `tt-nn` Traced across all three VLAs.
+2. **Vision & Multi-Task Driving Backbones (YOLO-X, METEOR 2)**:
+   - Homogeneous FPU bias folding moves all BatchNorm-folded convolutions onto the 32-lane hardware SFPU (`SiLU` / `ReLU`) and zero-copy passthrough gathers.
+   - Coalesced 2D `(k_tile, row)` `IM2COL -> x_tiled` eliminates FP32 Im2Col materialization, keeping all `21/21` layers of METEOR 2 (`12.27M` params) and `18/18` layers of YOLO-X 100% L1-pinned for **1.46x** E2E speedups.
+3. **BEVFormer (`8h × dh=32`, `seq=128`)**:
+   - Homogeneous bias enables horizontal `Q/K/V` fusion and single-consumer `LayerNorm` folding (reducing 52 steps to 32 L1-pinned steps, `PCC = 0.999991`).
+   - The remaining `~314 us` device gap vs `tt-nn` comes from two measured factors in the silicon profile: (a) 8-head `dh=32` `run_fpu_flash_attn` (`497 us` across 6 layers) assigns 15 tiles/head -> `bq = 9` rows padded to `nt = 16` (44% SrcB padding), and (b) replicating all 3 `Q/K/V` FP32 outputs (`384 KiB`) through Tile 0 before attention. Direct head-sharded `Q/K/V -> FlashAttention` (avoiding Tile-0 replication) is the natural next optimization in `v1.1`.
+
+---
+
+## Reproducing the Benchmarks
+
+```bash
+# Compile all 6 models (CPU)
+python benchmarks/bench_auturbo.py --mode compile --out build/bench6
+
+# Verify bit-exactness in ttsim-race for L1-pinned vision/BEV models
+python benchmarks/bench_auturbo.py --models yolox bevformer meteor2 --mode sim --skip-compile --out build/bench6
+
+# Run real Blackhole p150b silicon check & latency benchmark (tt-auturbo)
+python benchmarks/bench_auturbo.py --mode device --skip-compile --out build/bench6 --json-out build/bench6/auturbo_p150_results.json
+
+# Run real Blackhole p150b silicon baseline (tt-nn Traced; reset card before switching stacks)
+python benchmarks/bench_ttnn.py --json-out build/bench6/ttnn_p150_results.json
+```

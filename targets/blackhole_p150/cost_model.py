@@ -17,6 +17,8 @@ from targets.target_spec import TargetSpec
 
 @dataclass(frozen=True)
 class LayerCost:
+    """Analytical critical-path cycle breakdown for one scheduled layer."""
+
     compute_cycles: float
     dram_cycles: float
     noc_cycles: float
@@ -91,7 +93,7 @@ def estimate_linear_layer(
         bytes_per_cycle = (spec.memory.dram_sustained_gbps * 1e9) / (spec.clock_ghz * 1e9)
         dram_cycles = total_weight_bytes / bytes_per_cycle + 300.0
 
-    # Input packing (skipped completely on x_tiled cache hit from NORM or out_to_xtiled!).
+    # Input packing (skipped on x_tiled cache hit from NORM or out_to_xtiled).
     epilogue_cycles = 0.0
     noc_cycles = 0.0
     if not xt_cached:
@@ -174,7 +176,7 @@ def estimate_linear_block2d_layer(
     if xt_cached:
         pack_cyc = 0.0
     elif shared_pack:
-        # All active tiles collaboratively pack M rows in 1 pass + 1 compact BF16 mcast (zero local L1 contention!).
+        # All active tiles collaboratively pack M rows in 1 pass + 1 compact BF16 mcast.
         r_per_t = max(1, (m_rows + active_tiles - 1) // active_tiles)
         pack_per_elem = 26.0 if has_pre_norm else 18.0
         pack_cyc = r_per_t * k_padded * pack_per_elem
@@ -235,7 +237,7 @@ def estimate_flash_attn_layer(
         q_load_cyc = heads_per_tile * rows_per_tile * head_dim * 26.0
         compute_cyc = heads_per_tile * rows_per_tile * (seq * head_dim * 5.0 + seq * 28.0)
     else:
-        # Exceeds BRISC stack SRAM: uncached L1 reads on every (qi, ki, d)!
+        # Exceeds BRISC stack SRAM: uncached L1 reads per (qi, ki, d).
         kv_load_cyc = heads_per_tile * rows_per_tile * (2 * seq * head_dim) * 28.0
         q_load_cyc = heads_per_tile * rows_per_tile * head_dim * 26.0
         compute_cyc = heads_per_tile * rows_per_tile * (seq * head_dim * 8.0 + seq * 60.0)

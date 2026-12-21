@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Phase 4: Resident Blackhole NCRISC Asynchronous GDDR6 DRAM Prefetcher (NoC1).
+// Resident Blackhole NCRISC asynchronous GDDR6 DRAM prefetcher on NoC1.
 // Resident at AT_NCRISC_ADDR [0x018000, 0x01C000) with 32 B mailbox at 0x01BFE0.
 // Enforces Blackhole Design (A) noc_reads_landed() (NIU_MST_RD_RESP_RECEIVED on NoC1)
 // and SYS-1419 >=2 KiB aligned DRAM reads, verified by check_reads.py (0 unguarded sites).

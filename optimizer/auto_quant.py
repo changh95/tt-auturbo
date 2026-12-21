@@ -44,6 +44,14 @@ def _dequant_strip_16(strip: bytes, k_padded: int, fmt: str) -> np.ndarray:
         u32 = u16.transpose(2, 0, 1).astype(np.uint32) << np.uint32(16)
         return u32.view(np.float32).reshape(16, k_padded)
 
+    if kt > 256:
+        face_b = 272 if fmt == "BFP8" else 144
+        cols = []
+        for kb in range(0, kt, 256):
+            kc = min(256, kt - kb)
+            cols.append(_dequant_strip_16(strip[kb * face_b : (kb + kc) * face_b], kc * 16, fmt))
+        return np.concatenate(cols, axis=1)
+
     raw = np.frombuffer(strip, dtype=np.uint8)
     exps = raw[: kt * 16].reshape(kt, 16).astype(np.int32)  # [kt, 16]
     if fmt == "BFP8":
@@ -241,6 +249,8 @@ def eval_quantized_graph_fast(
 
 @dataclass
 class AutoQuantResult:
+    """Output of offline sensitivity-guided mixed-precision quantization."""
+
     op_precision: Dict[str, Tuple[str, int]]  # op_id -> (format, fidelity)
     achieved_pcc: float
     max_abs_diff: float

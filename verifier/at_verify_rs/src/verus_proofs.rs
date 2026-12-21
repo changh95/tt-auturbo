@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Verus Deductive Formal Verification (Z3 SMT) for tt-auturbo Stage 4 (`at-verify-rs`).
 //!
-//! Proves UNBOUNDED (∀) mathematical soundness of the executable Rust verification
-//! kernel (`check_* == true ==> spec_*_safe(...)`) AND all 8 universal Blackhole p150
-//! silicon safety metatheorems with ZERO axioms and ZERO assumes!
+//! Proves unbounded (∀) soundness of the executable Rust verification kernel
+//! (`check_* == true ==> spec_*_safe(...)`) and 8 universal Blackhole p150
+//! silicon safety metatheorems with zero axioms and zero assumes.
 //!
 //! Run with:
 //!   verus verifier/at_verify_rs/src/verus_proofs.rs
@@ -197,7 +197,7 @@ pub open spec fn spec_shards_exact_partition(expected: u64, spans: Seq<ShardSpan
 }
 
 // =============================================================================
-// Verified Executable Functions (1:1 Match with `src/kernel.rs` + Formal Soundness!)
+// Verified executable functions matching src/kernel.rs with formal soundness postconditions.
 // =============================================================================
 
 pub fn ranges_overlap(a0: u64, a1: u64, b0: u64, b1: u64) -> (res: bool)
@@ -531,7 +531,7 @@ pub fn verify_core_schedule(
 }
 
 // =============================================================================
-// 8 Universal Unbounded (∀) Blackhole p150 Safety Metatheorems (Zero Axioms!)
+// 8 universal unbounded (∀) Blackhole p150 safety metatheorems (zero axioms).
 // =============================================================================
 
 /// Metatheorem 1: Disjointness of half-open memory intervals is symmetric.

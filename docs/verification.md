@@ -1,0 +1,62 @@
+# Formal Verification and Safety Gates
+
+`tt-auturbo` adopts a **translation-validation architecture**: the Stage 3 optimizer (`AT-Turbo`) is untrusted and free to explore aggressive fusion, placement, and memory-packing strategies, while the Stage 4 verifier (`AT-Verify`) and Gate 0–3 checks mathematically and empirically certify every schedule and binary before execution on silicon.
+
+---
+
+## Stage 4: Single-Source-of-Truth Rust Verifier (`verifier/at_verify_rs/`)
+
+To eliminate any specification-versus-implementation gap, Stage 4 executes a single native Rust binary (`at-verify-rs`, `~6 ms` on 120-tile schedules) whose zero-dependency, checked-arithmetic core kernel (`src/kernel.rs`) is machine-checked by **two complementary formal verification engines**:
+
+### 1. Verus Deductive Verification (Z3 SMT — Unbounded `∀`)
+
+- Source: `verifier/at_verify_rs/src/verus_proofs.rs`
+- Result: **`43 verified, 0 errors`** (zero axioms, zero `assume` statements)
+- Proves unbounded soundness for arbitrary schedule sizes and addresses (`check_* == true ==> spec_*_safe(...)`), plus **8 universal Blackhole p150 safety metatheorems**:
+  1. `thm_disjoint_sym`: Symmetry of half-open L1 interval disjointness.
+  2. `thm_bh_rejects_arc_scratch_clobber`: Any non-firmware L1 allocation overlapping ARC scratch `[0x10, 0x20)` is rejected.
+  3. `thm_bh_rejects_outstanding_only_read`: Any NoC read relying only on `NIU_MST_REQS_OUTSTANDING_ID` (vulnerable to Blackhole's read-completion race) is rejected.
+  4. `thm_bh_rejects_small_dram_sys1419`: Any DRAM transfer smaller than `2,048 B` (SYS-1419) is rejected.
+  5. `thm_bh_rejects_linked_or_unacked_mcast`: Any linked or unacknowledged NoC multicast is rejected.
+  6. `thm_bh_rejects_uninvalidated_overlay`: Any runtime code overlay without `RISCV_IC_INVALIDATE` is rejected.
+  7. `thm_trisc_mismatch_rejected`: Any TRISC0/1/2 loop trip mismatch or dual-producer circular buffer is rejected.
+  8. `thm_kahn_barrier_acyclic`: Strictly monotonic barrier sequence IDs imply acyclicity and deadlock freedom.
+
+### 2. Kani Bounded Model Checking (CBMC + CaDiCaL SAT/SMT)
+
+- Source: `verifier/at_verify_rs/src/kernel.rs` (`#[cfg(kani)] mod kani_proofs`)
+- Result: **`12/12` harnesses `VERIFICATION:- SUCCESSFUL`**, 0 failures
+- Verifies directly on the compiled production Rust code (`src/kernel.rs`):
+  - Absence of integer overflow, panic, or out-of-bounds indexing.
+  - End-to-end soundness of `verify_core_schedule` across symbolic regions, NoC ops, TRISC dispatches, overlays, monotonic barriers, and sorted shard partitions.
+
+### 3. Four Verification Levels Checked on Every `ATSchedule`
+
+1. **Level 1 — Static L1 & DRAM Memory Safety**: Non-positive sizes, `[0, 0x180000)` bounds, 16-byte L1 alignment, ARC scratch `[0x10, 0x20)` preservation, pairwise non-overlap across overlapping step lifetimes, no in-place input/output aliasing, SYS-1419 `>= 2 KiB` and 64-byte alignment on DRAM transfers/shards.
+2. **Level 2 — Blackhole Silicon Hazard & Protocol Soundness**: Design (A) `GLOBAL_LANDED` read barriers, `RISCV_IC_INVALIDATE` on overlays, single CB producer, equal `TRISC0/1/2` trip counts, bounded wait loops, no linked or unacknowledged multicasts.
+3. **Level 3 — Cross-Tile Deadlock Freedom**: Strictly increasing barrier sequence IDs, full active-tile participation, and DFS cycle detection across barrier dependency graphs.
+4. **Level 4 — Logical Tensor Semantic Equivalence**: Valid `K`/`N` hardware tile padding, exact disjoint strip partition per row group (`WIDTH_SHARDED`, `BLOCK_2D`, `HEIGHT_SHARDED`), and 1:1 op coverage against `ATGraph`.
+
+### Reproducing Formal Proofs and Mutation Tests
+
+```bash
+# Run Verus (43 verified) + Kani (12/12 harnesses)
+python verifier/rust_verify.py --prove
+
+# Run Rust kernel unit tests
+cargo test --manifest-path verifier/at_verify_rs/Cargo.toml
+
+# Run 23 planted-bug mutation tests (verified against both at-verify-rs and Python fallback)
+pytest tests/test_verifier.py
+```
+
+---
+
+## Downstream Verification Gates (Gate 0 – Gate 3)
+
+| Gate | Command / Mechanism | Pass Criterion |
+|---|---|---|
+| **Gate 0 (Static ELF & SFPU)** | Automatic inside `emitter/emit_p150.py` | `-Wall -Wextra -Werror` SFPI build; `tools/sfpu.py` `0` interlock hazards; `tools/check_reads.py` `0` unguarded reads on **both** `brisc_auturbo.elf` and `ncrisc_auturbo.elf`; `tools/check_stack.py` `<= 7,168 B`; `tools/check_tp.py` OK; `0` banned FP instructions (`fdiv`, `fsqrt`, `fcvt.w.s.*rtz`) |
+| **Gate 1 (Host Proxy)** | `auturbo_run --proxy-only --golden golden.f32` | Exact hardware-mirrored quantization & SFPU vs PyTorch FP32 (`PCC >= 0.999`) |
+| **Gate 2 (`ttsim-race`)** | `TTSIM_NOC_RACE=1 TTSIM_NOC_RACE_LIFO=1 TTSIM_NOC_RACE_STEP=1 auturbo_run --sim libttsim.so --check` | **`bit_diffs = 0`** under adversarial LIFO NoC read-completion reordering |
+| **Gate 3 (Blackhole p150b)** | `auturbo_run --device --check --golden golden.f32` | **`bit_diffs = 0`** on real silicon, `tiles_verified = 120`, `trisc_mask = 0x7`, `csr_7c0 = 0x40008`, `PCC >= 0.999` |

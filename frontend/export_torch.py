@@ -140,7 +140,7 @@ def export_pytorch_model(
     graph_inputs: List[str] = []
     graph_outputs: List[str] = []
     alias_map: Dict[str, str] = {}
-    # Track 4D [1, H, S, dh] view/transpose origins so SDPA reads flat [1, S, H*dh] directly!
+    # Track 4D [1, H, S, dh] view/transpose origins so SDPA reads flat [1, S, H*dh] directly.
     head_view_origin: Dict[str, Tuple[str, int, int]] = {}  # fx_name -> (flat_tensor_name, H, dh)
     # Track nodes whose last two dimensions were transposed (e.g. K.transpose(-2, -1) for BMM).
     transposed_last2: Dict[str, str] = {}
@@ -150,7 +150,7 @@ def export_pytorch_model(
 
     def reg_tensor(name: str, shape: List[int]) -> None:
         if len(shape) == 4:
-            # PyTorch 4D vision tensor [1, C, H, W] -> NHWC flat [1, H*W, C] for contiguous channels on Tensix!
+            # Convert PyTorch 4D NCHW [1, C, H, W] to NHWC flat [1, H*W, C] for contiguous channels on Tensix.
             c, h, w = shape[1], shape[2], shape[3]
             nchw_spatial[name] = (h, w, c)
             tensors[name] = TensorDesc(name=name, shape=[1, h * w, c], dtype="FP32")
@@ -427,7 +427,7 @@ def export_pytorch_model(
                         attrs={"axis": axis},
                     ))
                 else:
-                    # Automatically lower N-way concat (e.g. 4-head policy) into chained binary Concats!
+                    # Lower N-way concat into chained binary Concats.
                     cur = in_list[0]
                     cur_shape = list(tensors[cur].shape)
                     for ci, nxt in enumerate(in_list[1:], 1):
@@ -667,6 +667,7 @@ def export_pytorch_model(
 
 
 def save_exported(graph: ATGraph, params: Dict[str, np.ndarray], out_dir: Path) -> Tuple[Path, Path]:
+    """Write an exported ``ATGraph`` JSON and companion ``.params.npz`` archive to ``out_dir``."""
     out_dir.mkdir(parents=True, exist_ok=True)
     graph_path = out_dir / f"{graph.model_name}.atgraph.json"
     params_path = out_dir / f"{graph.model_name}.params.npz"

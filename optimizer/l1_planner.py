@@ -18,11 +18,14 @@ from targets.target_spec import TargetSpec
 
 
 def align_up(value: int, alignment: int) -> int:
+    """Round ``value`` upward to the next multiple of ``alignment``."""
     return ((value + alignment - 1) // alignment) * alignment
 
 
 @dataclass
 class SsaScratchPlan:
+    """Static per-tile L1 scratch layout produced by SSA lifetime interval coloring."""
+
     x_tiled_addr: int
     x_tiled_bytes: int
     strip_out_addr: int
@@ -39,6 +42,8 @@ class SsaScratchPlan:
 
 @dataclass
 class WeightAllocation:
+    """Per-layer L1-pinned or 8-channel DRAM-striped weight and auxiliary placement."""
+
     layer_idx: int
     l1_pinned: bool
     pin_l1_addr: int
@@ -88,6 +93,7 @@ def allocate_ssa_scratch(
     fpu_dyn_bytes: int = 0,
     min_x_tiled_bytes: int = 0,
     min_compact_bf16_bytes: int = 0,
+    exact_x_tiled_bytes: int = 0,
 ) -> SsaScratchPlan:
     """Lifetime Interval Coloring allocator inside unified L1 data arena [scratch_base .. trisc0_base)."""
     lay = spec.l1_layout_defaults
@@ -96,11 +102,12 @@ def allocate_ssa_scratch(
     # Unified L1 data arena runs up to trisc0_base (1,272 KiB on Blackhole p150).
     limit = lay["trisc0_base"]
 
-    # Reserve dedicated STRIP_MM hardware unpack/pack buffers (supports multi-group shared x_tiled for M>64!).
+    # Reserve dedicated STRIP_MM hardware unpack/pack buffers (including multi-group x_tiled for M > 64).
     m_chunk = min(64, max_m_padded)
     g8 = max(1, m_chunk // spec.compute.min_m_group_rows)
     k_tiles = max(4, max_k_padded // spec.compute.tile_dim)
-    xt_sz = align_up(max(k_tiles * g8 * 256, min_x_tiled_bytes), align)
+    base_xt_sz = exact_x_tiled_bytes if exact_x_tiled_bytes > 0 else (k_tiles * g8 * 256)
+    xt_sz = align_up(max(base_xt_sz, min_x_tiled_bytes, 1024), align)
     xt_addr = align_up(cursor, align)
     cursor = xt_addr + xt_sz
 
@@ -108,8 +115,9 @@ def allocate_ssa_scratch(
     so_addr = align_up(cursor, align)
     cursor = so_addr + so_sz
 
-    # Compact BF16 staging buffer (used by multi-group / DRAM out_to_xtiled without clobbering x_tiled!).
-    cb_sz = align_up(max(m_chunk * max_k_padded * 2, min_compact_bf16_bytes), align)
+    # Compact BF16 staging buffer for out_to_xtiled handoffs.
+    base_cb_sz = 64 if exact_x_tiled_bytes > 0 else (m_chunk * max_k_padded * 2)
+    cb_sz = align_up(max(base_cb_sz, min_compact_bf16_bytes), align)
     cb_addr = align_up(cursor, align)
     cursor = cb_addr + cb_sz
 
@@ -185,10 +193,10 @@ def plan_weights_and_handoff(
     max_pin_bytes_per_tile: Optional[int] = None,
     min_dram_ping_bytes: int = 16384,
 ) -> Tuple[List[WeightAllocation], List[L1Region]]:
-    """Persistent L1 placement for biases, RoPE aux tables, Knapsack-pinned weights,
-    and Phase 4 Ping-Pong L1 Double-Buffers (`dram_ping_a`, `dram_ping_b`) when any layer spills to DRAM.
+    """Persistent L1 placement for biases, RoPE tables, L1-pinned weights, and DRAM ping-pong buffers.
 
-    Packs seamlessly above `arena_start` inside the unified [scratch_base .. trisc0_base) L1 arena.
+    Packs seamlessly above ``arena_start`` inside the unified ``[scratch_base .. trisc0_base)``
+    L1 data arena and stripes spilled layers across all DRAM channels with SYS-1419 alignment.
     """
     lay = spec.l1_layout_defaults
     align = spec.memory.l1_align_bytes
@@ -233,7 +241,7 @@ def plan_weights_and_handoff(
 
     needs_dram = total_w_l1 > avail_for_pin
     if needs_dram:
-        # Reserve pairwise-disjoint Ping-Pong L1 Double-Buffers at top of arena for NCRISC async DRAM prefetch!
+        # Reserve pairwise-disjoint ping-pong L1 double-buffers at top of arena for NCRISC async DRAM prefetch.
         ping_b = align_up(max(dram_min, min_dram_ping_bytes), align)
         if pin_start + 2 * ping_b > arena_limit:
             raise MemoryError(
@@ -281,21 +289,21 @@ def plan_weights_and_handoff(
                 dram_channel=step_idx % spec.memory.dram_channels, dram_offset=0, dram_bytes=0,
             )
         else:
-            # Stripe tiles across ALL 8 Blackhole GDDR6 DRAM channels for full 8-channel aggregate bandwidth!
+            # Stripe tiles across all DRAM channels using closed-form per-tile offsets
+            # so BRISC computes (ch, offset) in O(1) without storing 120-tile lookup tables.
             d_sz = align_up(max(w_bytes + dram_min, dram_min), dram_align)
             nt = max(1, active_tiles)
-            t_chs: List[int] = []
-            t_offs: List[int] = []
-            for t in range(nt):
-                ch_t = (step_idx + t) % spec.memory.dram_channels
-                off_t = align_up(dram_cursors[ch_t], dram_align)
-                dram_cursors[ch_t] = off_t + d_sz
-                t_chs.append(ch_t)
-                t_offs.append(off_t)
+            n_ch = spec.memory.dram_channels
+            d_base = align_up(max(dram_cursors), dram_align)
+            per_ch_tiles = (nt + n_ch - 1) // n_ch
+            t_chs = [(step_idx + t) % n_ch for t in range(nt)]
+            t_offs = [d_base + (t // n_ch) * d_sz for t in range(nt)]
+            next_cur = d_base + per_ch_tiles * d_sz
+            dram_cursors = [next_cur] * n_ch
             alloc_by_idx[step_idx] = WeightAllocation(
                 layer_idx=step_idx, l1_pinned=False, pin_l1_addr=0, pin_l1_bytes=0,
                 bias_l1_addr=b_addr, bias_l1_bytes=b_sz, aux_l1_addr=a_addr, aux_l1_bytes=a_sz,
-                dram_channel=t_chs[0], dram_offset=t_offs[0], dram_bytes=d_sz,
+                dram_channel=t_chs[0], dram_offset=d_base, dram_bytes=d_sz,
                 dram_tile_channels=t_chs, dram_tile_offsets=t_offs,
             )
 

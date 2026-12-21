@@ -55,6 +55,7 @@ def export_onnx_model(
     model_name: str | None = None,
     apply_folding: bool = True,
 ) -> Tuple[ATGraph, Dict[str, np.ndarray]]:
+    """Export a static batch=1 ONNX model file into an ``(ATGraph, params)`` pair."""
     model = onnx.load(str(onnx_path))
     model = shape_inference.infer_shapes(model)
     shapes = _extract_shapes(model)

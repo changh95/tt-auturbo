@@ -30,12 +30,13 @@ from ir.at_schedule import ATSchedule
 from optimizer.auto_quant import apply_precision_hints, auto_quantize_graph
 from optimizer.scheduler import schedule_graph
 from targets.target_spec import TargetSpec
-from verifier.antt_cert import antt_available, verify_schedule_with_antt
 from verifier.at_verify import verify_schedule
 
 
 @dataclass
 class TunedCandidate:
+    """Evaluated auto-tuning candidate schedule and its verification metrics."""
+
     tag: str
     active_tiles: int
     precision_profile: str
@@ -68,7 +69,7 @@ def autotune_offline(
     np.ascontiguousarray(calib_input, dtype="<f4").tofile(in_bin)
     np.ascontiguousarray(golden_output, dtype="<f4").tofile(gold_bin)
 
-    # Phase 1: Synthesize mixed-precision profiles purely in SW on CPU (with small margin for exact LoFi proxy).
+    # Synthesize mixed-precision profiles on CPU with margin for exact LoFi proxy rounding.
     quant_search_pcc = min(0.9998, target_pcc + 0.0002)
     profiles: List[Tuple[str, ATGraph, float]] = []
     for pname, min_rung in [("mixed_bfp4_floor", 0), ("mixed_bfp8_floor", 1)]:
@@ -95,7 +96,7 @@ def autotune_offline(
                 n.attrs["fidelity_hint"] = 2
         profiles.append(("exact_bf16", g_bf16, 1.0))
 
-    # Phase 2: Sweep active tile counts x precision profiles -> AT-Verify -> Cost Model rank.
+    # Sweep active tile counts x precision profiles, filter via AT-Verify, and rank by cost model.
     if tile_candidates is None:
         tile_candidates = [1, 2, 4, 8, 16, 32, 64, 120]
 
@@ -144,7 +145,7 @@ def autotune_offline(
             f"L1_pin={cand.schedule.summary['l1_pinned_layers']}/{cand.schedule.summary['num_fused_layers']}"
         )
 
-    # Phase 3: Build & verify top-K candidates via Gate 0 + exact C++ Proxy (Gate 1) + ttsim-race (Gate 2).
+    # Build and verify top-K candidates via Gate 0, host proxy (Gate 1), and ttsim-race (Gate 2).
     sim_path = spec.toolchain["ttsim_default_path"]
     env = dict(os.environ)
     env["TTSIM_NOC_RACE"] = "1"
@@ -158,13 +159,6 @@ def autotune_offline(
         cdir = out_root / cand.tag
         cdir.mkdir(parents=True, exist_ok=True)
         cand.schedule.save(cdir / f"{cand.schedule.model_name}.atschedule.json")
-        if os.environ.get("AUTURBO_VERIFY_ANTT") == "1" and antt_available():
-            cert_file = cdir / f"{cand.schedule.model_name}.cert.antt"
-            cres = verify_schedule_with_antt(cand.schedule, spec, kernel="both", save_cert_to=cert_file)
-            if not cres.accepted:
-                print(f"  [Auto-Tuner Reject {cand.tag}] AnTT dual-kernel rejected:\n{cres.stdout}\n{cres.stderr}")
-                continue
-            print(f"  [AnTT Dual-Kernel Gate {cand.tag}] PASSED (antt-judge + Aeneas antt-proved, axioms: none)")
         arts = emit_and_build_p150(cand.schedule, params, spec, cdir)
         cand.build_dir = cdir
         cand.host_bin = arts["host_bin"]

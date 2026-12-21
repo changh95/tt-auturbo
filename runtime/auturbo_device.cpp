@@ -363,7 +363,7 @@ Device::Device(uint32_t id, const std::string &sim_path, uint32_t active_tiles)
         }
         d.bus = std::move(bus);
 
-        // Allocate physically contiguous Host DMA buffer via KMD ALLOCATE_DMA_BUF (works with or without IOMMU!).
+        // Allocate physically contiguous host DMA buffer via KMD ALLOCATE_DMA_BUF.
         // Falls back cleanly to PIN_PAGES or BAR0 polling if unavailable.
         tenstorrent_allocate_dma_buf dbuf{};
         dbuf.in.requested_size = uint32_t(host_bytes);
@@ -753,7 +753,7 @@ AuturboStatus Device::run_model_io(uint32_t in_l1_addr, const void *in_buf, size
         return st;
     }
 
-    // Zero-BAR0 I/O path: write input to contiguous DMA RAM, fire 1-word BAR0 cmd, poll local RAM!
+    // Zero-BAR0 I/O path: write input to contiguous DMA RAM, fire cmd, poll local host RAM.
     if (in_buf && in_bytes) {
         std::memcpy(d.host + host_in_offset, in_buf, in_bytes);
     }
@@ -763,9 +763,9 @@ AuturboStatus Device::run_model_io(uint32_t in_l1_addr, const void *in_buf, size
 
     AuturboCmd cmd{};
     cmd.op = AT_OP_RUN_MODEL;
-    cmd.arg0 = 1u; // arg0=1 tells Tile 0 to DMA-read input from host_dma + host_in_offset!
+    cmd.arg0 = 1u;  // Tile 0 DMA-reads input from host_dma + host_in_offset.
     cmd.seq = ++cmd_seq_;
-    d.write_l1(0, AT_CMD_ADDR + 4u, reinterpret_cast<const uint8_t *>(&cmd) + 4u, 8u); // only op + arg0 (2 words!)
+    d.write_l1(0, AT_CMD_ADDR + 4u, reinterpret_cast<const uint8_t *>(&cmd) + 4u, 8u);
     d.write_l1(0, AT_CMD_ADDR, &cmd.seq, 4u);
 
     const double deadline = now_seconds() + timeout_s;

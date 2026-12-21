@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Stage 4: AT-Verify — Executable Formal-Rule Schedule Validator.
 
-Mirrors the exact formal specification in `verifier/rattle_crate/specs/Lib.antt`
-and enforces all 4 verification levels before AT-Emit generates firmware:
-  Level 1: Static L1 & DRAM Memory Safety (bounds, alignment, ARC scratch, non-overlap, SYS-1419 >=2 KiB)
-  Level 2: Blackhole Silicon Hazard & Protocol Soundness (Design A GLOBAL_LANDED read barrier,
+Delegates to the Kani+Verus-proved Rust ``at-verify-rs`` binary when available
+(with a pure-Python parity fallback) and enforces all four verification levels
+before AT-Emit generates firmware:
+  Level 1: Static L1 & DRAM memory safety (bounds, alignment, ARC scratch, non-overlap, SYS-1419 >=2 KiB)
+  Level 2: Blackhole silicon hazard & protocol soundness (Design (A) GLOBAL_LANDED read barrier,
            overlay RISCV_IC_INVALIDATE, single CB producer, equal TRISC0/1/2 trips, bounded waits,
            no unacknowledged linked multicast)
-  Level 3: Cross-Tile Deadlock Freedom (Kahn monotonic barrier DAG acyclicity + full tile participation)
-  Level 4: Logical Tensor Semantic Equivalence (tile padding, disjoint/complete width sharding,
+  Level 3: Cross-tile deadlock freedom (Kahn monotonic barrier DAG acyclicity + full tile participation)
+  Level 4: Logical tensor semantic equivalence (tile padding, disjoint/complete sharding,
            fused op coverage against ATGraph)
 """
 
@@ -24,13 +25,17 @@ from targets.target_spec import TargetSpec
 
 @dataclass
 class Violation:
-    level: int        # 1..4
+    """Single formal rule violation reported by Stage 4 AT-Verify."""
+
+    level: int
     rule: str
     message: str
 
 
 @dataclass
 class VerificationVerdict:
+    """Structured accept/reject verdict returned by Stage 4 AT-Verify."""
+
     accepted: bool
     target_id: str
     model_name: str
@@ -39,6 +44,7 @@ class VerificationVerdict:
     engine: str = "at-verify-py"
 
     def summary(self) -> str:
+        """Format a human-readable summary of passed checks and violations."""
         status = "ACCEPTED" if self.accepted else "REJECTED"
         lines = [
             f"[AT-Verify:{self.engine}] {status} | model={self.model_name} target={self.target_id} "
@@ -79,6 +85,7 @@ def verify_schedule_python(
     spec: TargetSpec,
     graph: Optional[ATGraph] = None,
 ) -> VerificationVerdict:
+    """Pure-Python fallback implementation of Stage 4 Level 1-4 schedule validation."""
     violations: List[Violation] = []
     passed: List[str] = []
 

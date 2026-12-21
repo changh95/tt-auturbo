@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Phase 2: First-Class Placement IR & Global DP Sharding Optimizer (XLA GSPMD / Alpa style).
+"""First-class Placement IR and Global DP Sharding Optimizer.
 
-Eliminates hardcoded 1D width-sharding and Tile-0 gather bottlenecks by solving for
-the globally minimum-latency per-step Placement & 2D (M_G x N_G) mesh factorization
-across arbitrary multi-branch SSA DAGs:
-  - WIDTH_SHARDED (1 x N_G):     optimal for small M (e.g. M <= 32, batch=1 MLP / Action Transformer)
-  - BLOCK_2D (M_G x N_G):        2D grid sharding across Blackhole's 10x12 mesh for M >= 64 (ViT / CNN / GEMM)
-  - HEIGHT_SHARDED (P x 1):      row-sharded zero-communication local chaining across NORM / LINEAR / ROPE / CONCAT_C
-  - REPLICATED:                  required only for cross-row ops (FLASH_ATTN / IM2COL / BMM) and graph output
+Solves for the globally minimum-latency per-step tensor placement and 2D
+``(M_G x N_G)`` mesh factorization across arbitrary multi-branch SSA DAGs:
+  - ``WIDTH_SHARDED`` (1 x N_G): low-row workloads (batch=1 MLP / short-sequence Transformer)
+  - ``BLOCK_2D`` (M_G x N_G): 2D grid sharding across the Tensix mesh for larger M
+  - ``HEIGHT_SHARDED`` (P x 1): zero-communication row-sharded chaining
+  - ``REPLICATED``: cross-row operations (FlashAttention, Im2Col, BMM) and graph outputs
 """
 
 from __future__ import annotations
@@ -30,6 +29,8 @@ from targets.target_spec import TargetSpec
 
 @dataclass(frozen=True)
 class StepPlacement:
+    """Solved per-step compute placement and input/output tensor sharding state."""
+
     placement: str        # WIDTH_SHARDED | BLOCK_2D | HEIGHT_SHARDED | REPLICATED
     m_groups: int         # M_G >= 1
     n_groups: int         # N_G >= 1 (M_G * N_G <= active_tiles)
@@ -107,7 +108,7 @@ def solve_global_placements(
 
     spare_weight_budget = max(0, l1_weight_budget_per_tile - base_weight_bytes)
 
-    # First pass: check which step outputs can stay HEIGHT_SHARDED(active_tiles) with zero NoC!
+    # First pass: check which step outputs can stay HEIGHT_SHARDED(active_tiles) with zero NoC.
     # A tensor can be HEIGHT_SHARDED only if every LINEAR_FUSED consumer also fits its N_G=1 weights inside budget.
     hs_eligible_step: List[bool] = [False] * n_steps
     for i, st in enumerate(steps):
@@ -162,12 +163,19 @@ def solve_global_placements(
             strip_b = spec.strip_bytes(l_fmt, k_pad) * gu_mult
             base_s = (n_strips + active_tiles - 1) // active_tiles
             base_w = base_s * strip_b
-            hw_sfpu_act = (st.bias_param is None) and (st.activation != "NONE")
+            hw_sfpu_act = (st.bias_param is None or getattr(st, "bias_in_k", False)) and (st.activation != "NONE")
+            has_epilogue_bias = (st.bias_param is not None) and (not getattr(st, "bias_in_k", False))
+            im2col_xt_fed = (
+                i > 0
+                and steps[i - 1].op_kind == "IM2COL"
+                and getattr(steps[i - 1], "norm_to_xtiled", False)
+                and steps[i - 1].output_tensor == st.input_tensor
+            )
             xt_hit = (
                 (in_p == "REPLICATED")
                 and (st.pre_norm == "NONE")
                 and (st.input_tensor == sim_last_xt_tensor)
-                and (m_log * k_pad * 2 <= 131072)
+                and (im2col_xt_fed or (m_log * k_pad * 2 <= 131072))
             )
 
             candidates: List[Tuple[float, int, StepPlacement]] = []
@@ -189,7 +197,7 @@ def solve_global_placements(
                     dual_dst_gu=(st.weight_param2 is not None),
                     xt_cached=(xt_hit and m_log <= 64),
                     out_to_xtiled=(st.out_to_xtiled and m_log <= 64),
-                    has_bias=(st.bias_param is not None),
+                    has_bias=has_epilogue_bias,
                     hw_sfpu_act=hw_sfpu_act,
                 )
                 candidates.append((
@@ -208,8 +216,14 @@ def solve_global_placements(
                     ),
                 ))
 
-            # Candidate B: 2D BLOCK_2D(M_G, N_G) — evaluates BOTH local pack and 120-tile shared parallel x_tiled pack!
-            if in_p == "REPLICATED" and res_p == "REPLICATED" and active_tiles >= 2 and m_log >= 2:
+            # Candidate B: 2D BLOCK_2D(M_G, N_G) with >=8 rows per group matching Blackhole FPU SrcB granularity.
+            if (
+                in_p == "REPLICATED"
+                and res_p == "REPLICATED"
+                and not im2col_xt_fed
+                and active_tiles >= 2
+                and m_log >= 16
+            ):
                 ng_set = set()
                 ng_cur = min(n_strips, active_tiles)
                 while ng_cur >= 1:
@@ -218,14 +232,14 @@ def solve_global_placements(
                         break
                     ng_cur = (ng_cur + 1) // 2 if ng_cur > 2 else 1
                 for ng in sorted(ng_set, reverse=True):
-                    mg_max = min(m_log, active_tiles // ng)
+                    mg_max = min(m_log // 8, active_tiles // ng)
                     if mg_max < 2:
                         continue
                     s_per_t = (n_strips + ng - 1) // ng
                     extra_w = max(0, s_per_t * strip_b - base_w)
                     if extra_w > rem_extra_weight:
                         continue
-                    # Consider exact clean divisors of m_log (0 padding!) plus mg_max.
+                    # Consider exact clean divisors of m_log (zero padding) plus mg_max.
                     mg_cands = {mg_max}
                     for d_mg in (2, 4, 8):
                         if 2 <= d_mg <= mg_max and (m_log % d_mg) == 0:
@@ -251,7 +265,7 @@ def solve_global_placements(
                                 has_residual=(st.residual_tensor is not None),
                                 has_pre_norm=(st.pre_norm != "NONE"),
                                 dual_dst_gu=(st.weight_param2 is not None),
-                                has_bias=(st.bias_param is not None),
+                                has_bias=has_epilogue_bias,
                                 hw_sfpu_act=hw_sfpu_act,
                                 out_height_sharded=False,
                                 shared_pack=False,
@@ -271,7 +285,7 @@ def solve_global_placements(
                                     shared_pack=False,
                                 ),
                             ))
-                        # Shared-pack BLOCK_2D: used for M > 64 (120-tile collaborative pack + native BF16 out_to_xtiled & xt_hit!).
+                        # Shared-pack BLOCK_2D for M > 64 (collaborative pack + native BF16 out_to_xtiled).
                         if m_log > 64 and rows_g <= 64 and xt_tot <= 131072:
                             c_sp = estimate_linear_block2d_layer(
                                 spec=spec,
@@ -288,7 +302,7 @@ def solve_global_placements(
                                 has_residual=(st.residual_tensor is not None),
                                 has_pre_norm=(st.pre_norm != "NONE"),
                                 dual_dst_gu=(st.weight_param2 is not None),
-                                has_bias=(st.bias_param is not None),
+                                has_bias=has_epilogue_bias,
                                 hw_sfpu_act=hw_sfpu_act,
                                 out_height_sharded=False,
                                 shared_pack=True,
@@ -311,9 +325,8 @@ def solve_global_placements(
                                 ),
                             ))
 
-            # Candidate C: HEIGHT_SHARDED(active_tiles x 1) — consumes REPLICATED or HEIGHT_SHARDED,
-            # and can emit HEIGHT_SHARDED (ZERO gather, ZERO barrier, ZERO mcast!) if hs_eligible_step[i]!
-            if active_tiles >= 2 and m_log >= active_tiles and (not st.out_to_xtiled) and (not st.extra_output_tensors):
+            # Candidate C: HEIGHT_SHARDED(active_tiles x 1) with zero-NoC local output when eligible.
+            if active_tiles >= 2 and not im2col_xt_fed and m_log >= active_tiles and (not st.out_to_xtiled) and (not st.extra_output_tensors):
                 extra_w = max(0, n_strips * strip_b - base_w)
                 if extra_w <= rem_extra_weight:
                     out_modes = ["HEIGHT_SHARDED", "REPLICATED"] if hs_eligible_step[i] else ["REPLICATED"]
@@ -333,7 +346,7 @@ def solve_global_placements(
                             has_residual=(st.residual_tensor is not None),
                             has_pre_norm=(st.pre_norm != "NONE"),
                             dual_dst_gu=(st.weight_param2 is not None),
-                            has_bias=(st.bias_param is not None),
+                            has_bias=has_epilogue_bias,
                             hw_sfpu_act=hw_sfpu_act,
                             out_height_sharded=(om == "HEIGHT_SHARDED"),
                         )
@@ -445,10 +458,12 @@ def solve_global_placements(
             tensor_place[st.output_tensor] = "REPLICATED"
             continue
 
-        # IM2COL (spatial cross-row context requires REPLICATED input -> REPLICATED output).
+        # IM2COL (spatial cross-row context requires REPLICATED input; norm_to_xtiled bypasses FP32 output).
         rows_per_t = (m_log + active_tiles - 1) // active_tiles
-        cyc = 2000.0 + rows_per_t * n_log * 8.0
+        cyc = 2000.0 + rows_per_t * n_log * (4.0 if st.norm_to_xtiled else 8.0)
         sp = StepPlacement("REPLICATED", 1, 1, "REPLICATED", "REPLICATED", "REPLICATED", "REPLICATED", cyc)
+        if st.norm_to_xtiled:
+            sim_last_xt_tensor = st.output_tensor
         placements.append(sp)
         tensor_place[st.output_tensor] = "REPLICATED"
 

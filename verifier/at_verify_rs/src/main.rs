@@ -809,7 +809,7 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
         passed.push("L4_TENSOR_SEMANTIC_EQUIVALENCE".to_string());
     }
 
-    // Also run the exact Kani+Verus-proved core decision kernel as a mandatory double-check!
+    // Double-check against the Kani+Verus-proved core decision kernel.
     let core_shard_refs: Vec<(u64, &[ShardSpan])> = core_shard_plans_owned
         .iter()
         .map(|(exp, vec)| (*exp, vec.as_slice()))

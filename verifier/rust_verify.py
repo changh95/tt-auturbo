@@ -41,6 +41,7 @@ def _rust_env() -> dict:
 
 
 def rust_verifier_bin(auto_build: bool = False) -> Optional[Path]:
+    """Return the path to the compiled ``at-verify-rs`` release binary, optionally building it."""
     if DEFAULT_BIN.is_file():
         return DEFAULT_BIN
     if not auto_build:
@@ -143,6 +144,7 @@ def run_formal_proofs() -> int:
 
 
 def main() -> int:
+    """CLI entry point for building ``at-verify-rs`` and running Verus + Kani proofs."""
     parser = argparse.ArgumentParser(description="tt-auturbo Rust + Kani/Verus Stage 4 formal verifier helper")
     parser.add_argument("--prove", action="store_true", help="Run Verus (Z3) + Kani (CBMC) formal proofs on at-verify-rs")
     parser.add_argument("--build", action="store_true", help="Build release at-verify-rs binary")

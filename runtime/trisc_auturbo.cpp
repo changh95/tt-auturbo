@@ -120,26 +120,35 @@ static inline AuturboStripDesc load_strip_desc() {
     wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1);
 }
 
-static inline void strip_unpack_one(uint32_t x_addr, uint32_t w_l1, uint32_t k_tiles, uint32_t x_tile_bytes) {
-    tensix_instruction(TT_OP_STALLWAIT(STALL_CFG | STALL_THCON, WAIT_UNPACK0));
-    set_base_pipelined(L1Base::Unpack0, w_l1);
-    TTI_NOP;
-    TTI_NOP;
-    TTI_NOP;
-    TTI_SETADCZW(1u, 0u, 0u, 0u, 0u, 15u);
-    for (uint32_t k0 = 0u; k0 < k_tiles; k0 += 32u) {
-        const uint32_t k_end = (k_tiles - k0 < 32u) ? (k_tiles - k0) : 32u;
-        tensix_instruction(TT_OP_STALLWAIT(STALL_CFG | STALL_THCON, WAIT_UNPACK1));
-        set_base_pipelined(L1Base::Unpack1, x_addr + k0 * x_tile_bytes);
+static inline void strip_unpack_one(uint32_t x_addr, uint32_t w_l1, uint32_t k_tiles,
+                                    uint32_t x_tile_bytes, uint32_t w_fmt) {
+    const uint32_t w_face_bytes = (w_fmt == AT_FMT_BF16) ? 512u : ((w_fmt == AT_FMT_BFP8) ? 272u : 144u);
+    for (uint32_t kb = 0u; kb < k_tiles; kb += 256u) {
+        const uint32_t kc = (k_tiles - kb < 256u) ? (k_tiles - kb) : 256u;
+        tensix_instruction(TT_OP_STALLWAIT(STALL_CFG | STALL_THCON, WAIT_UNPACK0));
+        if (k_tiles > 256u && w_fmt != AT_FMT_BF16) {
+            set_dma_reg(((kc >> 2) << 16) | 64u);
+            tensix_instruction(TT_OP_WRCFG(0u, 0u, 65u));
+        }
+        set_base_pipelined(L1Base::Unpack0, w_l1 + kb * w_face_bytes);
         TTI_NOP;
         TTI_NOP;
         TTI_NOP;
-        tensix_instruction(TT_OP_SETADC(2u, 0u, 1u, 0u));
-        for (uint32_t lk = 0u; lk < k_end; lk += 4u) {
-            tensix_instruction(TT_OP_SETADC(1u, 0u, 2u, k0 + lk));
-            TTI_UNPACR(0u, 0u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
-            for (uint32_t j = 0u; j < 4u; ++j) {
-                TTI_UNPACR(1u, 4u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
+        TTI_SETADCZW(1u, 0u, 0u, 0u, 0u, 15u);
+        for (uint32_t k0 = 0u; k0 < kc; k0 += 32u) {
+            const uint32_t k_end = (kc - k0 < 32u) ? (kc - k0) : 32u;
+            tensix_instruction(TT_OP_STALLWAIT(STALL_CFG | STALL_THCON, WAIT_UNPACK1));
+            set_base_pipelined(L1Base::Unpack1, x_addr + (kb + k0) * x_tile_bytes);
+            TTI_NOP;
+            TTI_NOP;
+            TTI_NOP;
+            tensix_instruction(TT_OP_SETADC(2u, 0u, 1u, 0u));
+            for (uint32_t lk = 0u; lk < k_end; lk += 4u) {
+                tensix_instruction(TT_OP_SETADC(1u, 0u, 2u, (k0 + lk) >> 2));
+                TTI_UNPACR(0u, 0u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    TTI_UNPACR(1u, 4u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
+                }
             }
         }
     }
@@ -157,9 +166,9 @@ static void run_strip_trisc0(const AuturboStripDesc &sd) {
     for (uint32_t s = 0u; s < sd.n_strips; ++s) {
         diag().bc[0] = s;
         const uint32_t w_l1 = sd.w_base + s * slot_stride;
-        strip_unpack_one(sd.x_addr, w_l1, sd.k_tiles, x_tile_bytes);
+        strip_unpack_one(sd.x_addr, w_l1, sd.k_tiles, x_tile_bytes, sd.w_format);
         if (is_gu) {
-            strip_unpack_one(sd.x_addr, w_l1 + sd.w_strip_bytes, sd.k_tiles, x_tile_bytes);
+            strip_unpack_one(sd.x_addr, w_l1 + sd.w_strip_bytes, sd.k_tiles, x_tile_bytes, sd.w_format);
         }
     }
     wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1);
@@ -203,7 +212,7 @@ static void run_strip_trisc1(const AuturboStripDesc &sd) {
 
     if (sd.mode == AT_STRIP_MODE_ATTN_QK) {
         // Multi-strip Q @ K_blk^T kept live in DST half 0 (rows [0..n_strips*stride_rows)),
-        // followed by in-place 32-lane Hardware SFPU scale -> row-max -> sub -> exp_neg -> row-sum!
+        // In-place 32-lane hardware SFPU scale -> row-max -> sub -> exp_neg -> row-sum.
         // DST half 1 rows [256..256+stride_rows) hold m_blk; [320..320+stride_rows) hold l_blk.
         const uint32_t stride_rows = g8 << 3;
         tensix_instruction(TT_OP_SEMWAIT(STALL_MATH | STALL_SYNC, AT_SEM_EMPTY, 1u));
@@ -240,7 +249,7 @@ static void run_strip_trisc1(const AuturboStripDesc &sd) {
     }
 
     if (is_gu) {
-        // Dual-DST fused Gate+Up -> 32-lane Hardware SFPU SwiGLU/GeGLU in-place into DST half 0!
+        // Dual-DST fused Gate+Up -> 32-lane hardware SFPU SwiGLU/GeGLU in-place into DST half 0.
         for (uint32_t s = 0u; s < sd.n_strips; ++s) {
             diag().bc[1] = s;
             tensix_instruction(TT_OP_SEMWAIT(STALL_MATH | STALL_SYNC, AT_SEM_EMPTY, 1u));
@@ -464,7 +473,7 @@ extern "C" [[gnu::optimize("Os")]] void trisc_main() {
                 FENCE_L1();
             }
         } else if (cmd == AT_TRISC_CMD_PACK_ROW) {
-            // Parallel 1-row [Pre-Norm] + BF16 pack into contiguous staging buffer (used when a tile owns 2..4 rows!).
+            // Parallel 1-row [Pre-Norm] + BF16 pack into contiguous staging buffer.
             const float *row_in = (const float *)args[0];
             uint16_t *row_buf = (uint16_t *)args[1];
             const uint32_t k_log = args[2] & 0xFFFFu;

@@ -152,7 +152,7 @@ AT_STACK_HELPER void at_rmsnorm_pack_bf16(const float *in, uint16_t *out_bf16, u
     }
 }
 
-// Bit-exact chunked RMSNorm matching BRISC's 2D (row, k_chunk) parallel RMSNorm across t_per_row tiles!
+// Bit-exact chunked RMSNorm matching BRISC's 2D (row, k_chunk) parallel RMSNorm across t_per_row tiles.
 static inline void at_rmsnorm_pack_bf16_chunked(const float *in, uint16_t *out_bf16, uint32_t k_logical,
                                                 uint32_t k_tiles, uint32_t t_per_row, float eps) {
     float sq_sum = 0.0f;
@@ -342,7 +342,7 @@ AT_STACK_HELPER void at_flash_attn_rows(const float *Q, const float *K, const fl
         return;
     }
 
-    float acc[128];
+    float acc[256];
     for (uint32_t qi = qi_start; qi < qi_end; ++qi) {
         const float *q_row = Q + qi * q_stride + hq_idx * dh;
         const uint32_t k_end = causal ? (qi + 1u) : seq;
@@ -376,7 +376,7 @@ static inline void at_flash_attn_head(const float *Q, const float *K, const floa
 }
 
 // Direct coalesced 32-bit FP32 -> x_tiled [k_tiles][nt][16] BF16 packer for rows [r0..r1).
-// Executed in parallel by 4 RISC-V CPUs per tile (BRISC + TRISC0/1/2) with zero NoC traffic!
+// Executed in parallel by 4 RISC-V CPUs per tile (BRISC + TRISC0/1/2) with zero NoC traffic.
 static inline void at_pack_x_tiled_rows(const float *in_f32, uint32_t x_tiled_addr,
                                         uint32_t k_logical, uint32_t k_padded, uint32_t nt,
                                         uint32_t r0, uint32_t r1) {
@@ -416,7 +416,7 @@ static inline void at_pack_x_tiled_rows(const float *in_f32, uint32_t x_tiled_ad
     }
 }
 
-// 4-CPU on-tile parallel [optional Pre-Norm] + BF16 x_tiled packer (zero NoC traffic for BLOCK_2D / HEIGHT_SHARDED!).
+// 4-CPU on-tile parallel [optional Pre-Norm] + BF16 x_tiled packer (zero NoC traffic).
 AT_STACK_HELPER void at_norm_pack_x_tiled_rows(const float *in_f32, uint32_t x_tiled_addr,
                                                uint32_t pre_norm, float norm_eps,
                                                uint32_t k_logical, uint32_t k_padded, uint32_t nt,
@@ -534,6 +534,9 @@ static inline void at_gated_act_slice(const float *a, const float *b, float *out
         else if (mode == 2u) y = q4_mul(at_gelu_tanh(va), vb);
         else if (mode == 3u) y = q4_mul(va, vb);
         else if (mode == 4u) y = q4_add(va, vb);
+        else if (mode == 5u) y = (va > 0.0f) ? va : 0.0f;
+        else if (mode == 6u) y = q4_silu(va);
+        else if (mode == 7u) y = at_gelu_tanh(va);
         out[i] = y;
     }
 }
@@ -559,6 +562,30 @@ static inline void at_im2col_one_row(const uint32_t *in_u32, uint32_t *out_row,
             dst_off += c_in;
         }
     }
+}
+
+static inline void at_im2col_pack_bf16_row(const float *in_f32, uint16_t *out_bf16,
+                                           uint32_t h_in, uint32_t w_in, uint32_t c_in,
+                                           uint32_t w_out, uint32_t kh, uint32_t kw,
+                                           uint32_t sh, uint32_t sw, uint32_t ph, uint32_t pw,
+                                           uint32_t r, uint32_t k_padded) {
+    const uint32_t oy = r / w_out;
+    const uint32_t ox = r - oy * w_out;
+    uint32_t dst_off = 0u;
+    for (uint32_t ky = 0u; ky < kh; ++ky) {
+        const int32_t iy = int32_t(oy * sh + ky) - int32_t(ph);
+        for (uint32_t kx = 0u; kx < kw; ++kx) {
+            const int32_t ix = int32_t(ox * sw + kx) - int32_t(pw);
+            if (iy < 0 || iy >= int32_t(h_in) || ix < 0 || ix >= int32_t(w_in)) {
+                for (uint32_t ci = 0u; ci < c_in; ++ci) out_bf16[dst_off + ci] = 0u;
+            } else {
+                const uint32_t src_off = (uint32_t(iy) * w_in + uint32_t(ix)) * c_in;
+                for (uint32_t ci = 0u; ci < c_in; ++ci) out_bf16[dst_off + ci] = at_pack_bf16(in_f32[src_off + ci]);
+            }
+            dst_off += c_in;
+        }
+    }
+    for (uint32_t k = dst_off; k < k_padded; ++k) out_bf16[k] = 0u;
 }
 
 static inline void at_concat_c_one_row(const uint32_t *a_u32, const uint32_t *b_u32, uint32_t *out_row,
@@ -596,7 +623,7 @@ static inline void at_pack_bf16_srca_face_t(const float *src, uint32_t row_strid
     }
 }
 
-// Pack one 16x16 BF16 SrcA face from row-major B[k, n] (e.g. V[k, n] for P @ V, zero transpose!).
+// Pack one 16x16 BF16 SrcA face from row-major B[k, n] without transposition.
 // Output layout matches Blackhole BF16 strip: dst_face[k * 16 + n] = bf16(src[k * row_stride + n]).
 static inline void at_pack_bf16_srca_face_nt(const float *src, uint32_t row_stride, uint16_t *dst_face,
                                              uint32_t valid_k, uint32_t valid_n) {
@@ -628,7 +655,7 @@ static inline void at_pack_bf16_srca_face_nt(const float *src, uint32_t row_stri
 }
 
 // Masked / boundary-block 2-pass Softmax -> BF16 P_x_tiled[4][nt][16] (shared bit-exact by BRISC & Host Proxy).
-// Used ONLY on causal diagonal blocks or partial tail blocks (kb + 64 > seq); full unmasked blocks run 100% on TRISC1 HW SFPU!
+// Fallback for causal diagonal or partial tail blocks (kb + 64 > seq); full unmasked blocks run on TRISC1 SFPU.
 AT_STACK_HELPER void at_masked_block_softmax_bf16(const float *S_strips, uint32_t k_strips, uint32_t nt,
                                                   uint32_t bq, uint32_t qi0, uint32_t kb, uint32_t seq,
                                                   bool causal, float *m_blk, float *l_blk, uint16_t *p_xt) {

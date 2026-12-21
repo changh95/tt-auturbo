@@ -57,12 +57,8 @@ from optimizer.l1_planner import (
 )
 from optimizer.placement_dp import StepPlacement, solve_global_placements
 from targets.blackhole_p150.cost_model import (
-    estimate_bmm_layer,
     estimate_flash_attn_layer,
     estimate_fpu_flash_attn_layer,
-    estimate_linear_layer,
-    estimate_norm_layer,
-    estimate_rope_layer,
 )
 from targets.target_spec import TargetSpec
 
@@ -101,6 +97,9 @@ class _RawStep:
     bmm_transpose_b: bool = False
     sfpu_dag: Optional[Dict[str, object]] = None
     sfpu_dual_dst: bool = False
+    bias_in_k: bool = False
+    extra_bias_params: List[Optional[str]] = field(default_factory=list)
+    next_bias_in_k: bool = False
 
 
 _UNARY_SFPU_OPS = frozenset({
@@ -173,9 +172,8 @@ def _lower_dag_to_steps(graph: ATGraph) -> List[_RawStep]:
         for inp in n.inputs:
             consumers[inp].append(n)
 
-    # Phase 3 Axiom 2: General Dual-DST Gated Binary DAG Fusion!
-    # Automatically fuses ANY F(unary_chain_a(Linear(x, W_a)), unary_chain_b(Linear(x, W_b))) + post_chain + residual
-    # into ONE single dual-DST 3-TRISC Hardware SFPU step (zero hardcoded GLU/activation patterns!).
+    # General dual-DST gated binary DAG fusion: fold F(unary_chain_a(Linear(x, W_a)),
+    # unary_chain_b(Linear(x, W_b))) + post_chain + residual into one dual-DST SFPU step.
     graph_outputs = set(graph.outputs)
     node_order = {n.op_id: idx for idx, n in enumerate(graph.nodes)}
     fused_gu_gate_ids: Dict[str, Tuple[OpNode, OpNode, List[OpNode], str, Optional[Dict[str, object]], str, Optional[str]]] = {}
@@ -279,7 +277,8 @@ def _lower_dag_to_steps(graph: ATGraph) -> List[_RawStep]:
                 consumed_ids.add(n.op_id)
                 consumed_ids.add(lin.op_id)
                 steps.append(_fuse_linear_tail(
-                    lin, n.inputs[0], [n.op_id, lin.op_id], norm_kind, eps, consumers, graph_outputs, consumed_ids
+                    lin, n.inputs[0], [n.op_id, lin.op_id], norm_kind, eps,
+                    consumers, graph_outputs, consumed_ids, prod_of, node_order,
                 ))
             else:
                 consumed_ids.add(n.op_id)
@@ -301,7 +300,7 @@ def _lower_dag_to_steps(graph: ATGraph) -> List[_RawStep]:
                 )
             continue
 
-        # 2a. Fused Dual-DST Gated Linear (arbitrary F(chain_g(W_g(x)), chain_u(W_u(x))) in TRISC1 32-lane HW SFPU!).
+        # Fused dual-DST gated linear executed in TRISC1 32-lane SFPU.
         if n.op_id in fused_gu_gate_ids:
             pg, pu, all_extra, act_name, dag_dict, out_t, res_t = fused_gu_gate_ids[n.op_id]
             consumed_ids.add(pg.op_id)
@@ -337,7 +336,8 @@ def _lower_dag_to_steps(graph: ATGraph) -> List[_RawStep]:
         if n.op_type == "Linear":
             consumed_ids.add(n.op_id)
             steps.append(_fuse_linear_tail(
-                n, n.inputs[0], [n.op_id], "NONE", 1e-5, consumers, graph_outputs, consumed_ids
+                n, n.inputs[0], [n.op_id], "NONE", 1e-5,
+                consumers, graph_outputs, consumed_ids, prod_of, node_order,
             ))
             continue
 
@@ -396,7 +396,7 @@ def _lower_dag_to_steps(graph: ATGraph) -> List[_RawStep]:
             )
             continue
 
-        # 5. Gated / Elementwise binary ops (SwiGLU, GeGLU, Mul, Add)
+        # 5. Gated / Elementwise binary or standalone activation ops
         if n.op_type in ("SwiGLU", "GeGLU", "Mul", "Add"):
             consumed_ids.add(n.op_id)
             mode = n.op_type.upper()
@@ -408,6 +408,20 @@ def _lower_dag_to_steps(graph: ATGraph) -> List[_RawStep]:
                     src1_tensor=n.inputs[1],
                     output_tensor=n.outputs[0],
                     gated_mode=mode,
+                )
+            )
+            continue
+
+        if n.op_type in ("ReLU", "SiLU", "GELU"):
+            consumed_ids.add(n.op_id)
+            steps.append(
+                _RawStep(
+                    op_kind="GATED_ACT",
+                    source_op_ids=[n.op_id],
+                    input_tensor=n.inputs[0],
+                    src1_tensor=n.inputs[0],
+                    output_tensor=n.outputs[0],
+                    gated_mode=n.op_type.upper(),
                 )
             )
             continue
@@ -465,9 +479,8 @@ def _fuse_horizontal_linears(steps: List[_RawStep], graph: ATGraph, spec: Target
             return False
         if (
             st.pre_norm != "NONE"
-            or st.bias_param is not None
             or st.residual_tensor is not None
-            or st.activation != "NONE"
+            or st.activation not in ("NONE", "GELU", "SILU", "RELU")
             or st.weight_param2 is not None
             or bool(st.extra_output_tensors)
         ):
@@ -491,7 +504,12 @@ def _fuse_horizontal_linears(steps: List[_RawStep], graph: ATGraph, spec: Target
             if j in skip:
                 continue
             cand = steps[j]
-            if _eligible(cand) and cand.input_tensor == st.input_tensor:
+            if (
+                _eligible(cand)
+                and cand.input_tensor == st.input_tensor
+                and cand.activation == st.activation
+                and (cand.bias_param is not None) == (st.bias_param is not None)
+            ):
                 group.append(cand)
                 skip.add(j)
 
@@ -514,9 +532,12 @@ def _fuse_horizontal_linears(steps: List[_RawStep], graph: ATGraph, spec: Target
                 input_tensor=st.input_tensor,
                 output_tensor=st.output_tensor,
                 weight_param=st.weight_param,
+                bias_param=st.bias_param,
+                activation=st.activation,
                 precision_hint=prec,
                 fidelity_hint=fid,
                 extra_weight_params=[g.weight_param for g in group[1:]],
+                extra_bias_params=[g.bias_param for g in group[1:]],
                 extra_output_tensors=[g.output_tensor for g in group[1:]],
             )
         )
@@ -632,7 +653,7 @@ def _mark_xtiled_producer_consumer(steps: List[_RawStep], graph: ATGraph, spec: 
             continue
 
         # Every consumer must be a LINEAR_FUSED reading `st.output_tensor` as `input` with pre_norm == NONE,
-        # and no intervening step before the last consumer may overwrite x_tiled!
+        # and no intervening step before the last consumer may overwrite x_tiled.
         all_lin_input = all(
             role == "input" and steps[cidx].op_kind == "LINEAR_FUSED" and steps[cidx].pre_norm == "NONE"
             for cidx, role in cons
@@ -646,15 +667,30 @@ def _mark_xtiled_producer_consumer(steps: List[_RawStep], graph: ATGraph, spec: 
 
         m_out_st, _ = _tensor_rows_cols(graph.tensors[st.output_tensor].shape)
         if st.op_kind == "NORM":
-            st.norm_to_xtiled = all_lin_input and (not xt_clobbered) and (m_out_st <= 64)
+            cons_biases = {steps[cidx].bias_in_k for cidx, _ in cons} if all_lin_input else set()
+            st.norm_to_xtiled = all_lin_input and (not xt_clobbered) and (m_out_st <= 64) and (len(cons_biases) == 1)
+            st.next_bias_in_k = next(iter(cons_biases)) if st.norm_to_xtiled else False
+        elif st.op_kind == "IM2COL":
+            # Fuse IM2COL directly into BF16 x_tiled when immediately feeding a single <=64-row LINEAR_FUSED.
+            can_im2col_xt = (
+                all_lin_input
+                and (not xt_clobbered)
+                and (m_out_st <= 64)
+                and (len(cons) == 1)
+                and (cons[0][0] == i + 1)
+            )
+            st.norm_to_xtiled = can_im2col_xt
+            st.next_bias_in_k = steps[i + 1].bias_in_k if can_im2col_xt else False
         elif st.op_kind in ("LINEAR_FUSED", "FLASH_ATTN"):
             m_out, n_log = _tensor_rows_cols(graph.tensors[st.output_tensor].shape)
             n_pad = spec.pad_n(n_log)
-            k_pad_next = spec.pad_k(n_log)
-            # Direct output-to-x_tiled (single-chunk <=64 rows OR multi-group BF16 <=128 KiB!).
+            next_bias = steps[i + 1].bias_in_k if (len(cons) == 1 and cons[0][0] == i + 1) else False
+            k_pad_next = spec.pad_k(n_log + (1 if next_bias else 0))
+            # Direct output-to-x_tiled (single-chunk <=64 rows or multi-group BF16 <=128 KiB).
             st.out_to_xtiled = (
                 all_lin_input
                 and (not xt_clobbered)
+                and (not next_bias)
                 and (m_out * n_pad * 2 <= 131072)
                 and (n_log > 0)
                 and ((n_log % tile_d) == 0)
@@ -674,13 +710,15 @@ def _fuse_linear_tail(
     consumers: Dict[str, List[OpNode]],
     graph_outputs: set,
     consumed_ids: set,
+    prod_of: Dict[str, OpNode],
+    node_order: Dict[str, int],
 ) -> _RawStep:
     out_tensor = lin.outputs[0]
     activation = "NONE"
     sfpu_dag: Optional[Dict[str, object]] = None
     has_bias = "bias" in lin.params
 
-    # Phase 3 Axiom 1: Greedily fuse ANY arbitrary chain of single-consumer unary/scalar SFPU ops!
+    # Greedily fuse any single-consumer chain of unary/scalar SFPU ops.
     chain: List[OpNode] = []
     cur = out_tensor
     while cur not in graph_outputs:
@@ -716,14 +754,15 @@ def _fuse_linear_tail(
         sfpu_dag = expr_to_dict(expr)
         out_tensor = chain[-1].outputs[0]
 
-    # Fuse single-consumer residual Add only if the other operand is ALREADY produced earlier in SSA order.
+    # Fuse single-consumer residual Add only if the other operand is already produced earlier in SSA order.
     residual_tensor: Optional[str] = None
     if out_tensor not in graph_outputs:
         cons = consumers.get(out_tensor, [])
         if len(cons) == 1 and cons[0].op_type == "Add":
             add_n = cons[0]
             other = add_n.inputs[1] if add_n.inputs[0] == out_tensor else add_n.inputs[0]
-            if other != out_tensor:
+            other_p = prod_of.get(other)
+            if other != out_tensor and (other_p is None or node_order[other_p.op_id] < node_order[lin.op_id]):
                 residual_tensor = other
                 source_ids.append(add_n.op_id)
                 consumed_ids.add(add_n.op_id)
@@ -781,6 +820,11 @@ def schedule_graph(
     steps = _fuse_horizontal_linears(steps, graph, spec)
     steps = _fuse_horizontal_ropes(steps, graph)
     steps = _fuse_single_consumer_norms(steps, graph)
+    # Fold Linear biases homogeneously into column k_logical of W so all biased layers
+    # execute bias + activation (SiLU/ReLU/GELU/custom DAG) in FPU + 32-lane hardware SFPU.
+    for st in steps:
+        if st.op_kind == "LINEAR_FUSED" and st.bias_param is not None and st.weight_param2 is None:
+            st.bias_in_k = True
     _mark_xtiled_producer_consumer(steps, graph, spec)
 
     # Identify last LINEAR_FUSED index for optional BF16 output head protection.
@@ -799,7 +843,14 @@ def schedule_graph(
         n_log = n0_log + sum(extra_n_logs)
         m_log = m_out
         m_pad = spec.pad_m(m_log)
-        k_pad = spec.pad_k(k_log)
+        if st.op_kind == "LINEAR_FUSED" and st.bias_in_k:
+            k_pad = spec.pad_k(k_log + 1)
+        elif st.op_kind == "NORM" and st.norm_to_xtiled and st.next_bias_in_k:
+            k_pad = spec.pad_k(k_log + 1)
+        elif st.op_kind == "IM2COL" and st.norm_to_xtiled:
+            k_pad = spec.pad_k(n_log + (1 if st.next_bias_in_k else 0))
+        else:
+            k_pad = spec.pad_k(k_log)
         n_pad = spec.pad_n(n_log)
 
         if st.op_kind == "LINEAR_FUSED":
@@ -839,12 +890,25 @@ def schedule_graph(
                 ordered_tensors.append(out_t)
     last_use[graph.outputs[0]] = len(steps) - 1
 
+    virtual_xt_outputs = {
+        st.output_tensor for st in steps if st.op_kind == "IM2COL" and st.norm_to_xtiled
+    }
     tensor_lifetimes: List[Tuple[str, int, int, int]] = []
     for tname in ordered_tensors:
         td = graph.tensors[tname]
-        tensor_lifetimes.append((tname, td.numel() * 4, birth[tname], last_use[tname]))
+        nbytes = 64 if tname in virtual_xt_outputs else (td.numel() * 4)
+        tensor_lifetimes.append((tname, nbytes, birth[tname], last_use[tname]))
 
-    # Compute exact FPU vs Local-SRAM FlashAttn choice & FPU dynamic scratch first so DP knows available weight L1.
+    # Compute exact per-step x_tiled bytes and FPU vs Local-SRAM FlashAttn choice before DP.
+    exact_xt_bytes = 1024
+    for i, st in enumerate(steps):
+        m_log, m_pad, k_log, k_pad, n_log, n_pad, l_fmt, l_fid, _extra_ns = step_dims[i]
+        if st.op_kind == "LINEAR_FUSED" or (st.op_kind == "NORM" and st.norm_to_xtiled):
+            m_c = min(64, m_pad)
+            g8_c = max(1, m_c // spec.compute.min_m_group_rows)
+            kt_c = max(4, k_pad // spec.compute.tile_dim)
+            exact_xt_bytes = max(exact_xt_bytes, kt_c * g8_c * 256)
+
     attn_fpu_flags: List[bool] = [False] * len(steps)
     fpu_dyn_bytes = 0
     for i, st in enumerate(steps):
@@ -854,25 +918,23 @@ def schedule_graph(
             c_fpu = estimate_fpu_flash_attn_layer(
                 spec, m_log, st.num_q_heads, st.num_kv_heads, st.head_dim, active_tiles, st.causal
             )
-            # Local-SRAM 2-pass FlashAttn is optimal when K+V head fits in 1-cycle BRISC SRAM (seq*dh <= 512);
-            # Tiled 3-TRISC Tensix FPU + 32-lane HW SFPU takes over for long sequences (seq*dh > 512).
-            use_fpu = (m_log * st.head_dim > 512) and (c_fpu < c_sram)
+            kt_d = max(4, ((st.head_dim + 63) // 64) * 4)
+            d_strips = max(1, (st.head_dim + 15) // 16)
+            tph = max(1, active_tiles // st.num_q_heads) if active_tiles >= st.num_q_heads else 1
+            bq_max = min(64, (m_log + tph - 1) // tph)
+            nt_max = align_up(bq_max, 8)
+            need = (
+                align_up(st.num_kv_heads * 4 * kt_d * 512, 64)
+                + align_up(st.num_kv_heads * d_strips * 4 * 512, 64)
+                + align_up(kt_d * nt_max * 32, 64)
+                + align_up(4 * nt_max * 32, 64)
+                + align_up(2 * nt_max * 64, 64)
+                + align_up(bq_max * d_strips * 16 * 4, 64)
+                + align_up(2 * bq_max * 4, 64) + 64
+            )
+            use_fpu = (m_log * st.head_dim > 512) and (c_fpu < c_sram) and (need <= 256 * 1024 or m_log > 32)
             attn_fpu_flags[i] = use_fpu
             if use_fpu:
-                kt_d = max(4, ((st.head_dim + 63) // 64) * 4)
-                d_strips = max(1, (st.head_dim + 15) // 16)
-                tph = max(1, active_tiles // st.num_q_heads) if active_tiles >= st.num_q_heads else 1
-                bq_max = min(64, (m_log + tph - 1) // tph)
-                nt_max = align_up(bq_max, 8)
-                need = (
-                    align_up(st.num_kv_heads * 4 * kt_d * 512, 64)
-                    + align_up(st.num_kv_heads * d_strips * 4 * 512, 64)
-                    + align_up(kt_d * nt_max * 32, 64)
-                    + align_up(4 * nt_max * 32, 64)
-                    + align_up(2 * nt_max * 64, 64)
-                    + align_up(bq_max * d_strips * 16 * 4, 64)
-                    + align_up(2 * bq_max * 4, 64) + 64
-                )
                 fpu_dyn_bytes = max(fpu_dyn_bytes, need)
                 max_m_padded = max(max_m_padded, nt_max)
                 max_k_padded = max(max_k_padded, max(64, kt_d * 16))
@@ -889,7 +951,7 @@ def schedule_graph(
             max_m_padded = max(max_m_padded, nt_max)
             max_k_padded = max(max_k_padded, max(64, kt_k * 16))
 
-    # Compute exact scratch high-water mark via a probe allocation so Placement DP knows exact L1 weight budget!
+    # Probe scratch high-water mark so Placement DP knows exact L1 weight headroom.
     probe_scratch = allocate_ssa_scratch(
         spec=spec,
         tensor_lifetimes=tensor_lifetimes,
@@ -898,9 +960,10 @@ def schedule_graph(
         max_strips_per_tile=max(4, max((step_dims[i][5] // spec.compute.tile_dim for i, s in enumerate(steps) if s.op_kind == "LINEAR_FUSED"), default=1) // max(1, active_tiles) + 1),
         num_steps=len(steps),
         fpu_dyn_bytes=fpu_dyn_bytes,
+        exact_x_tiled_bytes=exact_xt_bytes,
     )
     handoff_est = sum(
-        align_up((step_dims[i][5] * 4) if st.bias_param else 0, 64)
+        align_up((step_dims[i][5] * 4) if (st.bias_param and not st.bias_in_k) else 0, 64)
         + align_up((step_dims[i][0] * st.head_dim * 4) if st.op_kind == "ROPE" else 0, 64)
         for i, st in enumerate(steps)
     )
@@ -909,93 +972,117 @@ def schedule_graph(
     if max_pin_bytes_per_tile is not None:
         l1_weight_budget = min(l1_weight_budget, max_pin_bytes_per_tile)
 
-    # Phase 2: Global DP Placement Optimization (WIDTH_SHARDED vs BLOCK_2D vs HEIGHT_SHARDED zero-NoC chains!).
-    placements: List[StepPlacement] = solve_global_placements(
-        steps=steps,
-        step_dims=step_dims,
-        attn_fpu_flags=attn_fpu_flags,
-        graph_outputs=set(graph.outputs),
-        spec=spec,
-        active_tiles=active_tiles,
-        l1_weight_budget_per_tile=l1_weight_budget,
-    )
-
-    # Compute per-step weight shards & handoff (bias / deduplicated RoPE table) requirements honoring chosen Placements.
-    per_step_shards: List[List[Tuple[int, int, int]]] = []
-    handoff_weight_reqs: List[Tuple[int, int, int, int, int]] = []
-    max_strips_per_tile_global = 1
-    rope_table_owner: Dict[Tuple[int, int, float], int] = {}
-    rope_shared_from: Dict[int, int] = {}
-
+    # Global DP placement optimization with exact post-scratch L1 budget refinement
+    # so L1-fittable models avoid unintended DRAM spills from 2D weight replication.
+    base_regions = build_base_persistent_regions(spec)
+    max_slot_bytes = 2048
+    base_1d_weight_bytes = 0
     for i, st in enumerate(steps):
-        m_log, m_pad, k_log, k_pad, n_log, n_pad, l_fmt, l_fid, _extra_ns = step_dims[i]
-        sp = placements[i]
-        reuse_count = int(graph.metadata.get("reuse_steps", 1))
         if st.op_kind == "LINEAR_FUSED":
-            n_strips = n_pad // spec.compute.tile_dim
+            _m, _mp, _k, k_pad, _n, n_pad, l_fmt, _fid, _ex = step_dims[i]
             gu_mult = 2 if st.weight_param2 is not None else 1
-            strip_b = spec.strip_bytes(l_fmt, k_pad) * gu_mult
-            m_g = max(1, sp.m_groups)
-            n_g = sp.n_groups if m_g > 1 else active_tiles
-            # Partition [0..n_strips) evenly across n_g column groups, replicated across m_g row groups.
-            col_parts: List[Tuple[int, int]] = []
-            base = n_strips // n_g
-            rem = n_strips % n_g
-            cursor_s = 0
-            max_s = 0
-            for ng in range(n_g):
-                cnt = base + (1 if ng < rem else 0)
-                col_parts.append((cursor_s, cnt))
-                cursor_s += cnt
-                max_s = max(max_s, cnt)
-            shards_raw: List[Tuple[int, int, int]] = []
-            for t in range(active_tiles):
-                mg = t // n_g
-                ng = t % n_g
-                if mg < m_g:
-                    s0, sc = col_parts[ng]
-                    shards_raw.append((t, s0, sc))
-                else:
-                    shards_raw.append((t, 0, 0))
-            max_strips_per_tile_global = max(max_strips_per_tile_global, max_s)
-            per_step_shards.append(shards_raw)
-            bias_bytes = (n_pad * 4) if st.bias_param is not None else 0
-            handoff_weight_reqs.append((i, max_s * strip_b, bias_bytes, 0, reuse_count))
-        elif st.op_kind == "ROPE":
-            per_step_shards.append([(t, 0, 0) for t in range(active_tiles)])
-            rkey = (m_log, st.head_dim, float(st.rope_theta))
-            if rkey in rope_table_owner:
-                rope_shared_from[i] = rope_table_owner[rkey]
-                handoff_weight_reqs.append((i, 0, 0, 0, reuse_count))
-            else:
-                rope_table_owner[rkey] = i
-                aux_bytes = m_log * st.head_dim * 4
-                handoff_weight_reqs.append((i, 0, 0, aux_bytes, reuse_count))
-        else:
-            per_step_shards.append([(t, 0, 0) for t in range(active_tiles)])
-            handoff_weight_reqs.append((i, 0, 0, 0, reuse_count))
+            slot_b = spec.strip_bytes(l_fmt, k_pad) * gu_mult
+            max_slot_bytes = max(max_slot_bytes, align_up(slot_b + 2048, 64))
+            n_strips = n_pad // spec.compute.tile_dim
+            base_1d_weight_bytes += align_up(((n_strips + active_tiles - 1) // active_tiles) * slot_b, 64)
+    min_dram_ping_bytes = max(16384, max_slot_bytes)
 
-    # Compute exact multi-group x_tiled & compact_bf16 scratch sizes required by chosen placements!
-    min_xt_bytes = 0
-    min_cb_bytes = 0
-    step_out_to_xtiled: List[bool] = [False] * len(steps)
-    step_next_mg: List[int] = [1] * len(steps)
-    for i, st in enumerate(steps):
-        m_log, m_pad, k_log, k_pad, n_log, n_pad, l_fmt, l_fid, _extra_ns = step_dims[i]
-        sp = placements[i]
-        if st.op_kind == "LINEAR_FUSED":
-            if sp.shared_pack and sp.m_groups > 1:
-                rows_g = (m_log + sp.m_groups - 1) // sp.m_groups
-                nt_g = align_up(rows_g, 8)
-                min_xt_bytes = max(min_xt_bytes, sp.m_groups * (k_pad // 16) * nt_g * 32)
-            # Enable out_to_xtiled when single-chunk (<=64 rows) OR consumer uses shared_pack BLOCK_2D!
-            if st.out_to_xtiled and i + 1 < len(steps):
+    cur_weight_budget = l1_weight_budget
+    for attempt in range(3):
+        placements: List[StepPlacement] = solve_global_placements(
+            steps=steps,
+            step_dims=step_dims,
+            attn_fpu_flags=attn_fpu_flags,
+            graph_outputs=set(graph.outputs),
+            spec=spec,
+            active_tiles=active_tiles,
+            l1_weight_budget_per_tile=cur_weight_budget,
+        )
+
+        per_step_shards: List[List[Tuple[int, int, int]]] = []
+        handoff_weight_reqs: List[Tuple[int, int, int, int, int]] = []
+        max_strips_per_tile_global = 1
+        rope_table_owner: Dict[Tuple[int, int, float], int] = {}
+        rope_shared_from: Dict[int, int] = {}
+
+        for i, st in enumerate(steps):
+            m_log, m_pad, k_log, k_pad, n_log, n_pad, l_fmt, l_fid, _extra_ns = step_dims[i]
+            sp = placements[i]
+            reuse_count = int(graph.metadata.get("reuse_steps", 1))
+            if st.op_kind == "LINEAR_FUSED":
+                n_strips = n_pad // spec.compute.tile_dim
+                gu_mult = 2 if st.weight_param2 is not None else 1
+                strip_b = spec.strip_bytes(l_fmt, k_pad) * gu_mult
+                m_g = max(1, sp.m_groups)
+                n_g = sp.n_groups if m_g > 1 else active_tiles
+                col_parts: List[Tuple[int, int]] = []
+                base = n_strips // n_g
+                rem = n_strips % n_g
+                cursor_s = 0
+                max_s = 0
+                for ng in range(n_g):
+                    cnt = base + (1 if ng < rem else 0)
+                    col_parts.append((cursor_s, cnt))
+                    cursor_s += cnt
+                    max_s = max(max_s, cnt)
+                shards_raw: List[Tuple[int, int, int]] = []
+                for t in range(active_tiles):
+                    mg = t // n_g
+                    ng = t % n_g
+                    if mg < m_g:
+                        s0, sc = col_parts[ng]
+                        shards_raw.append((t, s0, sc))
+                    else:
+                        shards_raw.append((t, 0, 0))
+                max_strips_per_tile_global = max(max_strips_per_tile_global, max_s)
+                per_step_shards.append(shards_raw)
+                bias_bytes = (n_pad * 4) if (st.bias_param is not None and not st.bias_in_k) else 0
+                handoff_weight_reqs.append((i, max_s * strip_b, bias_bytes, 0, reuse_count))
+            elif st.op_kind == "ROPE":
+                per_step_shards.append([(t, 0, 0) for t in range(active_tiles)])
+                rkey = (m_log, st.head_dim, float(st.rope_theta))
+                if rkey in rope_table_owner:
+                    rope_shared_from[i] = rope_table_owner[rkey]
+                    handoff_weight_reqs.append((i, 0, 0, 0, reuse_count))
+                else:
+                    rope_table_owner[rkey] = i
+                    aux_bytes = m_log * st.head_dim * 4
+                    handoff_weight_reqs.append((i, 0, 0, aux_bytes, reuse_count))
+            else:
+                per_step_shards.append([(t, 0, 0) for t in range(active_tiles)])
+                handoff_weight_reqs.append((i, 0, 0, 0, reuse_count))
+
+        min_xt_bytes = 0
+        min_cb_bytes = 0
+        step_out_to_xtiled: List[bool] = [False] * len(steps)
+        step_next_mg: List[int] = [1] * len(steps)
+        for i, st in enumerate(steps):
+            m_log, m_pad, k_log, k_pad, n_log, n_pad, l_fmt, l_fid, _extra_ns = step_dims[i]
+            sp = placements[i]
+            if st.op_kind == "LINEAR_FUSED":
+                if sp.shared_pack and sp.m_groups > 1:
+                    rows_g = (m_log + sp.m_groups - 1) // sp.m_groups
+                    nt_g = align_up(rows_g, 8)
+                    min_xt_bytes = max(min_xt_bytes, sp.m_groups * (k_pad // 16) * nt_g * 32)
+                if st.out_to_xtiled and i + 1 < len(steps):
+                    nxt_sp = placements[i + 1]
+                    nxt_mg = nxt_sp.m_groups if (nxt_sp.shared_pack and nxt_sp.m_groups > 1) else 1
+                    nxt_rows_g = (m_log + nxt_mg - 1) // nxt_mg
+                    if (m_log <= 64 and nxt_sp.m_groups == 1 and sp.m_groups == 1) or (
+                        (sp.shared_pack or m_log <= 64) and nxt_sp.shared_pack and nxt_rows_g <= 64
+                    ):
+                        nxt_nt_g = align_up(nxt_rows_g, 8)
+                        xt_out_b = nxt_mg * (n_pad // 16) * nxt_nt_g * 32
+                        if xt_out_b <= 131072:
+                            step_out_to_xtiled[i] = True
+                            step_next_mg[i] = nxt_mg
+                            min_xt_bytes = max(min_xt_bytes, xt_out_b)
+                            min_cb_bytes = max(min_cb_bytes, xt_out_b)
+            elif st.op_kind == "FLASH_ATTN" and attn_fpu_flags[i] and st.out_to_xtiled and i + 1 < len(steps):
                 nxt_sp = placements[i + 1]
                 nxt_mg = nxt_sp.m_groups if (nxt_sp.shared_pack and nxt_sp.m_groups > 1) else 1
                 nxt_rows_g = (m_log + nxt_mg - 1) // nxt_mg
-                if (m_log <= 64 and nxt_mg == 1 and sp.m_groups == 1) or (
-                    (sp.shared_pack or m_log <= 64) and nxt_sp.shared_pack and nxt_rows_g <= 64
-                ):
+                if (m_log <= 64 and nxt_sp.m_groups == 1) or (nxt_sp.shared_pack and nxt_rows_g <= 64):
                     nxt_nt_g = align_up(nxt_rows_g, 8)
                     xt_out_b = nxt_mg * (n_pad // 16) * nxt_nt_g * 32
                     if xt_out_b <= 131072:
@@ -1003,50 +1090,45 @@ def schedule_graph(
                         step_next_mg[i] = nxt_mg
                         min_xt_bytes = max(min_xt_bytes, xt_out_b)
                         min_cb_bytes = max(min_cb_bytes, xt_out_b)
-        elif st.op_kind == "FLASH_ATTN" and attn_fpu_flags[i] and st.out_to_xtiled and i + 1 < len(steps):
-            nxt_sp = placements[i + 1]
-            nxt_mg = nxt_sp.m_groups if (nxt_sp.shared_pack and nxt_sp.m_groups > 1) else 1
-            nxt_rows_g = (m_log + nxt_mg - 1) // nxt_mg
-            if (m_log <= 64 and nxt_mg == 1) or (nxt_sp.shared_pack and nxt_rows_g <= 64):
-                nxt_nt_g = align_up(nxt_rows_g, 8)
-                xt_out_b = nxt_mg * (n_pad // 16) * nxt_nt_g * 32
-                if xt_out_b <= 131072:
-                    step_out_to_xtiled[i] = True
-                    step_next_mg[i] = nxt_mg
-                    min_xt_bytes = max(min_xt_bytes, xt_out_b)
-                    min_cb_bytes = max(min_cb_bytes, xt_out_b)
 
-    # Static L1 allocation via Lifetime Interval Coloring + Knapsack Weight Pinning inside unified 1,272 KiB arena.
-    base_regions = build_base_persistent_regions(spec)
-    scratch = allocate_ssa_scratch(
-        spec=spec,
-        tensor_lifetimes=tensor_lifetimes,
-        max_k_padded=max_k_padded,
-        max_m_padded=max_m_padded,
-        max_strips_per_tile=max_strips_per_tile_global,
-        num_steps=len(steps),
-        fpu_dyn_bytes=fpu_dyn_bytes,
-        min_x_tiled_bytes=min_xt_bytes,
-        min_compact_bf16_bytes=min_cb_bytes,
-    )
-    # Compute minimum ping-pong buffer size (must hold at least one full strip slot + >=2 KiB SYS-1419).
-    max_slot_bytes = 2048
-    for i, st in enumerate(steps):
-        if st.op_kind == "LINEAR_FUSED":
-            _m, _mp, _k, k_pad, _n, _np, l_fmt, _fid, _ex = step_dims[i]
-            gu_mult = 2 if st.weight_param2 is not None else 1
-            slot_b = spec.strip_bytes(l_fmt, k_pad) * gu_mult
-            max_slot_bytes = max(max_slot_bytes, align_up(slot_b + 2048, 64))
-    min_dram_ping_bytes = max(16384, max_slot_bytes)
+        try:
+            scratch = allocate_ssa_scratch(
+                spec=spec,
+                tensor_lifetimes=tensor_lifetimes,
+                max_k_padded=max_k_padded,
+                max_m_padded=max_m_padded,
+                max_strips_per_tile=max_strips_per_tile_global,
+                num_steps=len(steps),
+                fpu_dyn_bytes=fpu_dyn_bytes,
+                min_x_tiled_bytes=min_xt_bytes,
+                min_compact_bf16_bytes=min_cb_bytes,
+                exact_x_tiled_bytes=exact_xt_bytes,
+            )
+            weight_allocs, weight_regions = plan_weights_and_handoff(
+                spec,
+                handoff_weight_reqs,
+                arena_start=scratch.scratch_end_addr,
+                active_tiles=active_tiles,
+                max_pin_bytes_per_tile=max_pin_bytes_per_tile,
+                min_dram_ping_bytes=min_dram_ping_bytes,
+            )
+        except MemoryError:
+            if attempt == 2:
+                raise
+            cur_weight_budget = 0
+            continue
 
-    weight_allocs, weight_regions = plan_weights_and_handoff(
-        spec,
-        handoff_weight_reqs,
-        arena_start=scratch.scratch_end_addr,
-        active_tiles=active_tiles,
-        max_pin_bytes_per_tile=max_pin_bytes_per_tile,
-        min_dram_ping_bytes=min_dram_ping_bytes,
-    )
+        spilled = any(not wa.l1_pinned for wa in weight_allocs)
+        if (
+            spilled
+            and max_pin_bytes_per_tile is None
+            and base_1d_weight_bytes <= l1_weight_budget
+            and attempt < 2
+        ):
+            true_avail = max(0, spec.l1_layout_defaults["trisc0_base"] - scratch.scratch_end_addr - handoff_est - 16 * 1024)
+            cur_weight_budget = min(true_avail, cur_weight_budget // 2) if attempt == 0 else base_1d_weight_bytes
+            continue
+        break
     ping_a_reg = next((r for r in weight_regions if r.name == "dram_ping_a"), None)
 
     layers: List[FusedLayerPlan] = []
@@ -1063,7 +1145,7 @@ def schedule_graph(
     total_epilogue_cyc = 0.0
     total_cyc = 0.0
 
-    # Track x_tiled cache mirror during cost estimation so Auto-Tuner accurately scores xt_hit!
+    # Mirror runtime x_tiled cache during cost estimation for accurate xt_hit scoring.
     sim_last_xt_tensor: Optional[str] = None
 
     for i, st in enumerate(steps):
@@ -1121,7 +1203,7 @@ def schedule_graph(
                         transfer_id=f"s{i}_dram_w_read",
                         step_idx=i,
                         direction="READ",
-                        noc_id=1,  # NCRISC asynchronous DRAM prefetch on NoC1!
+                        noc_id=1,  # NCRISC asynchronous DRAM prefetch on NoC1
                         src_space="DRAM",
                         dst_space="L1",
                         addr=ping_a_reg.addr if ping_a_reg is not None else scratch.x_tiled_addr,
@@ -1210,8 +1292,7 @@ def schedule_graph(
 
         total_cyc += step_cyc
 
-        # Multi-tile gather & broadcast barriers ONLY when output requires REPLICATED placement!
-        # HEIGHT_SHARDED outputs stay 100% tile-local with ZERO NoC traffic and ZERO cross-tile barriers!
+        # Emit gather/broadcast barriers only for REPLICATED outputs; HEIGHT_SHARDED stays tile-local.
         if active_tiles > 1 and sp.out_placement != "HEIGHT_SHARDED":
             out_bytes_l1 = align_up(m_log * n_log * 4, spec.memory.l1_align_bytes)
             noc_transfers.append(
@@ -1351,6 +1432,9 @@ def schedule_graph(
                 sfpu_dual_dst=st.sfpu_dual_dst,
                 shared_pack=sp.shared_pack,
                 next_m_groups=step_next_mg[i],
+                bias_in_k=st.bias_in_k,
+                extra_bias_params=list(st.extra_bias_params),
+                next_bias_in_k=st.next_bias_in_k,
             )
         )
 

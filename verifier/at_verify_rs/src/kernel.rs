@@ -550,3 +550,84 @@ pub mod kani_proofs {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_arc_scratch_clobber_for_non_firmware() {
+        let spec = TargetSpecCore::blackhole_p150();
+        let bad = Region { addr: 0, size: 64, life_start: 0, life_end: 0, persistent: false, is_firmware: false };
+        let ok = Region { addr: 0, size: 64, life_start: 0, life_end: 0, persistent: true, is_firmware: true };
+        assert!(!region_safe(&spec, &bad));
+        assert!(region_safe(&spec, &ok));
+    }
+
+    #[test]
+    fn rejects_l1_overlap_on_shared_lifetime() {
+        let spec = TargetSpecCore::blackhole_p150();
+        let a = Region { addr: 0x30000, size: 4096, life_start: 0, life_end: 2, persistent: false, is_firmware: false };
+        let b_overlap = Region { addr: 0x30800, size: 4096, life_start: 2, life_end: 4, persistent: false, is_firmware: false };
+        let b_disjoint_time = Region { addr: 0x30800, size: 4096, life_start: 3, life_end: 4, persistent: false, is_firmware: false };
+        assert!(!check_regions_safe(&spec, &[a, b_overlap]));
+        assert!(check_regions_safe(&spec, &[a, b_disjoint_time]));
+    }
+
+    #[test]
+    fn rejects_outstanding_only_read_and_small_dram_sys1419() {
+        let spec = TargetSpecCore::blackhole_p150();
+        let race = NocOp {
+            direction: NOC_DIR_READ, from_dram: true, size_bytes: 4096,
+            guard_kind: GUARD_OUTSTANDING_ID, linked_mcast: false, acked_mcast: true, bounded_wait: true, used_after: true,
+        };
+        let sys1419 = NocOp { size_bytes: 1024, guard_kind: GUARD_GLOBAL_LANDED, ..race };
+        let safe = NocOp { size_bytes: 4096, guard_kind: GUARD_GLOBAL_LANDED, ..race };
+        assert!(!noc_op_safe(&spec, &race));
+        assert!(!noc_op_safe(&spec, &sys1419));
+        assert!(noc_op_safe(&spec, &safe));
+    }
+
+    #[test]
+    fn rejects_linked_or_unacked_mcast() {
+        let spec = TargetSpecCore::blackhole_p150();
+        let linked = NocOp {
+            direction: NOC_DIR_MCAST, from_dram: false, size_bytes: 4096,
+            guard_kind: GUARD_WR_ACK, linked_mcast: true, acked_mcast: true, bounded_wait: true, used_after: true,
+        };
+        let unacked = NocOp { linked_mcast: false, acked_mcast: false, ..linked };
+        let safe = NocOp { linked_mcast: false, acked_mcast: true, ..linked };
+        assert!(!noc_op_safe(&spec, &linked));
+        assert!(!noc_op_safe(&spec, &unacked));
+        assert!(noc_op_safe(&spec, &safe));
+    }
+
+    #[test]
+    fn rejects_trisc_mismatch_and_uninvalidated_overlay() {
+        let spec = TargetSpecCore::blackhole_p150();
+        let mismatch = TriscStep { t0_trips: 4, t1_trips: 3, t2_trips: 4, single_cb_producer: true, bounded_wait: true };
+        let dual_cb = TriscStep { t0_trips: 4, t1_trips: 4, t2_trips: 4, single_cb_producer: false, bounded_wait: true };
+        let ok_trisc = TriscStep { t0_trips: 4, t1_trips: 4, t2_trips: 4, single_cb_producer: true, bounded_wait: true };
+        assert!(!trisc_step_safe(&spec, &mismatch));
+        assert!(!trisc_step_safe(&spec, &dual_cb));
+        assert!(trisc_step_safe(&spec, &ok_trisc));
+
+        assert!(!overlay_op_safe(&spec, &OverlayOp { slot_addr: 0x10000, size_bytes: 4096, icache_invalidated: false }));
+        assert!(overlay_op_safe(&spec, &OverlayOp { slot_addr: 0x10000, size_bytes: 4096, icache_invalidated: true }));
+    }
+
+    #[test]
+    fn enforces_monotonic_barriers_and_exact_shard_cover() {
+        assert!(check_barriers_monotonic(&[1, 2, 5, 9]));
+        assert!(!check_barriers_monotonic(&[0, 1]));
+        assert!(!check_barriers_monotonic(&[1, 3, 3]));
+        assert!(check_shards_cover_sorted(
+            8,
+            &[ShardSpan { strip_start: 0, strip_count: 4 }, ShardSpan { strip_start: 4, strip_count: 4 }]
+        ));
+        assert!(!check_shards_cover_sorted(
+            8,
+            &[ShardSpan { strip_start: 0, strip_count: 3 }, ShardSpan { strip_start: 4, strip_count: 4 }]
+        ));
+    }
+}

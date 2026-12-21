@@ -163,6 +163,9 @@
 #define AT_GATED_GEGLU         2u
 #define AT_GATED_MUL           3u
 #define AT_GATED_ADD           4u
+#define AT_GATED_RELU          5u
+#define AT_GATED_SILU          6u
+#define AT_GATED_GELU          7u
 
 struct AuturboConfig {
     uint32_t tile_idx;

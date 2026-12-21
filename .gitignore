@@ -14,4 +14,5 @@ __pycache__/
 *.tpcheck
 *.stackcheck
 .pytest_cache/
+generated/
 verifier/at_verify_rs/target/
