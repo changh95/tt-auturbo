@@ -114,6 +114,13 @@
 #define AT_TRISC_CMD_STRIP_MM  5u
 #define AT_TRISC_CMD_PACK_X    6u
 
+// NCRISC asynchronous DRAM prefetcher mailbox protocol (32 B at end of AT_NCRISC_ADDR).
+#define AT_NCRISC_MAILBOX_ADDR (AT_NCRISC_ADDR + AT_NCRISC_BYTES - 32u)
+#define AT_NCRISC_ALIVE        0xA11CE800u
+#define AT_NCRISC_CMD_PING     1u
+#define AT_NCRISC_CMD_PARK     2u
+#define AT_NCRISC_CMD_DRAM_READ 3u
+
 #define AT_SEM_EMPTY           (1u << 0)
 #define AT_SEM_FILLED          (1u << 1)
 

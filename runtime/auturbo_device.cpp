@@ -617,7 +617,8 @@ void Device::print_first_failures() {
 void Device::boot(const uint8_t *brisc_img, size_t brisc_sz,
                   const uint8_t *t0_img, size_t t0_sz,
                   const uint8_t *t1_img, size_t t1_sz,
-                  const uint8_t *t2_img, size_t t2_sz) {
+                  const uint8_t *t2_img, size_t t2_sz,
+                  const uint8_t *ncrisc_img, size_t ncrisc_sz) {
     Impl &d = *impl_;
     const size_t ntiles = coords_.size();
     std::vector<uint32_t> zero_ctrl((AT_SHARED_ADDR - AT_CMD_ADDR) / 4u, 0u);
@@ -626,19 +627,23 @@ void Device::boot(const uint8_t *brisc_img, size_t brisc_sz,
 
     auto pad4 = [](const uint8_t *img, size_t sz) {
         std::vector<uint8_t> v((sz + 3u) & ~size_t(3u), 0u);
-        std::memcpy(v.data(), img, sz);
+        if (img && sz) std::memcpy(v.data(), img, sz);
         return v;
     };
     const auto b_v = pad4(brisc_img, brisc_sz);
     const auto t0_v = pad4(t0_img, t0_sz);
     const auto t1_v = pad4(t1_img, t1_sz);
     const auto t2_v = pad4(t2_img, t2_sz);
+    const auto nc_v = pad4(ncrisc_img, ncrisc_sz);
 
     for (size_t t = 0; t < ntiles; ++t) {
         d.write_reg(coords_[t], soft_reset_addr, all_riscv_reset_bits);
         d.write_l1(t, 0u, b_v.data(), AT_L1_ARC_SCRATCH_ADDR);
         const uint32_t after = AT_L1_ARC_SCRATCH_ADDR + AT_L1_ARC_SCRATCH_SIZE;
         d.write_l1(t, after, b_v.data() + after, b_v.size() - after);
+        if (!nc_v.empty()) {
+            d.write_l1(t, AT_NCRISC_ADDR, nc_v.data(), nc_v.size());
+        }
         d.write_l1(t, AT_TRISC0_ADDR, t0_v.data(), t0_v.size());
         d.write_l1(t, AT_TRISC1_ADDR, t1_v.data(), t1_v.size());
         d.write_l1(t, AT_TRISC2_ADDR, t2_v.data(), t2_v.size());

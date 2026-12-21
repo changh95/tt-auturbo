@@ -717,6 +717,7 @@ def schedule_graph(
     fidelity: Optional[int] = None,
     max_tiles: Optional[int] = None,
     protect_last_layer_bf16: bool = True,
+    max_pin_bytes_per_tile: Optional[int] = None,
 ) -> ATSchedule:
     """Compile a general multi-branch SSA ATGraph into a Persistent Megakernel ATSchedule."""
     graph.validate()
@@ -851,6 +852,8 @@ def schedule_graph(
     )
     # Leave 64 KiB safety margin for strip_out growth + 64B per-layer alignment padding.
     l1_weight_budget = max(0, spec.l1_layout_defaults["trisc0_base"] - probe_scratch.scratch_end_addr - handoff_est - 64 * 1024)
+    if max_pin_bytes_per_tile is not None:
+        l1_weight_budget = min(l1_weight_budget, max_pin_bytes_per_tile)
 
     # Phase 2: Global DP Placement Optimization (WIDTH_SHARDED vs BLOCK_2D vs HEIGHT_SHARDED zero-NoC chains!).
     placements: List[StepPlacement] = solve_global_placements(
@@ -921,9 +924,25 @@ def schedule_graph(
         num_steps=len(steps),
         fpu_dyn_bytes=fpu_dyn_bytes,
     )
+    # Compute minimum ping-pong buffer size (must hold at least one full strip slot + >=2 KiB SYS-1419).
+    max_slot_bytes = 2048
+    for i, st in enumerate(steps):
+        if st.op_kind == "LINEAR_FUSED":
+            _m, _mp, _k, k_pad, _n, _np, l_fmt, _fid, _ex = step_dims[i]
+            gu_mult = 2 if st.weight_param2 is not None else 1
+            slot_b = spec.strip_bytes(l_fmt, k_pad) * gu_mult
+            max_slot_bytes = max(max_slot_bytes, align_up(slot_b + 2048, 64))
+    min_dram_ping_bytes = max(16384, max_slot_bytes)
+
     weight_allocs, weight_regions = plan_weights_and_handoff(
-        spec, handoff_weight_reqs, arena_start=scratch.scratch_end_addr
+        spec,
+        handoff_weight_reqs,
+        arena_start=scratch.scratch_end_addr,
+        active_tiles=active_tiles,
+        max_pin_bytes_per_tile=max_pin_bytes_per_tile,
+        min_dram_ping_bytes=min_dram_ping_bytes,
     )
+    ping_a_reg = next((r for r in weight_regions if r.name == "dram_ping_a"), None)
 
     layers: List[FusedLayerPlan] = []
     noc_transfers: List[NoCTransfer] = []
@@ -963,7 +982,7 @@ def schedule_graph(
             for tile_idx, s_start, s_cnt in per_step_shards[i]:
                 p_bytes = align_up(s_cnt * strip_b, spec.memory.l1_align_bytes) if (wa.l1_pinned and s_cnt > 0) else 0
                 d_bytes = (
-                    align_up(max(s_cnt * strip_b, spec.memory.dram_min_req_bytes), spec.memory.dram_align_bytes)
+                    align_up(max(s_cnt * strip_b + spec.memory.dram_min_req_bytes, spec.memory.dram_min_req_bytes), spec.memory.dram_align_bytes)
                     if (not wa.l1_pinned and s_cnt > 0)
                     else 0
                 )
@@ -976,8 +995,16 @@ def schedule_graph(
                         n_count=s_cnt * spec.compute.tile_dim,
                         pin_l1_addr=wa.pin_l1_addr if (wa.l1_pinned and s_cnt > 0) else 0,
                         pin_l1_bytes=p_bytes,
-                        dram_channel=wa.dram_channel,
-                        dram_offset=wa.dram_offset + tile_idx * d_bytes,
+                        dram_channel=(
+                            wa.dram_tile_channels[tile_idx]
+                            if (not wa.l1_pinned and wa.dram_tile_channels is not None)
+                            else wa.dram_channel
+                        ),
+                        dram_offset=(
+                            wa.dram_tile_offsets[tile_idx]
+                            if (not wa.l1_pinned and s_cnt > 0 and wa.dram_tile_offsets is not None)
+                            else (wa.dram_offset + tile_idx * wa.dram_bytes if (not wa.l1_pinned and s_cnt > 0) else 0)
+                        ),
                         dram_bytes=d_bytes,
                     )
                 )
@@ -989,10 +1016,10 @@ def schedule_graph(
                         transfer_id=f"s{i}_dram_w_read",
                         step_idx=i,
                         direction="READ",
-                        noc_id=spec.noc.read_noc,
+                        noc_id=1,  # NCRISC asynchronous DRAM prefetch on NoC1!
                         src_space="DRAM",
                         dst_space="L1",
-                        addr=scratch.x_tiled_addr,
+                        addr=ping_a_reg.addr if ping_a_reg is not None else scratch.x_tiled_addr,
                         size_bytes=max(wa.dram_bytes, spec.memory.dram_min_req_bytes),
                         guard_kind="GLOBAL_LANDED",
                         bounded_wait=True,
@@ -1201,7 +1228,7 @@ def schedule_graph(
                 concat_c1=st.concat_c1,
                 weight_param2=st.weight_param2,
                 norm_to_xtiled=st.norm_to_xtiled,
-                out_to_xtiled=st.out_to_xtiled,
+                out_to_xtiled=(st.out_to_xtiled and wa.l1_pinned),
                 extra_weight_params=list(st.extra_weight_params),
                 extra_output_tensors=list(st.extra_output_tensors),
                 extra_output_l1_addrs=extra_out_addrs,

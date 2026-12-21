@@ -35,7 +35,8 @@ class Device {
     void boot(const uint8_t *brisc_img, size_t brisc_sz,
               const uint8_t *t0_img, size_t t0_sz,
               const uint8_t *t1_img, size_t t1_sz,
-              const uint8_t *t2_img, size_t t2_sz);
+              const uint8_t *t2_img, size_t t2_sz,
+              const uint8_t *ncrisc_img = nullptr, size_t ncrisc_sz = 0);
     AuturboStatus ping(uint32_t token = 0x13572468u);
     AuturboStatus run_model(double timeout_s = 30.0);
     AuturboStatus run_model_io(uint32_t in_l1_addr, const void *in_buf, size_t in_bytes,

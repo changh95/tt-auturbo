@@ -209,6 +209,12 @@ def generate_schedule_header(
     fpu_dyn_reg = scratch_map.get("scratch_fpu_dyn")
     fpu_dyn_addr = fpu_dyn_reg.addr if fpu_dyn_reg is not None else 0
     fpu_dyn_bytes = fpu_dyn_reg.size if fpu_dyn_reg is not None else 0
+    ping_a_reg = scratch_map.get("dram_ping_a")
+    ping_b_reg = scratch_map.get("dram_ping_b")
+    dram_ping_a = ping_a_reg.addr if ping_a_reg is not None else 0
+    dram_ping_b = ping_b_reg.addr if ping_b_reg is not None else 0
+    dram_ping_bytes = ping_a_reg.size if ping_a_reg is not None else 0
+    dram_layers_list = [l for l in schedule.layers if l.op_kind == "LINEAR_FUSED" and not l.l1_pinned]
 
     in_region = scratch_map[f"ssa_{schedule.input_tensor}"]
     out_region = scratch_map[f"ssa_{schedule.output_tensor}"]
@@ -281,6 +287,7 @@ def generate_schedule_header(
         "    uint32_t src1_hs;",
         "    uint32_t res_hs;",
         "    uint32_t out_hs;",
+        "    uint32_t dram_row;",
         "};",
         "",
         "struct AtTileShard {",
@@ -289,8 +296,18 @@ def generate_schedule_header(
         "    uint32_t pin_l1_addr;",
         "};",
         "",
+        "struct AtDramShard {",
+        "    uint32_t dram_offset;",
+        "    uint32_t dram_bytes_and_ch;",
+        "};",
+        "",
         f"static constexpr uint32_t AT_MODEL_NUM_LAYERS = {len(schedule.layers)}u;",
         f"static constexpr uint32_t AT_MODEL_NUM_LINEAR_LAYERS = {max(1, sum(1 for l in schedule.layers if l.op_kind == 'LINEAR_FUSED'))}u;",
+        f"static constexpr uint32_t AT_MODEL_HAS_DRAM_LAYERS = {len(dram_layers_list)}u;",
+        f"static constexpr uint32_t AT_MODEL_NUM_DRAM_LAYERS = {max(1, len(dram_layers_list))}u;",
+        f"static constexpr uint32_t AT_MODEL_DRAM_PING_A = 0x{dram_ping_a:08x}u;",
+        f"static constexpr uint32_t AT_MODEL_DRAM_PING_B = 0x{dram_ping_b:08x}u;",
+        f"static constexpr uint32_t AT_MODEL_DRAM_PING_BYTES = {dram_ping_bytes}u;",
         f"static constexpr uint32_t AT_MODEL_ACTIVE_TILES = {schedule.active_tiles}u;",
         f"static constexpr uint32_t AT_MODEL_INPUT_L1_ADDR = 0x{in_region.addr:08x}u;",
         f"static constexpr uint32_t AT_MODEL_INPUT_BYTES = {in_elems * 4}u;",
@@ -309,6 +326,7 @@ def generate_schedule_header(
     ]
 
     linear_layers_list = []
+    dram_row_map = {lyr.step_idx: idx for idx, lyr in enumerate(dram_layers_list)}
     for lyr in schedule.layers:
         sb = spec.strip_bytes(lyr.weight_format, lyr.k_padded) if lyr.op_kind == "LINEAR_FUSED" else 0
         if lyr.op_kind == "LINEAR_FUSED":
@@ -357,7 +375,8 @@ def generate_schedule_header(
             f"{1 if lyr.in_placement == 'HEIGHT_SHARDED' else 0}u, "
             f"{1 if lyr.src1_placement == 'HEIGHT_SHARDED' else 0}u, "
             f"{1 if lyr.res_placement == 'HEIGHT_SHARDED' else 0}u, "
-            f"{1 if lyr.out_placement == 'HEIGHT_SHARDED' else 0}u}},"
+            f"{1 if lyr.out_placement == 'HEIGHT_SHARDED' else 0}u, "
+            f"{dram_row_map.get(lyr.step_idx, 0xFFFFFFFF)}u}},"
         )
     lines.append("};")
     lines.append("")
@@ -374,6 +393,23 @@ def generate_schedule_header(
         lines.append("    {")
         for _ in range(schedule.active_tiles):
             lines.append("        {0u, 0u, 0x00000000u},")
+        lines.append("    },")
+    lines.append("};")
+    lines.append("")
+    lines.append("static constexpr AtDramShard AT_MODEL_DRAM_SHARDS[AT_MODEL_NUM_DRAM_LAYERS][AT_MODEL_ACTIVE_TILES] = {")
+    if dram_layers_list:
+        for lyr in dram_layers_list:
+            lines.append("    {")
+            for sh in lyr.shards:
+                bc = ((sh.dram_channel & 0xF) << 28) | (sh.dram_bytes & 0x0FFFFFFF)
+                lines.append(
+                    f"        {{0x{sh.dram_offset:08x}u, 0x{bc:08x}u}},"
+                )
+            lines.append("    },")
+    else:
+        lines.append("    {")
+        for _ in range(schedule.active_tiles):
+            lines.append("        {0u, 0u},")
         lines.append("    },")
     lines.append("};")
     lines.append("")
@@ -423,8 +459,12 @@ constexpr uint8_t trisc1_image[] = {
 constexpr uint8_t trisc2_image[] = {
 #include "trisc2_auturbo.inc"
 };
+constexpr uint8_t ncrisc_image[] = {
+#include "ncrisc_auturbo.inc"
+};
 
 static_assert(sizeof(brisc_image) <= AT_FW_END, "brisc image exceeds AT_FW_END");
+static_assert(sizeof(ncrisc_image) <= AT_NCRISC_BYTES - 32u, "ncrisc image exceeds cap");
 static_assert(sizeof(trisc0_image) <= AT_TRISC0_BYTES - 32u, "trisc0 exceeds cap");
 static_assert(sizeof(trisc1_image) <= AT_TRISC1_BYTES - 32u, "trisc1 exceeds cap");
 static_assert(sizeof(trisc2_image) <= AT_TRISC2_BYTES - 32u, "trisc2 exceeds cap");
@@ -1058,7 +1098,8 @@ int main(int argc, char **argv) {
     dev.boot(brisc_image, sizeof(brisc_image),
              trisc0_image, sizeof(trisc0_image),
              trisc1_image, sizeof(trisc1_image),
-             trisc2_image, sizeof(trisc2_image));
+             trisc2_image, sizeof(trisc2_image),
+             ncrisc_image, sizeof(ncrisc_image));
 
     const AuturboStatus ping_st = dev.ping();
     std::printf("[Boot & Ping] OK | tiles_verified=%u trisc_mask=0x%x csr_7c0=0x%x\n",
@@ -1078,8 +1119,19 @@ int main(int argc, char **argv) {
             }
         }
         for (const auto &sh : lw.shards) {
-            if (sh.strip_count > 0u && sh.pin_l1_addr != 0u && !sh.bytes.empty()) {
-                dev.write_l1(sh.tile_idx, sh.pin_l1_addr, sh.bytes.data(), sh.bytes.size());
+            if (sh.strip_count > 0u && !sh.bytes.empty()) {
+                if (sh.pin_l1_addr != 0u) {
+                    dev.write_l1(sh.tile_idx, sh.pin_l1_addr, sh.bytes.data(), sh.bytes.size());
+                } else if (AT_MODEL_LAYERS[l].dram_row != 0xFFFFFFFFu) {
+                    if constexpr (AT_MODEL_HAS_DRAM_LAYERS > 0u) {
+                        const AtDramShard &ds = AT_MODEL_DRAM_SHARDS[AT_MODEL_LAYERS[l].dram_row][sh.tile_idx];
+                        const uint32_t d_ch = ds.dram_bytes_and_ch >> 28;
+                        const uint32_t d_bytes = ds.dram_bytes_and_ch & 0x0FFFFFFFu;
+                        std::vector<uint8_t> padded(d_bytes, 0u);
+                        std::memcpy(padded.data(), sh.bytes.data(), std::min(sh.bytes.size(), size_t(d_bytes)));
+                        dev.write_dram(d_ch, ds.dram_offset, padded.data(), d_bytes);
+                    }
+                }
             }
         }
     }
@@ -1240,7 +1292,7 @@ def emit_and_build_p150(
         cwd=out_dir,
     )
 
-    # Gate 0b: Blackhole Design (A) read-race audit
+    # Gate 0b: Blackhole Design (A) read-race audit on BOTH BRISC (NoC0) and NCRISC (NoC1)
     readcheck_out = _run(
         [
             "python3",
@@ -1251,6 +1303,16 @@ def emit_and_build_p150(
         cwd=out_dir,
     )
     (out_dir / "brisc_auturbo.readcheck").write_text(readcheck_out, encoding="utf-8")
+    nc_readcheck_out = _run(
+        [
+            "python3",
+            str(tools_dir / "check_reads.py"),
+            str(rt_dir / "ncrisc_auturbo.cpp"),
+            str(rt_dir / "read_sites_ncrisc.md"),
+        ],
+        cwd=out_dir,
+    )
+    (out_dir / "ncrisc_auturbo.readcheck").write_text(nc_readcheck_out, encoding="utf-8")
 
     sfpi_root = Path(os.environ.get("SFPI_PATH", spec.toolchain["sfpi_default_path"]))
     sfpi_gxx = str(sfpi_root / "compiler/bin/riscv-tt-elf-g++")
@@ -1301,6 +1363,28 @@ def emit_and_build_p150(
     _bin_to_inc(brisc_bin, out_dir / "brisc_auturbo.inc")
 
     lay = spec.l1_layout_defaults
+    ncrisc_elf = out_dir / "ncrisc_auturbo.elf"
+    _run(
+        [
+            sfpi_gxx, *sfpi_opts, "-Os", "-Wstack-usage=4096", "-fcallgraph-info=su",
+            "-nostdlib", f"-Wl,-T,{rt_dir / 'ncrisc.ld'}",
+            f"-Wl,--defsym=ncrisc_base=0x{lay['ncrisc_fw_base']:x}",
+            f"-Wl,--defsym=ncrisc_bytes=0x{lay['ncrisc_fw_bytes']:x}",
+            "-Wl,--no-warn-rwx-segments",
+            "-o", str(ncrisc_elf),
+            str(rt_dir / "ncrisc_entry.S"), str(rt_dir / "ncrisc_auturbo.cpp"),
+        ],
+        cwd=out_dir,
+    )
+    nc_dis = _run([sfpi_objdump, "-d", str(ncrisc_elf)], cwd=out_dir)
+    if banned_re.search(nc_dis):
+        raise RuntimeError(f"Gate 0 FAIL: banned FP instruction found in {ncrisc_elf.name}")
+    nc_ci = out_dir / "ncrisc_auturbo.elf-ncrisc_auturbo.ci"
+    _run(["python3", str(tools_dir / "check_stack.py"), str(nc_ci), "ncrisc_main", stack_limit], cwd=out_dir)
+    ncrisc_bin = out_dir / "ncrisc_auturbo.bin"
+    _run([sfpi_objcopy, "-O", "binary", str(ncrisc_elf), str(ncrisc_bin)], cwd=out_dir)
+    _bin_to_inc(ncrisc_bin, out_dir / "ncrisc_auturbo.inc")
+
     trisc_specs = [
         (0, lay["trisc0_base"], lay["trisc0_bytes"]),
         (1, lay["trisc1_base"], lay["trisc1_bytes"]),
@@ -1348,9 +1432,9 @@ def emit_and_build_p150(
 
     print(
         f"[AT-Emit + Gate 0 PASS] target={spec.target_id} model={schedule.model_name}\n"
-        f"  firmware: brisc={brisc_bin.stat().st_size}B "
+        f"  firmware: brisc={brisc_bin.stat().st_size}B ncrisc={ncrisc_bin.stat().st_size}B "
         f"trisc0={trisc_bins[0].stat().st_size}B trisc1={trisc_bins[1].stat().st_size}B trisc2={trisc_bins[2].stat().st_size}B\n"
-        f"  gates:    sfpu=0 hazards | check_reads=0 unguarded | check_tp=OK | {stack_out.strip()} | banned_fp=0\n"
+        f"  gates:    sfpu=0 hazards | check_reads=0 unguarded (BRISC+NCRISC) | check_tp=OK | {stack_out.strip()} | banned_fp=0\n"
         f"  weights:  {ttimg_path.name} ({ttimg_path.stat().st_size} B, sha256={sha_hex[:16]}...)\n"
         f"  binary:   {host_bin}"
     )

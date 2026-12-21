@@ -50,6 +50,8 @@ class WeightAllocation:
     dram_channel: int
     dram_offset: int
     dram_bytes: int
+    dram_tile_channels: Optional[List[int]] = None
+    dram_tile_offsets: Optional[List[int]] = None
 
 
 def build_base_persistent_regions(spec: TargetSpec) -> List[L1Region]:
@@ -177,8 +179,12 @@ def plan_weights_and_handoff(
     spec: TargetSpec,
     step_reqs: List[Tuple[int, int, int, int, int]],
     arena_start: Optional[int] = None,
+    active_tiles: int = 1,
+    max_pin_bytes_per_tile: Optional[int] = None,
+    min_dram_ping_bytes: int = 16384,
 ) -> Tuple[List[WeightAllocation], List[L1Region]]:
-    """Persistent L1 placement for biases, RoPE aux tables, and Knapsack-pinned weights.
+    """Persistent L1 placement for biases, RoPE aux tables, Knapsack-pinned weights,
+    and Phase 4 Ping-Pong L1 Double-Buffers (`dram_ping_a`, `dram_ping_b`) when any layer spills to DRAM.
 
     Packs seamlessly above `arena_start` inside the unified [scratch_base .. trisc0_base) L1 arena.
     """
@@ -217,8 +223,31 @@ def plan_weights_and_handoff(
         else:
             aux_addrs[step_idx] = (0, 0)
 
-    pin_cursor = align_up(cursor, align)
-    pin_limit = arena_limit
+    pin_start = align_up(cursor, align)
+    total_w_l1 = sum(align_up(max(w_b, align), align) for _, w_b, _, _, _ in step_reqs if w_b > 0)
+    avail_for_pin = arena_limit - pin_start
+    if max_pin_bytes_per_tile is not None:
+        avail_for_pin = min(avail_for_pin, max_pin_bytes_per_tile)
+
+    needs_dram = total_w_l1 > avail_for_pin
+    if needs_dram:
+        # Reserve pairwise-disjoint Ping-Pong L1 Double-Buffers at top of arena for NCRISC async DRAM prefetch!
+        ping_b = align_up(max(dram_min, min_dram_ping_bytes), align)
+        if pin_start + 2 * ping_b > arena_limit:
+            raise MemoryError(
+                f"Unified L1 arena cannot fit 2x{ping_b} B DRAM ping-pong buffers above 0x{pin_start:x}"
+            )
+        ping_b_addr = arena_limit - ping_b
+        ping_a_addr = ping_b_addr - ping_b
+        regions.append(L1Region("dram_ping_a", ping_a_addr, ping_b, -1, -1, "scratch", "NCRISC"))
+        regions.append(L1Region("dram_ping_b", ping_b_addr, ping_b, -1, -1, "scratch", "NCRISC"))
+        pin_limit = ping_a_addr
+        if max_pin_bytes_per_tile is not None:
+            pin_limit = min(pin_limit, pin_start + max_pin_bytes_per_tile)
+    else:
+        pin_limit = arena_limit
+
+    pin_cursor = pin_start
 
     # Sort weight-bearing steps by reuse benefit (higher reuse first, then smaller weight).
     priority_order = sorted(
@@ -250,14 +279,22 @@ def plan_weights_and_handoff(
                 dram_channel=step_idx % spec.memory.dram_channels, dram_offset=0, dram_bytes=0,
             )
         else:
-            ch = step_idx % spec.memory.dram_channels
-            d_off = align_up(dram_cursors[ch], dram_align)
-            d_sz = align_up(max(w_bytes, dram_min), dram_align)
-            dram_cursors[ch] = d_off + d_sz
+            # Stripe tiles across ALL 8 Blackhole GDDR6 DRAM channels for full 8-channel aggregate bandwidth!
+            d_sz = align_up(max(w_bytes + dram_min, dram_min), dram_align)
+            nt = max(1, active_tiles)
+            t_chs: List[int] = []
+            t_offs: List[int] = []
+            for t in range(nt):
+                ch_t = (step_idx + t) % spec.memory.dram_channels
+                off_t = align_up(dram_cursors[ch_t], dram_align)
+                dram_cursors[ch_t] = off_t + d_sz
+                t_chs.append(ch_t)
+                t_offs.append(off_t)
             alloc_by_idx[step_idx] = WeightAllocation(
                 layer_idx=step_idx, l1_pinned=False, pin_l1_addr=0, pin_l1_bytes=0,
                 bias_l1_addr=b_addr, bias_l1_bytes=b_sz, aux_l1_addr=a_addr, aux_l1_bytes=a_sz,
-                dram_channel=ch, dram_offset=d_off, dram_bytes=d_sz,
+                dram_channel=t_chs[0], dram_offset=t_offs[0], dram_bytes=d_sz,
+                dram_tile_channels=t_chs, dram_tile_offsets=t_offs,
             )
 
     ordered = [alloc_by_idx[idx] for idx, _, _, _, _ in step_reqs]

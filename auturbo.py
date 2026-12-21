@@ -39,6 +39,7 @@ def cmd_compile_graph(
     fidelity: int | None = None,
     max_tiles: int | None = None,
     verify_antt: bool = True,
+    max_pin_bytes_per_tile: int | None = None,
 ) -> dict:
     spec = get_target(target_id)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -50,6 +51,7 @@ def cmd_compile_graph(
         weight_format=weight_format,
         fidelity=fidelity,
         max_tiles=max_tiles,
+        max_pin_bytes_per_tile=max_pin_bytes_per_tile,
     )
     sched.save(out_dir / f"{graph.model_name}.atschedule.json")
 
