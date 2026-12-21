@@ -109,7 +109,7 @@ def _fuse_graph_into_layers(graph: ATGraph) -> List[_RawFusedGroup]:
             cons = consumers.get(out_tensor, [])
             if len(cons) == 1 and cons[0].op_type in ("GELU", "SiLU", "ReLU"):
                 act = cons[0]
-                activation = act.op_type
+                activation = act.op_type.upper()
                 source_ids.append(act.op_id)
                 consumed_ids.add(act.op_id)
                 out_tensor = act.outputs[0]

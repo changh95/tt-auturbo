@@ -188,7 +188,8 @@ struct AuturboStripDesc {
     uint32_t nt;
     uint32_t phases;
     uint32_t w_format;
-    uint32_t pad[7];
+    uint32_t sfpu_act;
+    uint32_t pad[6];
 };
 
 struct AuturboMmDiag {

@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -43,7 +44,7 @@ constexpr uint32_t pcie_coord = 19u | (24u << 6);
 constexpr uint32_t reg_window = 200u;
 static_assert(reg_window < 201u && reg_window >= AT_MAX_TILES, "TLB 201 reserved for KMD");
 
-constexpr uint64_t host_bytes = 1ull << 30;
+constexpr uint64_t host_bytes = 64ull << 10; // 64 KiB page-aligned DMA completion + output buffer
 constexpr uint64_t sim_host_physical = 0x900000000000ull;
 constexpr uint32_t sim_poll_clocks = 256u;
 
@@ -355,6 +356,23 @@ Device::Device(uint32_t id, const std::string &sim_path, uint32_t active_tiles)
             throw std::runtime_error("missing BAR mappings");
         }
         d.bus = std::move(bus);
+
+        // Pin 64 KiB page-aligned host RAM for zero-MMIO PCIe DMA completion & output writeback.
+        void *hp = mmap(nullptr, host_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+        if (hp != MAP_FAILED) {
+            std::memset(hp, 0, host_bytes);
+            tenstorrent_pin_pages pin{};
+            pin.in.output_size_bytes = sizeof(pin.out);
+            pin.in.virtual_address = uint64_t(uintptr_t(hp));
+            pin.in.size = host_bytes;
+            if (ioctl(d.fd, TENSTORRENT_IOCTL_PIN_PAGES, &pin) == 0 &&
+                pin.out.physical_address != 0u && pin.out.physical_address < (1ull << 58)) {
+                d.host = static_cast<uint8_t *>(hp);
+                d.host_physical = pin.out.physical_address;
+            } else {
+                munmap(hp, host_bytes);
+            }
+        }
     }
 
     // Dynamic Blackhole harvesting discovery via coordinate translation registers.
@@ -467,9 +485,10 @@ Device::Device(uint32_t id, const std::string &sim_path, uint32_t active_tiles)
             pc.dram_noc1[ch] = (17u + ch / 4u) | ((12u + 3u * (ch % 4u) + ep1) << 6);
         }
     }
-    std::fprintf(stderr, "[tt-auturbo] opened %s: %ux%u = %zu usable Tensix tiles (active=%u, harvest=0x%x)\n",
+    std::fprintf(stderr, "[tt-auturbo] opened %s: %ux%u = %zu usable Tensix tiles (active=%u, harvest=0x%x, host_dma=%s)\n",
                  sim_path.empty() ? ("/dev/tenstorrent/" + std::to_string(id_)).c_str() : sim_path.c_str(),
-                 grid_rows_, grid_cols_, ntiles, active_tiles_, harvested);
+                 grid_rows_, grid_cols_, ntiles, active_tiles_, harvested,
+                 d.host_physical ? "pinned" : "bar0-poll");
 }
 
 Device::~Device() {
@@ -488,6 +507,8 @@ Device::~Device() {
 }
 
 bool Device::simulated() const { return impl_->bus->simulated(); }
+
+bool Device::dma_enabled() const { return impl_->host != nullptr && impl_->host_physical != 0u; }
 
 void Device::write_l1(size_t tile, uint32_t addr, const void *data, size_t bytes) {
     impl_->write_l1(tile, addr, data, bytes);
@@ -653,6 +674,75 @@ AuturboStatus Device::run_model(double timeout_s) {
     AuturboCmd cmd{};
     cmd.op = AT_OP_RUN_MODEL;
     return run_cmd(cmd, timeout_s);
+}
+
+AuturboStatus Device::run_model_into(uint32_t out_l1_addr, void *out_buf, size_t out_bytes, double timeout_s) {
+    Impl &d = *impl_;
+    if (!dma_enabled() || out_bytes + 64u > host_bytes) {
+        AuturboStatus st = run_model(timeout_s);
+        if (out_buf && out_bytes) {
+            read_l1(0, out_l1_addr, out_buf, out_bytes);
+        }
+        return st;
+    }
+
+    AuturboCmd cmd{};
+    cmd.op = AT_OP_RUN_MODEL;
+    cmd.seq = ++cmd_seq_;
+
+    // Clear local host DMA completion word before issuing command (zero BAR0 reads while running!).
+    auto *host_st = reinterpret_cast<volatile AuturboStatus *>(d.host);
+    host_st->done_seq = 0u;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+
+    d.write_l1(0, AT_CMD_ADDR + 4u, reinterpret_cast<const uint8_t *>(&cmd) + 4u, sizeof(AuturboCmd) - 4u);
+    d.write_l1(0, AT_CMD_ADDR, &cmd.seq, 4u);
+
+    const double deadline = now_seconds() + timeout_s;
+    const uint64_t c0 = d.bus->clocks;
+    uint32_t poll_iter = 0u;
+    for (;;) {
+        if (host_st->done_seq == cmd.seq) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            AuturboStatus st{};
+            std::memcpy(&st, d.host, sizeof(AuturboStatus));
+            if (st.error_word) {
+                print_first_failures();
+                fail("run_model_into DMA status error");
+            }
+            if (out_buf && out_bytes) {
+                std::memcpy(out_buf, d.host + 64u, out_bytes);
+            }
+            return st;
+        }
+        if (d.bus->simulated()) {
+            d.bus->clock(sim_poll_clocks);
+            if ((++poll_iter & 63u) == 0u) {
+                const uint32_t err = d.read_l1_u32(0, AT_ERROR_ADDR);
+                if (err) {
+                    print_first_failures();
+                    fail("run_model_into sim error");
+                }
+                if (d.bus->clocks - c0 > sim_clock_budget()) {
+                    print_first_failures();
+                    fail("run_model_into sim timeout");
+                }
+            }
+        } else {
+            // Pure local CPU RAM poll; only check BAR0 error word every ~65K spins (~1 ms).
+            if ((++poll_iter & 0xFFFFu) == 0u) {
+                const uint32_t err = d.read_l1_u32(0, AT_ERROR_ADDR);
+                if (err) {
+                    print_first_failures();
+                    fail("run_model_into silicon error");
+                }
+                if (now_seconds() > deadline) {
+                    print_first_failures();
+                    fail("run_model_into silicon timeout");
+                }
+            }
+        }
+    }
 }
 
 void Device::park() {

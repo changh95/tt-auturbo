@@ -137,6 +137,15 @@ ONNX의 180+ 연산을 전부 직접 낮추지 않고, 프론트엔드 정규화
 | **축소 / 확률** | `ReduceSum`, `ReduceMax`, `Softmax`, `TopK` | Attention, Argmax, Anchor/Proposal 선택, MoE 라우팅 |
 | **구조 / 3D LiDAR** | `Reshape`, `Transpose`, `Concat`, `Slice`, `Pad`, `Gather`, `ScatterMax`, `ScatterMean` | PointPillars / CenterPoint / FRNet 필라 인코딩 및 BEV 스캐터 |
 
+#### 오프라인 컴파일러 핵심 원리: 4-패밀리 직교 기저(Orthogonal Basis)
+수많은 자율주행·로보틱스 모델마다 수작업 커널을 늘리는 대신, 모든 신경망 연산을 **Blackhole 하드웨어의 4개 직교 실행 패밀리**로 분해하여 오프라인 원클릭 컴파일이 수렴하도록 설계한다.
+1. **Family 1 — FPU Contraction Engine (수축 엔진)**: `Linear`, `MatMul`, `BatchMatMul`, `Conv1d`/`Conv2d`(Im2Col 하강), `Q@K^T`/`P@V`를 2종의 범용 타일 수축 스케줄(`STRIP_MM` for `M <= 64`, `2D-SUMMA GEMM` for `M > 64`)로 통일한다.
+2. **Family 2 — Programmable 32-Lane SFPU DAG Compiler (`emitter/sfpu_codegen.py`)**: 임의의 원소별 연산/활성화/에필로그 DAG(`GELU`, `SiLU`, `ReLU`, `HardSwish`, `LeakyReLU`, `Clamp`, `Scale`, `GeGLU`, `SwiGLU`, `Residual`)를 Blackhole 32-lane `.sfpu` 하드웨어 코드 + 비트 일치 호스트 프록시로 **자동 동시 합성**한다(새 활성화 함수에 수작업 커널 불필요).
+3. **Family 3 — Reduction / Norm / Attention Engine**: `LayerNorm`/`RMSNorm`/`GroupNorm`(`BatchNorm`은 FP32 폴딩으로 소멸), `ReduceSum`/`ReduceMax`/`Softmax`, 단일 매개변수화 `L1 FlashAttention`(BiDir/Causal/Cross/MQA/GQA).
+4. **Family 4 — Data Movement & 3D/BEV Sparse Primitives + Host Partitioning**: 레이아웃 변환(`Reshape`/`Transpose`/`Slice`/`Concat`/`Upsample`), 자율주행 특화 3종(`GridSample`, `ScatterMax`/`ScatterMean`, `TopK`). 진정한 동적 후처리(NMS 등)는 그래프 파티셔너가 Device Subgraph + Zero-Alloc Host C++ Epilogue 경계로 자동 분리한다.
+
+> **확장 규칙 (Model-Driven, Primitive-Scoped)**: 새 모델을 컨버팅하다 미지원 연산이 나오면 모델 전용 커널을 만들지 않고, ① 프론트엔드 대수적 폴딩/분해 가능 여부를 먼저 확인하고, ② 불가능할 때만 위 4개 패밀리 중 가장 작은 직교 프리미티브 1개를 추가한다. Autoware 13종 + VLA 대표 5~6개 모델을 관통하면 코어 프리미티브 ~20개의 90% 이상이 수렴한다.
+
 #### 프론트엔드 사전 폴딩 (성능 핵심, FP32 상태에서 수행)
 `tt-lab-pi05`에서 검증된 모델별 대수적 단순화를 일반 패스로 자동화한다.
 - **Norm-into-Linear 폴딩**: `LayerNorm`/`RMSNorm`의 `γ`, `β`를 후속 `W_qkv`/`W_fc1`/`W_gate`/`W_up` 가중치와 바이어스에 FP32로 선흡수한 뒤 양자화(런타임 곱셈·L1 트래픽 제거 및 양자화 오차 감소).
@@ -170,6 +179,16 @@ ONNX의 180+ 연산을 전부 직접 낮추지 않고, 프론트엔드 정규화
 #### C. 분석적 비용 모델 + 실측 피드백 루프
 - **1차 평가 (밀리초 단위)**: 각 후보 스케줄의 `max(Compute_cycles, DRAM_bytes / sustained_bw, NoC_hops_cycles)`를 합산한 Critical-Path 비용 모델로 수천 개 배치·샤딩·L1 핀닝 조합을 빠르게 스크리닝.
 - **2차 평가 (자동 캘리브레이션)**: 상위 K개 후보를 `ttsim --profile`로 실행해 스테이지별 사이클을 측정하고, 최종 후보는 p150 실리콘에서 `ab.py`(부트스트랩 신뢰구간 기반 페어드 타이밍)로 확정.
+
+#### D. 칩 없는 순수 SW 오프라인 Auto-Tuner & Auto-Quantizer (TensorRT식 빌드 루프)
+물리 Tenstorrent 카드가 없는 머신에서도 **순수 SW만으로** 정밀도 최적화·커널 퓨전·파이프라인 스케줄링·비트 일치 검증까지 완결한다.
+1. **Offline Auto-Quantizer (CPU Bit-Exact Proxy 기반)**: 캘리브레이션 샘플과 정확도 목표(예: `PCC >= 0.999`)를 입력받아, 레이어별 민감도 분석을 통해 민감 레이어는 `BF16/HiFi3`, 둔감 레이어는 `BFP8/HiFi2`·`BFP4/LoFi`로 혼합 정밀도를 자동 배정한다.
+2. **Offline Multi-Fidelity Auto-Tuner (수 분~수십 분 오프라인 탐색)**:
+   - 후보 공간(활성 타일 수, `STRIP_MM` vs `2D-SUMMA`, L1 가중치 핀닝 조합, 퓨전 경계, 혼합 정밀도) 생성
+   - → **`AT-Verify` 즉시 필터링** (불법 메모리/레이스/데드락 후보 밀리초 내 제거)
+   - → **실리콘-캘리브레이션 비용 모델** (칩별 마이크로벤치마크 상수 내장; 칩 없이도 p150 실리콘 지연 랭킹 예측)
+   - → **CPU Bit-Exact Proxy 정확도 게이트** (PCC/오차 미달 후보 탈락)
+   - → **`ttsim-race` 기능·레이스 0-bit-diff 검증** (물리 칩 없이 120타일·360 TRISC 전수 검증; 물리 칩이 있는 경우 선택적 `--refine-silicon`으로 미세 보정)
 
 ### 4.3 Stage 4: `AT-Verify` — Rattle + AnTT 형식 검증기
 

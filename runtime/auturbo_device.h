@@ -30,6 +30,7 @@ class Device {
     uint32_t grid_rows() const { return grid_rows_; }
     uint32_t grid_cols() const { return grid_cols_; }
     bool simulated() const;
+    bool dma_enabled() const;
 
     void boot(const uint8_t *brisc_img, size_t brisc_sz,
               const uint8_t *t0_img, size_t t0_sz,
@@ -37,6 +38,7 @@ class Device {
               const uint8_t *t2_img, size_t t2_sz);
     AuturboStatus ping(uint32_t token = 0x13572468u);
     AuturboStatus run_model(double timeout_s = 30.0);
+    AuturboStatus run_model_into(uint32_t out_l1_addr, void *out_buf, size_t out_bytes, double timeout_s = 30.0);
     void park();
 
     void write_l1(size_t tile, uint32_t addr, const void *data, size_t bytes);

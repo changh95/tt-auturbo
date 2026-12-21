@@ -258,6 +258,27 @@ static void noc_write_sync(uint32_t dst_coord, uint32_t dst_addr, uint32_t src_a
     AT_WAIT(noc_write_acks() - base >= expected, AT_FAM_MCAST, AT_SITE(0x06u), true);
 }
 
+static void noc_write_pcie_sync(uint32_t pcie_coord, uint64_t host_paddr, uint32_t src_addr, uint32_t size) {
+    const uint32_t base = noc_write_acks();
+    uint32_t expected = 0u;
+    for (uint32_t done = 0u; done < size; done += NOC_MAX_BULK) {
+        const uint32_t rest = size - done;
+        const uint32_t chunk = rest < NOC_MAX_BULK ? rest : NOC_MAX_BULK;
+        const uint64_t dst = host_paddr + done;
+        noc_wait_cmd_ready(NOC_WRITE_CMD_BUF);
+        noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_TARG_ADDR_LO), src_addr + done);
+        noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_LO), uint32_t(dst));
+        noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_MID), uint32_t(dst >> 32));
+        noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_HI), pcie_coord);
+        noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_PACKET_TAG), 0u);
+        noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_AT_LEN_BE), chunk);
+        noc_trigger(NOC_WRITE_CMD_BUF);
+        noc_wait_cmd_accepted(NOC_WRITE_CMD_BUF);
+        ++expected;
+    }
+    AT_WAIT(noc_write_acks() - base >= expected, AT_FAM_MCAST, AT_SITE(0x0Cu), true);
+}
+
 static void mcast_write(uint32_t dst, uint32_t src, uint32_t bytes) {
     const volatile AuturboConfig *c = at_cfg();
     const uint32_t rects = c->mcast_count;
@@ -668,29 +689,27 @@ extern "C" void *memset(void *dst, int c, unsigned int n) {
 
     // Compact BF16 staging buffer inside AT_SHARED_ADDR + 0x4000 (shared across layers).
     const uint32_t compact_bf16_addr = AT_SHARED_ADDR + 0x4000u;
-    float *norm_buf = (float *)(AT_SHARED_ADDR + 0x6000u);
 
     for (uint32_t l = 0u; l < AT_MODEL_NUM_LAYERS; ++l) {
         const uint32_t lt0 = wall_clock();
         const AtLayerDesc &lyr = AT_MODEL_LAYERS[l];
         const AtTileShard &sh = AT_MODEL_SHARDS[l][tile];
 
-        // Tile 0 performs affine-folded pre-norm + BF16 packing ONCE, then broadcasts compact BF16 (2 B/elem).
+        // Tile 0 performs fused 1-cycle-SRAM pre-norm + BF16 pack ONCE, then broadcasts compact BF16 (2 B/elem).
         if (!tile) {
             const float *in_f32 = (const float *)lyr.input_l1_addr;
             uint16_t *compact = (uint16_t *)compact_bf16_addr;
             for (uint32_t r = 0u; r < lyr.m_logical; ++r) {
                 const float *row_in = in_f32 + r * lyr.k_logical;
-                const float *row_src = row_in;
+                uint16_t *row_dst = compact + r * lyr.k_logical;
                 if (lyr.pre_norm == AT_NORM_LAYERNORM) {
-                    at_layernorm_folded(row_in, norm_buf, lyr.k_logical, lyr.norm_eps);
-                    row_src = norm_buf;
+                    at_layernorm_pack_bf16(row_in, row_dst, lyr.k_logical, lyr.norm_eps);
                 } else if (lyr.pre_norm == AT_NORM_RMSNORM) {
-                    at_rmsnorm_folded(row_in, norm_buf, lyr.k_logical, lyr.norm_eps);
-                    row_src = norm_buf;
-                }
-                for (uint32_t k = 0u; k < lyr.k_logical; ++k) {
-                    compact[r * lyr.k_logical + k] = at_pack_bf16(row_src[k]);
+                    at_rmsnorm_pack_bf16(row_in, row_dst, lyr.k_logical, lyr.norm_eps);
+                } else {
+                    for (uint32_t k = 0u; k < lyr.k_logical; ++k) {
+                        row_dst[k] = at_pack_bf16(row_in[k]);
+                    }
                 }
             }
             FENCE_L1();
@@ -724,7 +743,10 @@ extern "C" void *memset(void *dst, int c, unsigned int n) {
             }
             FENCE_L1();
 
-            // Execute hardware 3-TRISC Tensix FPU STRIP_MM over this tile's L1-pinned weight shard.
+            // When no bias precedes activation, fuse activation directly into TRISC1's 32-lane Hardware SFPU in DST!
+            const bool hw_sfpu_act = (lyr.bias_l1_addr == 0u) && (lyr.activation != AT_ACT_NONE);
+
+            // Execute hardware 3-TRISC Tensix FPU STRIP_MM (+ optional in-DST 32-lane SFPU activation).
             AuturboStripDesc sd{};
             sd.x_addr = AT_MODEL_X_TILED_ADDR;
             sd.w_base = sh.pin_l1_addr;
@@ -735,9 +757,10 @@ extern "C" void *memset(void *dst, int c, unsigned int n) {
             sd.nt = nt;
             sd.phases = lyr.fidelity;
             sd.w_format = lyr.weight_format;
+            sd.sfpu_act = hw_sfpu_act ? lyr.activation : AT_ACT_NONE;
             run_strip_local(sd);
 
-            // Fused epilogue: Bias + Activation (GELU/SiLU/ReLU) + Residual Add.
+            // Fused epilogue: Bias + Activation (when not already applied by Hardware SFPU) + Residual Add.
             const float *strip_out = (const float *)AT_MODEL_STRIP_OUT_ADDR;
             const float *bias_ptr = lyr.bias_l1_addr ? (const float *)lyr.bias_l1_addr : nullptr;
             const float *res_ptr = lyr.residual_l1_addr ? (const float *)lyr.residual_l1_addr : nullptr;
@@ -754,7 +777,9 @@ extern "C" void *memset(void *dst, int c, unsigned int n) {
                         if (bias_ptr) {
                             v = q4_add(v, bias_ptr[c_idx]);
                         }
-                        v = at_apply_activation(v, lyr.activation);
+                        if (!hw_sfpu_act) {
+                            v = at_apply_activation(v, lyr.activation);
+                        }
                         if (res_ptr) {
                             v = q4_add(v, res_ptr[r * lyr.n_logical + c_idx]);
                         }
@@ -900,6 +925,12 @@ extern "C" void brisc_main() {
             FENCE_L1();
             at_status()->done_seq = seq;
             FENCE_L1();
+            // Zero-MMIO host completion: DMA final output tensor + 64B AuturboStatus directly to pinned host RAM!
+            const uint64_t host_dma = (uint64_t(c->host_out_hi) << 32) | uint64_t(c->host_out_lo);
+            if (op == AT_OP_RUN_MODEL && host_dma != 0u) {
+                noc_write_pcie_sync(c->pcie_coord, host_dma + 64u, AT_MODEL_OUTPUT_L1_ADDR, AT_MODEL_OUTPUT_BYTES);
+                noc_write_pcie_sync(c->pcie_coord, host_dma, AT_STATUS_ADDR, sizeof(AuturboStatus));
+            }
         }
     }
 }

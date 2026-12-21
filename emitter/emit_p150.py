@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 import numpy as np
 
+from emitter.sfpu_codegen import default_sfpu_kernel_library
 from ir.at_schedule import ATSchedule
 from targets.target_spec import TargetSpec
 
@@ -228,7 +229,7 @@ def generate_schedule_header(schedule: ATSchedule, spec: TargetSpec) -> str:
             f"    {{{lyr.m_logical}u, {lyr.m_padded}u, {lyr.k_logical}u, {lyr.k_padded}u, "
             f"{lyr.n_logical}u, {lyr.n_padded}u, {sb}u, "
             f"{FMT_CODE[lyr.weight_format]}u, {lyr.fidelity}u, "
-            f"{NORM_CODE[lyr.pre_norm]}u, {lyr.norm_eps:.8e}f, {ACT_CODE[lyr.activation]}u, "
+            f"{NORM_CODE[lyr.pre_norm.upper()]}u, {lyr.norm_eps:.8e}f, {ACT_CODE[lyr.activation.upper()]}u, "
             f"0x{lyr.input_l1_addr:08x}u, 0x{lyr.output_l1_addr:08x}u, "
             f"0x{lyr.residual_l1_addr:08x}u, 0x{lyr.save_residual_l1_addr:08x}u, "
             f"0x{lyr.bias_l1_addr:08x}u}},"
@@ -263,6 +264,7 @@ def generate_host_runner_cpp(schedule: ATSchedule) -> str:
 #include "auturbo_device.h"
 #include "auturbo_math.h"
 #include "model_schedule_gen.h"
+#include "sfpu_host_proxy_gen.h"
 #include "third_party/tt_matvec.h"
 
 #include <bit>
@@ -477,14 +479,21 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
                             tt_mvmul_row_phase(a_face, b_row, ph, dst);
                         }}
                     }}
+                    const bool hw_sfpu_act = lw.bias.empty() && (lyr.activation != AT_ACT_NONE);
                     for (uint32_t i = 0u; i < 16u; ++i) {{
                         const uint32_t c_idx = (sh.strip_start + s) * 16u + i;
                         if (c_idx >= lyr.n_logical) continue;
                         float v = q4_float(dst[i]);
-                        if (!lw.bias.empty()) {{
-                            v = q4_add(v, lw.bias[c_idx]);
+                        if (hw_sfpu_act) {{
+                            if (lyr.activation == AT_ACT_GELU) v = at_sfpu_gelu_tanh_host_exact(v);
+                            else if (lyr.activation == AT_ACT_SILU) v = at_sfpu_silu_host_exact(v);
+                            else if (lyr.activation == AT_ACT_RELU) v = at_sfpu_relu_host_exact(v);
+                        }} else {{
+                            if (!lw.bias.empty()) {{
+                                v = q4_add(v, lw.bias[c_idx]);
+                            }}
+                            v = at_apply_activation(v, lyr.activation);
                         }}
-                        v = at_apply_activation(v, lyr.activation);
                         if (res_v) {{
                             v = q4_add(v, (*res_v)[r * lyr.n_logical + c_idx]);
                         }}
@@ -622,12 +631,10 @@ int main(int argc, char **argv) {{
         }}
     }}
 
-    // Upload input vector to root tile 0 and invoke ONE single end-to-end bare-metal command!
-    dev.write_l1(0, AT_MODEL_INPUT_L1_ADDR, input.data(), AT_MODEL_INPUT_BYTES);
-    const AuturboStatus st = dev.run_model(60.0);
-
+    // Upload input vector to root tile 0 and invoke ONE single end-to-end bare-metal command (with Host DMA)!
     std::vector<float> dev_out(AT_MODEL_OUTPUT_ELEMS, 0.0f);
-    dev.read_l1(0, AT_MODEL_OUTPUT_L1_ADDR, dev_out.data(), AT_MODEL_OUTPUT_BYTES);
+    dev.write_l1(0, AT_MODEL_INPUT_L1_ADDR, input.data(), AT_MODEL_INPUT_BYTES);
+    const AuturboStatus st = dev.run_model_into(AT_MODEL_OUTPUT_L1_ADDR, dev_out.data(), AT_MODEL_OUTPUT_BYTES, 60.0);
 
     const double us_at_135 = double(st.total_cycles) / 1350.0;
     std::printf("[Run] mode=%s layers=%u total_cycles=%u est_us@1.35GHz=%.2f us\\n",
@@ -682,7 +689,7 @@ int main(int argc, char **argv) {{
     if (bench_iters > 0u) {{
         // Warm up 5 runs, then measure wall-clock & device cycles over bench_iters inferences.
         for (uint32_t w = 0u; w < 5u; ++w) {{
-            (void)dev.run_model(30.0);
+            (void)dev.run_model_into(AT_MODEL_OUTPUT_L1_ADDR, dev_out.data(), AT_MODEL_OUTPUT_BYTES, 30.0);
         }}
         const auto wt0 = std::chrono::steady_clock::now();
         uint64_t sum_cyc = 0u;
@@ -690,8 +697,8 @@ int main(int argc, char **argv) {{
         uint32_t max_cyc = 0u;
         for (uint32_t it = 0u; it < bench_iters; ++it) {{
             dev.write_l1(0, AT_MODEL_INPUT_L1_ADDR, input.data(), AT_MODEL_INPUT_BYTES);
-            const AuturboStatus bst = dev.run_model(30.0);
-            dev.read_l1(0, AT_MODEL_OUTPUT_L1_ADDR, dev_out.data(), AT_MODEL_OUTPUT_BYTES);
+            const AuturboStatus bst =
+                dev.run_model_into(AT_MODEL_OUTPUT_L1_ADDR, dev_out.data(), AT_MODEL_OUTPUT_BYTES, 30.0);
             sum_cyc += bst.total_cycles;
             if (bst.total_cycles < min_cyc) min_cyc = bst.total_cycles;
             if (bst.total_cycles > max_cyc) max_cyc = bst.total_cycles;
@@ -752,10 +759,15 @@ def emit_and_build_p150(
     main_cpp = out_dir / "auturbo_main.cpp"
     main_cpp.write_text(generate_host_runner_cpp(schedule), encoding="utf-8")
 
-    # 3. Compile SFPU fragments + check Blackhole Vector Unit interlock hazards (Gate 0a)
+    # 3. Auto-generate Blackhole 32-lane SFPU kernels + bit-exact host SFPU proxy via sfpu_codegen
+    #    and compile through tools/sfpu.py (Gate 0a: 0 Blackhole Vector Unit interlock hazards).
+    sfpu_src_str, sfpu_host_h_str = default_sfpu_kernel_library()
+    sfpu_src = out_dir / "kernels_auturbo_gen.sfpu"
+    sfpu_src.write_text(sfpu_src_str, encoding="utf-8")
+    (out_dir / "sfpu_host_proxy_gen.h").write_text(sfpu_host_h_str, encoding="utf-8")
     sfpu_inc = out_dir / "kernels_auturbo_sfpu.inc"
     _run(
-        ["python3", str(tools_dir / "sfpu.py"), str(rt_dir / "kernels_auturbo.sfpu"), "-o", str(sfpu_inc)],
+        ["python3", str(tools_dir / "sfpu.py"), str(sfpu_src), "-o", str(sfpu_inc)],
         cwd=out_dir,
     )
 

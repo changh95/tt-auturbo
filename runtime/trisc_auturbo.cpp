@@ -191,7 +191,27 @@ static void run_strip_trisc1(const AuturboStripDesc &sd) {
                 tensix_instruction(TT_OP_MVMUL(last_j ? 3u : 2u, 0u, last_j ? 7u : 6u, d_last));
             }
         }
-        tensix_instruction(TT_OP_STALLWAIT(STALL_SYNC, WAIT_FPU));
+        if (sd.sfpu_act != AT_ACT_NONE) {
+            const uint32_t b4 = g8 << 1;
+            TTI_STALLWAIT(STALL_SFPU, WAIT_FPU);
+            TTI_SETC16(1u, 0u);
+            if (sd.sfpu_act == AT_ACT_GELU) {
+                for (uint32_t b = 0u; b < b4; ++b) {
+                    at_sfpu_gelu_tanh(d_off + 4u * b);
+                }
+            } else if (sd.sfpu_act == AT_ACT_SILU) {
+                for (uint32_t b = 0u; b < b4; ++b) {
+                    at_sfpu_silu(d_off + 4u * b);
+                }
+            } else if (sd.sfpu_act == AT_ACT_RELU) {
+                for (uint32_t b = 0u; b < b4; ++b) {
+                    at_sfpu_relu(d_off + 4u * b);
+                }
+            }
+            TTI_STALLWAIT(STALL_SYNC, WAIT_SFPU);
+        } else {
+            tensix_instruction(TT_OP_STALLWAIT(STALL_SYNC, WAIT_FPU));
+        }
         tensix_instruction(TT_OP_SEMPOST(AT_SEM_FILLED));
     }
     wait_tensix(WAIT_FPU | WAIT_SFPU);

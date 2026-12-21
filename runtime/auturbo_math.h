@@ -56,6 +56,77 @@ static inline float at_apply_activation(float x, uint32_t act_kind) {
     return x;
 }
 
+// Affine-folded LayerNorm fused with BF16 packing.
+// Copies input once into 1-cycle RISC-V local stack SRAM (for k <= 512) to avoid
+// repeated uncached L1 reads on Blackhole BRISC (CSR 0x7c0 bit 3 disables L1 dcache).
+static inline void at_layernorm_pack_bf16(const float *in, uint16_t *out_bf16, uint32_t k, float eps) {
+    if (k <= 512u) {
+        float local[512];
+        float sum = 0.0f;
+        for (uint32_t i = 0u; i < k; ++i) {
+            const float v = in[i];
+            local[i] = v;
+            sum = q4_add(sum, v);
+        }
+        const float inv_k = q4_recip(float(k));
+        const float mean = q4_mul(sum, inv_k);
+        float var_sum = 0.0f;
+        for (uint32_t i = 0u; i < k; ++i) {
+            const float d = q4_sub(local[i], mean);
+            local[i] = d;
+            var_sum = q4_fma(d, d, var_sum);
+        }
+        const float rstd = q4_rsqrt(q4_add(q4_mul(var_sum, inv_k), eps));
+        for (uint32_t i = 0u; i < k; ++i) {
+            out_bf16[i] = at_pack_bf16(q4_mul(local[i], rstd));
+        }
+        return;
+    }
+    float sum = 0.0f;
+    for (uint32_t i = 0u; i < k; ++i) {
+        sum = q4_add(sum, in[i]);
+    }
+    const float inv_k = q4_recip(float(k));
+    const float mean = q4_mul(sum, inv_k);
+    float var_sum = 0.0f;
+    for (uint32_t i = 0u; i < k; ++i) {
+        const float d = q4_sub(in[i], mean);
+        var_sum = q4_fma(d, d, var_sum);
+    }
+    const float rstd = q4_rsqrt(q4_add(q4_mul(var_sum, inv_k), eps));
+    for (uint32_t i = 0u; i < k; ++i) {
+        out_bf16[i] = at_pack_bf16(q4_mul(q4_sub(in[i], mean), rstd));
+    }
+}
+
+// Affine-folded RMSNorm fused with BF16 packing using 1-cycle local SRAM for k <= 512.
+static inline void at_rmsnorm_pack_bf16(const float *in, uint16_t *out_bf16, uint32_t k, float eps) {
+    if (k <= 512u) {
+        float local[512];
+        float sq_sum = 0.0f;
+        for (uint32_t i = 0u; i < k; ++i) {
+            const float v = in[i];
+            local[i] = v;
+            sq_sum = q4_fma(v, v, sq_sum);
+        }
+        const float inv_k = q4_recip(float(k));
+        const float rstd = q4_rsqrt(q4_add(q4_mul(sq_sum, inv_k), eps));
+        for (uint32_t i = 0u; i < k; ++i) {
+            out_bf16[i] = at_pack_bf16(q4_mul(local[i], rstd));
+        }
+        return;
+    }
+    float sq_sum = 0.0f;
+    for (uint32_t i = 0u; i < k; ++i) {
+        sq_sum = q4_fma(in[i], in[i], sq_sum);
+    }
+    const float inv_k = q4_recip(float(k));
+    const float rstd = q4_rsqrt(q4_add(q4_mul(sq_sum, inv_k), eps));
+    for (uint32_t i = 0u; i < k; ++i) {
+        out_bf16[i] = at_pack_bf16(q4_mul(in[i], rstd));
+    }
+}
+
 // Affine-folded LayerNorm: y_i = (x_i - mean) * rsqrt(var + eps). Zero fdiv/fsqrt.
 static inline void at_layernorm_folded(const float *in, float *out, uint32_t k, float eps) {
     float sum = 0.0f;
