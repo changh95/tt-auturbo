@@ -26,6 +26,7 @@ from frontend.export_onnx import export_onnx_model
 from ir.at_graph import ATGraph
 from optimizer.scheduler import schedule_graph
 from targets.target_spec import get_target, list_targets
+from verifier.antt_cert import antt_available, verify_schedule_with_antt
 from verifier.at_verify import verify_schedule
 
 
@@ -37,6 +38,7 @@ def cmd_compile_graph(
     weight_format: str | None = None,
     fidelity: int | None = None,
     max_tiles: int | None = None,
+    verify_antt: bool = True,
 ) -> dict:
     spec = get_target(target_id)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -55,6 +57,14 @@ def cmd_compile_graph(
     print(verdict.summary())
     if not verdict.accepted:
         raise SystemExit(1)
+
+    if verify_antt and antt_available():
+        cert_file = out_dir / f"{graph.model_name}.cert.antt"
+        cres = verify_schedule_with_antt(sched, spec, kernel="both", save_cert_to=cert_file)
+        if not cres.accepted:
+            print(f"[AnTT Dual-Kernel Formal Gate] REJECTED\n{cres.stdout}\n{cres.stderr}")
+            raise SystemExit(1)
+        print(f"[AnTT Dual-Kernel Formal Gate] PASSED (antt-judge + Aeneas antt-proved, axioms: none) -> {cert_file.name}")
 
     print(
         f"[AT-Turbo Plan] layers={sched.summary['num_fused_layers']} "

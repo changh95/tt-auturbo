@@ -1,0 +1,8 @@
+{
+  "name": "at_verify_spec",
+  "mounts": {
+    "std": "/tmp/rattle/antt/lib",
+    "native": "/tmp/rattle/antt/lib/native"
+  },
+  "native-extensions": ["nat"]
+}

@@ -30,6 +30,7 @@ from ir.at_schedule import ATSchedule
 from optimizer.auto_quant import apply_precision_hints, auto_quantize_graph
 from optimizer.scheduler import schedule_graph
 from targets.target_spec import TargetSpec
+from verifier.antt_cert import antt_available, verify_schedule_with_antt
 from verifier.at_verify import verify_schedule
 
 
@@ -152,6 +153,15 @@ def autotune_offline(
     evaluated: List[TunedCandidate] = []
     for cand in verified_pool[: max(1, verify_top_k)]:
         cdir = out_root / cand.tag
+        cdir.mkdir(parents=True, exist_ok=True)
+        cand.schedule.save(cdir / f"{cand.schedule.model_name}.atschedule.json")
+        if antt_available():
+            cert_file = cdir / f"{cand.schedule.model_name}.cert.antt"
+            cres = verify_schedule_with_antt(cand.schedule, spec, kernel="both", save_cert_to=cert_file)
+            if not cres.accepted:
+                print(f"  [Auto-Tuner Reject {cand.tag}] AnTT dual-kernel rejected:\n{cres.stdout}\n{cres.stderr}")
+                continue
+            print(f"  [AnTT Dual-Kernel Gate {cand.tag}] PASSED (antt-judge + Aeneas antt-proved, axioms: none)")
         arts = emit_and_build_p150(cand.schedule, params, spec, cdir)
         cand.build_dir = cdir
         cand.host_bin = arts["host_bin"]

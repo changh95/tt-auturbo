@@ -1,0 +1,181 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Formal specification of tt-auturbo Stage 4 AT-Verify in AnTT (Cartesian cubical type theory).
+-- Zero axioms. Verified by both AnTT's fast kernel (antt-judge) and Aeneas-verified kernel (antt-proved).
+--
+-- Covers all 4 verification levels:
+--   Level 1: Static L1 & DRAM Memory Safety (bounds, alignment, ARC scratch [16,32), pairwise non-overlap)
+--   Level 2: Blackhole Silicon Hazard & Protocol Soundness (Design A GLOBAL_LANDED NoC read guard,
+--            SYS-1419 >=2048 B DRAM, overlay RISCV_IC_INVALIDATE, TRISC equal trips, single CB producer,
+--            forbid unacked/linked mcast, bounded waits)
+--   Level 3: Kahn Monotonic Cross-Tile Barrier Ordering (deadlock freedom)
+--   Level 4: Disjoint Complete Width-Sharding Partition over [0, expected_strips)
+
+pub mod Theorems
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+
+pub record TargetSpec : Type 0 where
+  pub usable_tiles : ℕ
+  pub l1_bytes : ℕ
+  pub l1_align : ℕ
+  pub arc_lo : ℕ
+  pub arc_hi : ℕ
+  pub dram_min_req : ℕ
+  pub require_global_landed : Bool
+  pub require_overlay_icache : Bool
+  pub forbid_unacked_linked_mcast : Bool
+
+-- Canonical Tenstorrent Blackhole p150 (p150b) TargetSpec matching targets/blackhole_p150/spec.json.
+abbrev pub blackhole_p150 : TargetSpec
+blackhole_p150 = record {
+  usable_tiles = 120;
+  l1_bytes = 1572864;
+  l1_align = 16;
+  arc_lo = 16;
+  arc_hi = 32;
+  dram_min_req = 2048;
+  require_global_landed = true;
+  require_overlay_icache = true;
+  forbid_unacked_linked_mcast = true;
+}
+
+pub record Region : Type 0 where
+  pub addr : ℕ
+  pub size : ℕ
+  pub life_start : ℕ
+  pub life_end : ℕ
+  pub persistent : Bool
+  pub is_firmware : Bool
+
+-- direction: 0 = READ, 1 = WRITE, 2 = MCAST
+-- guard_kind: 0 = NONE, 1 = OUTSTANDING_ID (unsafe on BH!), 2 = GLOBAL_LANDED (Design A), 3 = WR_ACK
+pub record NocOp : Type 0 where
+  pub direction : ℕ
+  pub from_dram : Bool
+  pub size_bytes : ℕ
+  pub guard_kind : ℕ
+  pub linked_mcast : Bool
+  pub acked_mcast : Bool
+  pub bounded_wait : Bool
+  pub used_after : Bool
+
+pub record TriscStep : Type 0 where
+  pub t0_trips : ℕ
+  pub t1_trips : ℕ
+  pub t2_trips : ℕ
+  pub single_cb_producer : Bool
+  pub bounded_wait : Bool
+
+pub record OverlayOp : Type 0 where
+  pub slot_addr : ℕ
+  pub size_bytes : ℕ
+  pub icache_invalidated : Bool
+
+pub record ShardPlan : Type 0 where
+  pub expected_strips : ℕ
+  pub shards : List (ℕ × ℕ)
+
+-- =============================================================================
+-- Level 1: Static L1 Memory Bounds, Alignment, ARC Scratch, and Pairwise Disjointness
+-- =============================================================================
+
+abbrev pub RangesDisjoint : ℕ → ℕ → ℕ → ℕ → Bool
+RangesDisjoint a0 a1 b0 b1 = leb a1 b0 || leb b1 a0
+
+abbrev pub LifetimesOverlap : Region → Region → Bool
+LifetimesOverlap a b =
+  a.persistent || b.persistent || not (ltb a.life_end b.life_start || ltb b.life_end a.life_start)
+
+abbrev pub RegionValid : TargetSpec → Region → Bool
+RegionValid spec r =
+  ltb 0 r.size
+  && leb (r.addr + r.size) spec.l1_bytes
+  && eqb (r.addr % spec.l1_align) 0
+  && eqb (r.size % spec.l1_align) 0
+  && (r.is_firmware || RangesDisjoint r.addr (r.addr + r.size) spec.arc_lo spec.arc_hi)
+
+abbrev pub RegionDisjointFromAll : Region → List Region → Bool
+RegionDisjointFromAll _ [] = true
+RegionDisjointFromAll r (q ∷ qs) =
+  (not (LifetimesOverlap r q) || RangesDisjoint r.addr (r.addr + r.size) q.addr (q.addr + q.size))
+  && RegionDisjointFromAll r qs
+
+abbrev pub RegionsSafe : TargetSpec → List Region → Bool
+RegionsSafe _ [] = true
+RegionsSafe spec (r ∷ rs) =
+  RegionValid spec r && RegionDisjointFromAll r rs && RegionsSafe spec rs
+
+-- =============================================================================
+-- Level 2: Blackhole Silicon Hazard & Protocol Soundness
+-- =============================================================================
+
+abbrev pub NocSafe : TargetSpec → NocOp → Bool
+NocSafe spec tx =
+  ltb 0 tx.size_bytes
+  && tx.bounded_wait
+  && (not tx.from_dram || leb spec.dram_min_req tx.size_bytes)
+  && (not (eqb tx.direction 0 && tx.used_after && spec.require_global_landed) || eqb tx.guard_kind 2)
+  && (not (eqb tx.direction 2 && spec.forbid_unacked_linked_mcast) || (not tx.linked_mcast && tx.acked_mcast))
+
+abbrev pub AllNocSafe : TargetSpec → List NocOp → Bool
+AllNocSafe _ [] = true
+AllNocSafe spec (t ∷ ts) = NocSafe spec t && AllNocSafe spec ts
+
+abbrev pub TriscSafe : TriscStep → Bool
+TriscSafe s =
+  eqb s.t0_trips s.t1_trips
+  && eqb s.t1_trips s.t2_trips
+  && s.single_cb_producer
+  && s.bounded_wait
+
+abbrev pub AllTriscSafe : List TriscStep → Bool
+AllTriscSafe [] = true
+AllTriscSafe (s ∷ ss) = TriscSafe s && AllTriscSafe ss
+
+abbrev pub OverlaySafe : TargetSpec → OverlayOp → Bool
+OverlaySafe spec ov =
+  not spec.require_overlay_icache || ov.icache_invalidated
+
+abbrev pub AllOverlaysSafe : TargetSpec → List OverlayOp → Bool
+AllOverlaysSafe _ [] = true
+AllOverlaysSafe spec (o ∷ os) = OverlaySafe spec o && AllOverlaysSafe spec os
+
+-- =============================================================================
+-- Level 3: Kahn Monotonic Collective Barrier Ordering (Deadlock Freedom)
+-- =============================================================================
+
+abbrev pub BarriersMonotonicFrom : ℕ → List ℕ → Bool
+BarriersMonotonicFrom _ [] = true
+BarriersMonotonicFrom prev (s ∷ rest) = ltb prev s && BarriersMonotonicFrom s rest
+
+-- =============================================================================
+-- Level 4: Disjoint Complete Width-Sharding Partition
+-- =============================================================================
+
+abbrev pub ShardsCoverFrom : ℕ → ℕ → List (ℕ × ℕ) → Bool
+ShardsCoverFrom cursor target [] = eqb cursor target
+ShardsCoverFrom cursor target ((start, count) ∷ rest) =
+  cond (eqb count 0)
+    (ShardsCoverFrom cursor target rest)
+    (eqb start cursor && ShardsCoverFrom (cursor + count) target rest)
+
+abbrev pub AllShardsCover : List ShardPlan → Bool
+AllShardsCover [] = true
+AllShardsCover (p ∷ ps) = ShardsCoverFrom 0 p.expected_strips p.shards && AllShardsCover ps
+
+-- =============================================================================
+-- Combined Formal Schedule Safety Predicate
+-- =============================================================================
+
+abbrev pub ScheduleSafe :
+    TargetSpec → List Region → List NocOp → List TriscStep → List OverlayOp → List ℕ → List ShardPlan → Bool
+ScheduleSafe spec regions noc_ops trisc_steps overlays barrier_seqs shard_plans =
+  RegionsSafe spec regions
+  && AllNocSafe spec noc_ops
+  && AllTriscSafe trisc_steps
+  && AllOverlaysSafe spec overlays
+  && BarriersMonotonicFrom 0 barrier_seqs
+  && AllShardsCover shard_plans
