@@ -125,6 +125,19 @@ class FusedLayerPlan:
     bias_l1_bytes: int
     shards: List[TileShard]
     predicted_cycles: float
+    # General Persistent Megakernel orthogonal op fields (defaults preserve backward compatibility).
+    op_kind: str = "LINEAR_FUSED"       # LINEAR_FUSED | NORM | ROPE | FLASH_ATTN | GATED_ACT
+    src1_l1_addr: int = 0               # K (FLASH_ATTN) or up/rhs (GATED_ACT)
+    src2_l1_addr: int = 0               # V (FLASH_ATTN)
+    aux_l1_addr: int = 0                # precomputed RoPE (cos, sin) table in persistent handoff L1
+    aux_l1_bytes: int = 0
+    num_q_heads: int = 0
+    num_kv_heads: int = 0
+    head_dim: int = 0
+    causal: bool = False
+    attn_scale: float = 0.0
+    rope_theta: float = 10000.0
+    gated_mode: str = "NONE"            # NONE | SWIGLU | GEGLU | MUL | ADD
 
 
 @dataclass

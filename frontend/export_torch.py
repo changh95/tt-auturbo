@@ -1,21 +1,47 @@
 # SPDX-License-Identifier: Apache-2.0
 """Stage 1: PyTorch (torch.export) -> static batch=1 AT-Graph exporter.
 
-Exports a PyTorch nn.Module with a concrete batch=1 example input via
-`torch.export.export`, normalizes ATen operators into AT-Graph primitives,
-applies FP32 pre-quantization algebraic folding, and numerically verifies the
-folded AT-Graph against eager PyTorch FP32.
+Supports general multi-branch SSA DAGs including:
+  - Linear, LayerNorm, RMSNorm, GELU, SiLU, ReLU, Add, Mul
+  - Multi-Head / GQA / MQA Scaled Dot-Product Attention (`F.scaled_dot_product_attention`)
+  - Split-half Rotary Position Embeddings (`at_rope` custom op or helper)
+  - Fused GeGLU / SwiGLU detection (`Mul(GELU(g), u)` / `Mul(SiLU(g), u)`)
+  - FP32 pre-quantization algebraic folding + numerical verification vs eager PyTorch
 """
 
 from __future__ import annotations
 
+from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
+import math
 import numpy as np
 import torch
 
 from ir.at_graph import ATGraph, OpNode, TensorDesc
 from frontend.fold_fp32 import eval_at_graph_fp32, fold_norm_into_linear
+
+
+@torch.library.custom_op("tt_auturbo::rope", mutates_args=())
+def tt_auturbo_rope(x: torch.Tensor, num_heads: int, head_dim: int, theta: float = 10000.0) -> torch.Tensor:
+    """Split-half Rotary Position Embedding on flat [1, S, num_heads * head_dim] tensor."""
+    orig_shape = x.shape
+    seq = x.shape[-2]
+    xr = x.reshape(seq, num_heads, head_dim)
+    half = head_dim // 2
+    pos = torch.arange(seq, device=x.device, dtype=torch.float32)[:, None]
+    inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, device=x.device, dtype=torch.float32) / head_dim))
+    ang = pos * inv_freq[None, :]
+    c = torch.cos(ang)[:, None, :]
+    s = torch.sin(ang)[:, None, :]
+    x1, x2 = xr[:, :, :half], xr[:, :, half:]
+    y = torch.cat([x1 * c - x2 * s, x2 * c + x1 * s], dim=-1)
+    return y.reshape(orig_shape).to(x.dtype)
+
+
+@tt_auturbo_rope.register_fake
+def _tt_auturbo_rope_fake(x: torch.Tensor, num_heads: int, head_dim: int, theta: float = 10000.0) -> torch.Tensor:
+    return torch.empty_like(x)
 
 
 def _tensor_shape(node: torch.fx.Node) -> List[int]:
@@ -25,6 +51,62 @@ def _tensor_shape(node: torch.fx.Node) -> List[int]:
     if isinstance(val, (tuple, list)):
         val = val[0]
     return [int(d) for d in val.shape]
+
+
+def _canonicalize_gated_activations(graph: ATGraph) -> ATGraph:
+    """Fuse Mul(GELU(g), u) -> GeGLU(g, u) and Mul(SiLU(g), u) -> SwiGLU(g, u)."""
+    prod_of: Dict[str, OpNode] = {n.outputs[0]: n for n in graph.nodes}
+    consumers: Dict[str, List[OpNode]] = defaultdict(list)
+    for n in graph.nodes:
+        for inp in n.inputs:
+            consumers[inp].append(n)
+
+    skip_ids = set()
+    new_nodes: List[OpNode] = []
+    for n in graph.nodes:
+        if n.op_id in skip_ids:
+            continue
+        if n.op_type == "Mul":
+            a_name, b_name = n.inputs[0], n.inputs[1]
+            pa = prod_of.get(a_name)
+            pb = prod_of.get(b_name)
+            fused = None
+            if pa is not None and pa.op_type in ("GELU", "SiLU") and len(consumers[a_name]) == 1:
+                fused = ("GeGLU" if pa.op_type == "GELU" else "SwiGLU", pa, pa.inputs[0], b_name)
+            elif pb is not None and pb.op_type in ("GELU", "SiLU") and len(consumers[b_name]) == 1:
+                fused = ("GeGLU" if pb.op_type == "GELU" else "SwiGLU", pb, pb.inputs[0], a_name)
+            if fused is not None:
+                ftype, act_node, gate_in, up_in = fused
+                # Remove already-appended act_node if it came before Mul
+                new_nodes = [x for x in new_nodes if x.op_id != act_node.op_id]
+                skip_ids.add(act_node.op_id)
+                new_nodes.append(
+                    OpNode(
+                        op_id=n.op_id.replace("_mul", f"_{ftype.lower()}"),
+                        op_type=ftype,
+                        inputs=[gate_in, up_in],
+                        outputs=list(n.outputs),
+                    )
+                )
+                continue
+        new_nodes.append(n)
+
+    used_tensors = set(graph.inputs) | set(graph.outputs)
+    for n in new_nodes:
+        used_tensors.update(n.inputs)
+        used_tensors.update(n.outputs)
+    out = ATGraph(
+        model_name=graph.model_name,
+        batch_size=graph.batch_size,
+        inputs=list(graph.inputs),
+        outputs=list(graph.outputs),
+        tensors={k: v for k, v in graph.tensors.items() if k in used_tensors},
+        nodes=new_nodes,
+        folded_transforms=list(graph.folded_transforms),
+        metadata=dict(graph.metadata),
+    )
+    out.validate()
+    return out
 
 
 def export_pytorch_model(
@@ -47,7 +129,6 @@ def export_pytorch_model(
     state_dict = ep.state_dict
     sig = ep.graph_signature
 
-    # Map placeholder node name -> (kind, fqn)
     param_map: Dict[str, str] = {}
     for spec in sig.input_specs:
         if spec.kind.name in ("PARAMETER", "BUFFER", "CONSTANT_TENSOR"):
@@ -59,6 +140,8 @@ def export_pytorch_model(
     graph_inputs: List[str] = []
     graph_outputs: List[str] = []
     alias_map: Dict[str, str] = {}
+    # Track 4D [1, H, S, dh] view/transpose origins so SDPA reads flat [1, S, H*dh] directly!
+    head_view_origin: Dict[str, Tuple[str, int, int]] = {}  # fx_name -> (flat_tensor_name, H, dh)
     op_counter = 0
 
     def resolve(arg: Any) -> str:
@@ -84,12 +167,40 @@ def export_pytorch_model(
         elif fx_node.op == "call_function":
             target = fx_node.target
             tname = getattr(target, "__name__", str(target))
-            # Handle operator.getitem on multi-output ops like native_layer_norm
+
             if tname == "getitem":
                 src = fx_node.args[0]
-                idx = fx_node.args[1]
-                if idx == 0:
+                if fx_node.args[1] == 0:
                     alias_map[fx_node.name] = resolve(src)
+                continue
+
+            # Transparently track [1, S, H*dh] <-> [1, S, H, dh] <-> [1, H, S, dh] attention layout views.
+            if any(k in tname for k in ("view", "reshape", "contiguous")):
+                src_node = fx_node.args[0]
+                src_name = src_node.name if isinstance(src_node, torch.fx.Node) else str(src_node)
+                out_shape = _tensor_shape(fx_node)
+                if src_name in head_view_origin:
+                    flat_src, hh, dh = head_view_origin[src_name]
+                    if len(out_shape) == 3 and out_shape[-1] == hh * dh:
+                        alias_map[fx_node.name] = flat_src
+                    else:
+                        head_view_origin[fx_node.name] = (flat_src, hh, dh)
+                else:
+                    flat_src = resolve(src_node)
+                    if len(out_shape) == 4:
+                        # [1, S, H, dh]
+                        head_view_origin[fx_node.name] = (flat_src, out_shape[2], out_shape[3])
+                    else:
+                        alias_map[fx_node.name] = flat_src
+                continue
+
+            if "transpose" in tname or "permute" in tname:
+                src_node = fx_node.args[0]
+                src_name = src_node.name if isinstance(src_node, torch.fx.Node) else str(src_node)
+                if src_name in head_view_origin:
+                    head_view_origin[fx_node.name] = head_view_origin[src_name]
+                else:
+                    alias_map[fx_node.name] = resolve(src_node)
                 continue
 
             op_counter += 1
@@ -98,12 +209,10 @@ def export_pytorch_model(
 
             if "linear" in tname:
                 x_name = resolve(fx_node.args[0])
-                w_node = fx_node.args[1]
-                w_fqn = param_map[w_node.name]
+                w_fqn = param_map[fx_node.args[1].name]
                 p = {"weight": w_fqn}
                 if len(fx_node.args) > 2 and fx_node.args[2] is not None:
-                    b_fqn = param_map[fx_node.args[2].name]
-                    p["bias"] = b_fqn
+                    p["bias"] = param_map[fx_node.args[2].name]
                 tensors[out_name] = TensorDesc(name=out_name, shape=out_shape, dtype="FP32")
                 nodes.append(OpNode(
                     op_id=f"op_{op_counter:03d}_linear",
@@ -115,7 +224,6 @@ def export_pytorch_model(
 
             elif "layer_norm" in tname:
                 x_name = resolve(fx_node.args[0])
-                # aten.layer_norm(x, normalized_shape, weight, bias, eps) or native_layer_norm
                 w_node = fx_node.args[2] if len(fx_node.args) > 2 else None
                 b_node = fx_node.args[3] if len(fx_node.args) > 3 else None
                 eps = float(fx_node.args[4]) if len(fx_node.args) > 4 else 1e-5
@@ -151,56 +259,93 @@ def export_pytorch_model(
                     params=p,
                 ))
 
-            elif "gelu" in tname:
+            elif "tt_auturbo.rope" in str(target) or tname == "rope.default":
                 x_name = resolve(fx_node.args[0])
+                n_heads = int(fx_node.args[1])
+                head_dim = int(fx_node.args[2])
+                theta = float(fx_node.args[3]) if len(fx_node.args) > 3 else 10000.0
+                tensors[out_name] = TensorDesc(name=out_name, shape=out_shape, dtype="FP32")
+                nodes.append(OpNode(
+                    op_id=f"op_{op_counter:03d}_rope",
+                    op_type="RoPE",
+                    inputs=[x_name],
+                    outputs=[out_name],
+                    attrs={"num_heads": n_heads, "head_dim": head_dim, "theta": theta},
+                ))
+
+            elif "scaled_dot_product_attention" in tname:
+                q_node, k_node, v_node = fx_node.args[0], fx_node.args[1], fx_node.args[2]
+                q_flat, hq, dh = head_view_origin[q_node.name]
+                k_flat, hkv, dh_k = head_view_origin[k_node.name]
+                v_flat, hkv_v, dh_v = head_view_origin[v_node.name]
+                assert dh == dh_k == dh_v and hkv == hkv_v
+                is_causal = bool(fx_node.kwargs.get("is_causal", False))
+                if len(fx_node.args) > 5 and fx_node.args[5] is not None:
+                    is_causal = bool(fx_node.args[5])
+                scale = fx_node.kwargs.get("scale", None)
+                if scale is None:
+                    scale = 1.0 / math.sqrt(float(dh))
+                seq_len = out_shape[2]
+                flat_out_shape = [1, seq_len, hq * dh]
+                tensors[out_name] = TensorDesc(name=out_name, shape=flat_out_shape, dtype="FP32")
+                head_view_origin[out_name] = (out_name, hq, dh)
+                nodes.append(OpNode(
+                    op_id=f"op_{op_counter:03d}_sdpa",
+                    op_type="ScaledDotProductAttn",
+                    inputs=[q_flat, k_flat, v_flat],
+                    outputs=[out_name],
+                    attrs={
+                        "num_q_heads": hq,
+                        "num_kv_heads": hkv,
+                        "head_dim": dh,
+                        "causal": is_causal,
+                        "scale": float(scale),
+                    },
+                ))
+
+            elif "gelu" in tname:
                 tensors[out_name] = TensorDesc(name=out_name, shape=out_shape, dtype="FP32")
                 nodes.append(OpNode(
                     op_id=f"op_{op_counter:03d}_gelu",
                     op_type="GELU",
-                    inputs=[x_name],
+                    inputs=[resolve(fx_node.args[0])],
                     outputs=[out_name],
                     attrs={"approximate": fx_node.kwargs.get("approximate", "tanh")},
                 ))
 
             elif "silu" in tname:
-                x_name = resolve(fx_node.args[0])
                 tensors[out_name] = TensorDesc(name=out_name, shape=out_shape, dtype="FP32")
                 nodes.append(OpNode(
                     op_id=f"op_{op_counter:03d}_silu",
                     op_type="SiLU",
-                    inputs=[x_name],
+                    inputs=[resolve(fx_node.args[0])],
                     outputs=[out_name],
                 ))
 
             elif "relu" in tname:
-                x_name = resolve(fx_node.args[0])
                 tensors[out_name] = TensorDesc(name=out_name, shape=out_shape, dtype="FP32")
                 nodes.append(OpNode(
                     op_id=f"op_{op_counter:03d}_relu",
                     op_type="ReLU",
-                    inputs=[x_name],
+                    inputs=[resolve(fx_node.args[0])],
                     outputs=[out_name],
                 ))
 
             elif tname in ("add.Tensor", "add"):
-                a_name = resolve(fx_node.args[0])
-                b_name = resolve(fx_node.args[1])
                 tensors[out_name] = TensorDesc(name=out_name, shape=out_shape, dtype="FP32")
                 nodes.append(OpNode(
                     op_id=f"op_{op_counter:03d}_add",
                     op_type="Add",
-                    inputs=[a_name, b_name],
+                    inputs=[resolve(fx_node.args[0]), resolve(fx_node.args[1])],
                     outputs=[out_name],
                 ))
 
             elif tname in ("mul.Tensor", "mul"):
-                a_name = resolve(fx_node.args[0])
-                b_name = resolve(fx_node.args[1])
                 tensors[out_name] = TensorDesc(name=out_name, shape=out_shape, dtype="FP32")
                 nodes.append(OpNode(
                     op_id=f"op_{op_counter:03d}_mul",
                     op_type="Mul",
-                    inputs=[a_name, b_name],
+                    inputs=[resolve(fx_node.args[0]), resolve(fx_node.args[1])],
                     outputs=[out_name],
                 ))
 
@@ -226,11 +371,11 @@ def export_pytorch_model(
         metadata={"source": "torch.export"},
     )
     graph.validate()
+    graph = _canonicalize_gated_activations(graph)
 
     if apply_folding:
         graph, params = fold_norm_into_linear(graph, params)
 
-    # Gate 1a: Numerical equivalence check between PyTorch FP32 and folded AT-Graph FP32.
     inp_np = example_input.detach().cpu().numpy().astype(np.float32)
     got_map = eval_at_graph_fp32(graph, params, {graph.inputs[0]: inp_np})
     got = got_map[graph.outputs[0]]

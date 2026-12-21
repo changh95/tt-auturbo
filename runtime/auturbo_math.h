@@ -158,3 +158,91 @@ static inline void at_rmsnorm_folded(const float *in, float *out, uint32_t k, fl
         out[i] = q4_mul(in[i], rstd);
     }
 }
+
+// Split-half RoPE for one head `h` across positions [0..seq-1].
+// `cos_sin` layout: [seq][head_dim] where [0..half-1]=cos, [half..head_dim-1]=sin (precomputed FP32).
+static inline void at_rope_head(const float *in, float *out, uint32_t out_row_stride, uint32_t out_head_offset,
+                                const float *cos_sin, uint32_t seq, uint32_t n_heads, uint32_t head_dim, uint32_t h) {
+    const uint32_t half = head_dim >> 1;
+    const uint32_t in_stride = n_heads * head_dim;
+    for (uint32_t r = 0u; r < seq; ++r) {
+        const float *x = in + r * in_stride + h * head_dim;
+        float *y = out + r * out_row_stride + out_head_offset;
+        const float *c = cos_sin + r * head_dim;
+        const float *s = c + half;
+        for (uint32_t j = 0u; j < half; ++j) {
+            const float x1 = x[j];
+            const float x2 = x[j + half];
+            const float cj = c[j];
+            const float sj = s[j];
+            y[j] = q4_sub(q4_mul(x1, cj), q4_mul(x2, sj));
+            y[j + half] = q4_add(q4_mul(x2, cj), q4_mul(x1, sj));
+        }
+    }
+}
+
+// Online-Softmax Multi-Head / GQA / MQA FlashAttention for one query head `hq_idx`.
+// Uses O(head_dim) 1-cycle local SRAM (zero S x S score matrix), zero fdiv/fsqrt,
+// bit-exact across Blackhole BRISC and x86-64 host device proxy.
+static inline void at_flash_attn_head(const float *Q, const float *K, const float *V,
+                                      float *out, uint32_t out_row_stride, uint32_t out_head_offset,
+                                      uint32_t seq, uint32_t hq, uint32_t hkv, uint32_t dh,
+                                      uint32_t hq_idx, float scale, bool causal) {
+    const uint32_t q_stride = hq * dh;
+    const uint32_t kv_stride = hkv * dh;
+    const uint32_t rep = hq / hkv;
+    const uint32_t kvh = hq_idx / rep;
+    float acc[128];
+
+    for (uint32_t qi = 0u; qi < seq; ++qi) {
+        const float *q_row = Q + qi * q_stride + hq_idx * dh;
+        const uint32_t k_end = causal ? (qi + 1u) : seq;
+        float m = -1.0e30f;
+        float l = 0.0f;
+        for (uint32_t d = 0u; d < dh; ++d) {
+            acc[d] = 0.0f;
+        }
+        for (uint32_t ki = 0u; ki < k_end; ++ki) {
+            const float *k_row = K + ki * kv_stride + kvh * dh;
+            const float *v_row = V + ki * kv_stride + kvh * dh;
+            float dot = 0.0f;
+            for (uint32_t d = 0u; d < dh; ++d) {
+                dot = q4_fma(q_row[d], k_row[d], dot);
+            }
+            const float score = q4_mul(dot, scale);
+            const float m_new = (score > m) ? score : m;
+            const float alpha = (ki == 0u) ? 0.0f : q4_exp(q4_sub(m, m_new));
+            const float p = q4_exp(q4_sub(score, m_new));
+            l = q4_fma(l, alpha, p);
+            for (uint32_t d = 0u; d < dh; ++d) {
+                acc[d] = q4_fma(acc[d], alpha, q4_mul(p, v_row[d]));
+            }
+            m = m_new;
+        }
+        const float inv_l = q4_recip(l);
+        float *o_row = out + qi * out_row_stride + out_head_offset;
+        for (uint32_t d = 0u; d < dh; ++d) {
+            o_row[d] = q4_mul(acc[d], inv_l);
+        }
+    }
+}
+
+// Elementwise / Gated activation slice (`SwiGLU`, `GeGLU`, `Mul`, `Add`), bit-exact across BRISC & host.
+static inline void at_gated_act_slice(const float *a, const float *b, float *out,
+                                      uint32_t start, uint32_t count, uint32_t mode) {
+    for (uint32_t i = 0u; i < count; ++i) {
+        const float va = a[start + i];
+        const float vb = b[start + i];
+        float y = va;
+        if (mode == 1u) {        // AT_GATED_SWIGLU: silu(a) * b
+            y = q4_mul(q4_silu(va), vb);
+        } else if (mode == 2u) { // AT_GATED_GEGLU: gelu_tanh(a) * b
+            y = q4_mul(at_gelu_tanh(va), vb);
+        } else if (mode == 3u) { // AT_GATED_MUL: a * b
+            y = q4_mul(va, vb);
+        } else if (mode == 4u) { // AT_GATED_ADD: a + b
+            y = q4_add(va, vb);
+        }
+        out[i] = y;
+    }
+}

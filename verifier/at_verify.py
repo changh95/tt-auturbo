@@ -143,9 +143,16 @@ def verify_schedule(
                 fail(1, "LAYER_RESIDUAL_CLOBBER", f"Layer {lyr.name} residual overlaps output 0x{lyr.output_l1_addr:x}")
             if not (scratch_lo <= lyr.residual_l1_addr < scratch_hi):
                 fail(1, "LAYER_RESIDUAL_ADDR", f"Layer {lyr.name} residual_l1_addr outside scratch")
+        if lyr.src1_l1_addr != 0 and not (scratch_lo <= lyr.src1_l1_addr < scratch_hi):
+            fail(1, "LAYER_SRC1_ADDR", f"Layer {lyr.name} src1_l1_addr outside scratch")
+        if lyr.src2_l1_addr != 0 and not (scratch_lo <= lyr.src2_l1_addr < scratch_hi):
+            fail(1, "LAYER_SRC2_ADDR", f"Layer {lyr.name} src2_l1_addr outside scratch")
         if lyr.bias_l1_bytes > 0:
             if not (handoff_lo <= lyr.bias_l1_addr and lyr.bias_l1_addr + lyr.bias_l1_bytes <= handoff_hi):
                 fail(1, "LAYER_BIAS_ADDR", f"Layer {lyr.name} bias outside handoff L1 region")
+        if lyr.aux_l1_bytes > 0:
+            if not (handoff_lo <= lyr.aux_l1_addr and lyr.aux_l1_addr + lyr.aux_l1_bytes <= handoff_hi):
+                fail(1, "LAYER_AUX_ADDR", f"Layer {lyr.name} aux table outside handoff L1 region")
         for sh in lyr.shards:
             if lyr.l1_pinned and sh.strip_count > 0:
                 if not (pin_lo <= sh.pin_l1_addr and sh.pin_l1_addr + sh.pin_l1_bytes <= pin_hi):
@@ -312,6 +319,23 @@ def verify_schedule(
     k_mult = tile_d * spec.compute.k_tile_multiple
 
     for lyr in schedule.layers:
+        if lyr.op_kind == "ROPE":
+            if lyr.num_q_heads <= 0 or lyr.head_dim <= 0 or (lyr.head_dim % 2) != 0:
+                fail(4, "ROPE_INVALID_SHAPE", f"Layer {lyr.name} invalid RoPE heads/dim")
+            if lyr.aux_l1_bytes < lyr.m_logical * lyr.head_dim * 4:
+                fail(4, "ROPE_AUX_TOO_SMALL", f"Layer {lyr.name} RoPE table smaller than seq*head_dim*4")
+            continue
+        if lyr.op_kind == "FLASH_ATTN":
+            if lyr.num_q_heads <= 0 or lyr.num_kv_heads <= 0 or (lyr.num_q_heads % lyr.num_kv_heads) != 0:
+                fail(4, "ATTN_INVALID_GQA", f"Layer {lyr.name} invalid GQA heads hq={lyr.num_q_heads} hkv={lyr.num_kv_heads}")
+            if lyr.src1_l1_addr == 0 or lyr.src2_l1_addr == 0:
+                fail(4, "ATTN_MISSING_KV", f"Layer {lyr.name} FLASH_ATTN missing K/V L1 address")
+            continue
+        if lyr.op_kind in ("NORM", "GATED_ACT"):
+            if lyr.op_kind == "GATED_ACT" and lyr.src1_l1_addr == 0:
+                fail(4, "GATED_MISSING_SRC1", f"Layer {lyr.name} GATED_ACT missing src1")
+            continue
+
         if lyr.k_padded < lyr.k_logical or lyr.k_padded % k_mult != 0:
             fail(
                 4,

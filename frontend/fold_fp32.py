@@ -188,6 +188,61 @@ def eval_at_graph_fp32(
             env[node.outputs[0]] = (env[node.inputs[0]] + env[node.inputs[1]]).astype(np.float32)
         elif op == "Mul":
             env[node.outputs[0]] = (env[node.inputs[0]] * env[node.inputs[1]]).astype(np.float32)
+        elif op == "GeGLU":
+            g = env[node.inputs[0]]
+            u = env[node.inputs[1]]
+            c = np.sqrt(2.0 / np.pi).astype(np.float32)
+            act = 0.5 * g * (1.0 + np.tanh(c * (g + 0.044715 * (g ** 3))))
+            env[node.outputs[0]] = (act * u).astype(np.float32)
+        elif op == "SwiGLU":
+            g = env[node.inputs[0]]
+            u = env[node.inputs[1]]
+            act = g / (1.0 + np.exp(-g))
+            env[node.outputs[0]] = (act * u).astype(np.float32)
+        elif op == "RoPE":
+            x = env[node.inputs[0]]
+            n_heads = int(node.attrs["num_heads"])
+            head_dim = int(node.attrs["head_dim"])
+            theta = float(node.attrs.get("theta", 10000.0))
+            orig_shape = x.shape
+            seq = x.shape[-2]
+            xr = x.reshape(seq, n_heads, head_dim)
+            half = head_dim // 2
+            pos = np.arange(seq, dtype=np.float32)[:, None]
+            inv_freq = 1.0 / (theta ** (np.arange(0, head_dim, 2, dtype=np.float32) / head_dim))
+            ang = pos * inv_freq[None, :]
+            c = np.cos(ang)[:, None, :]
+            s = np.sin(ang)[:, None, :]
+            x1, x2 = xr[:, :, :half], xr[:, :, half:]
+            y = np.concatenate([x1 * c - x2 * s, x2 * c + x1 * s], axis=-1)
+            env[node.outputs[0]] = y.reshape(orig_shape).astype(np.float32)
+        elif op == "ScaledDotProductAttn":
+            q = env[node.inputs[0]]
+            k = env[node.inputs[1]]
+            v = env[node.inputs[2]]
+            hq = int(node.attrs["num_q_heads"])
+            hkv = int(node.attrs["num_kv_heads"])
+            dh = int(node.attrs["head_dim"])
+            causal = bool(node.attrs.get("causal", False))
+            scale = float(node.attrs.get("scale", 1.0 / np.sqrt(dh)))
+            orig_shape = q.shape
+            seq = q.shape[-2]
+            qr = q.reshape(seq, hq, dh).transpose(1, 0, 2)
+            kr = k.reshape(seq, hkv, dh).transpose(1, 0, 2)
+            vr = v.reshape(seq, hkv, dh).transpose(1, 0, 2)
+            rep = hq // hkv
+            out = np.zeros_like(qr)
+            for h in range(hq):
+                kvh = h // rep
+                scores = (qr[h] @ kr[kvh].T) * scale
+                if causal:
+                    mask = np.triu(np.ones((seq, seq), dtype=bool), k=1)
+                    scores = np.where(mask, -1e9, scores)
+                scores = scores - scores.max(axis=-1, keepdims=True)
+                p = np.exp(scores)
+                p = p / p.sum(axis=-1, keepdims=True)
+                out[h] = p @ vr[kvh]
+            env[node.outputs[0]] = out.transpose(1, 0, 2).reshape(orig_shape).astype(np.float32)
         elif op == "Reshape":
             shape = tuple(node.attrs["shape"])
             env[node.outputs[0]] = env[node.inputs[0]].reshape(shape).astype(np.float32)

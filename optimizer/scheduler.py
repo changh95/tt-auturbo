@@ -1,18 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Stage 3: AT-Turbo Single-Chip Batch=1 Lowest-Latency Optimizer & Scheduler.
+"""Stage 3: AT-Turbo General Multi-Branch SSA DAG Persistent Megakernel Scheduler.
 
-Fuses AT-Graph ops into bare-metal tile execution plans:
-  [LayerNorm | RMSNorm (affine_folded)] -> Linear(+Bias) -> [GELU | SiLU | ReLU] -> [Residual Add]
-Distributes 16-row weight strips across active Tensix tiles, pins hot weights in
-L1 SRAM via l1_planner, inserts Blackhole Design (A) global-landed NoC read
-barriers, equal-trip 3-TRISC dispatches, and monotonic Kahn SyncBarriers, and
-produces an AT-Schedule ready for AT-Verify (Stage 4) and AT-Emit (Stage 5).
+Compiles arbitrary static batch=1 SSA DAGs across the 4 orthogonal hardware
+execution families into ONE Descriptor-Driven Persistent Megakernel schedule:
+  - LINEAR_FUSED: [Single-consumer Norm] -> 3-TRISC STRIP_MM -> [Bias] -> [SFPU/BRISC Act] -> [Residual Add]
+  - NORM:         Shared multi-consumer folded LayerNorm/RMSNorm (e.g. feeding Q/K/V or Gate/Up)
+  - ROPE:         Split-half Rotary Position Embeddings using precomputed L1 (cos, sin) tables
+  - FLASH_ATTN:   Head-sharded Online-Softmax Multi-Head / GQA / MQA Scaled Dot-Product Attention
+  - GATED_ACT:    SwiGLU, GeGLU, elementwise Mul, or general residual Add
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 from ir.at_graph import ATGraph, OpNode
@@ -26,30 +27,41 @@ from ir.at_schedule import (
 )
 from optimizer.l1_planner import (
     align_up,
+    allocate_ssa_scratch,
     build_base_persistent_regions,
-    plan_scratch_buffers,
-    plan_weights_and_biases,
+    plan_weights_and_handoff,
 )
 from targets.blackhole_p150.cost_model import estimate_linear_layer
 from targets.target_spec import TargetSpec
 
 
 @dataclass
-class _RawFusedGroup:
+class _RawStep:
+    op_kind: str  # LINEAR_FUSED | NORM | ROPE | FLASH_ATTN | GATED_ACT
     source_op_ids: List[str]
     input_tensor: str
     output_tensor: str
-    residual_tensor: Optional[str]
-    pre_norm: str
-    norm_eps: float
-    weight_param: str
-    bias_param: Optional[str]
-    activation: str
-    precision_hint: Optional[str]
+    src1_tensor: Optional[str] = None
+    src2_tensor: Optional[str] = None
+    residual_tensor: Optional[str] = None
+    pre_norm: str = "NONE"
+    norm_eps: float = 1e-5
+    weight_param: str = ""
+    bias_param: Optional[str] = None
+    activation: str = "NONE"
+    precision_hint: Optional[str] = None
+    fidelity_hint: Optional[int] = None
+    num_q_heads: int = 0
+    num_kv_heads: int = 0
+    head_dim: int = 0
+    causal: bool = False
+    attn_scale: float = 0.0
+    rope_theta: float = 10000.0
+    gated_mode: str = "NONE"
 
 
-def _fuse_graph_into_layers(graph: ATGraph) -> List[_RawFusedGroup]:
-    """Pattern-match [Norm] -> Linear -> [Act] -> [Residual Add] chains in SSA order."""
+def _lower_dag_to_steps(graph: ATGraph) -> List[_RawStep]:
+    """Fuse opportunistic Linear chains while preserving arbitrary DAG branches (QKV, Gate/Up, Residuals)."""
     consumers: Dict[str, List[OpNode]] = defaultdict(list)
     for n in graph.nodes:
         for inp in n.inputs:
@@ -57,99 +69,173 @@ def _fuse_graph_into_layers(graph: ATGraph) -> List[_RawFusedGroup]:
 
     graph_outputs = set(graph.outputs)
     consumed_ids = set()
-    groups: List[_RawFusedGroup] = []
+    steps: List[_RawStep] = []
 
-    idx = 0
-    nodes = graph.nodes
-    while idx < len(nodes):
-        n = nodes[idx]
+    for n in graph.nodes:
         if n.op_id in consumed_ids:
-            idx += 1
             continue
 
-        pre_norm = "NONE"
-        norm_eps = 1e-5
-        source_ids: List[str] = []
-        inp_tensor = n.inputs[0]
-        cur = n
-
-        # Optional pre-norm (LayerNorm / RMSNorm) folded directly into Linear's input prep.
-        if cur.op_type in ("LayerNorm", "RMSNorm"):
-            if not cur.attrs.get("affine_folded", False):
+        # 1. LayerNorm / RMSNorm: fuse into Linear if single-consumer Linear; else emit shared NORM step.
+        if n.op_type in ("LayerNorm", "RMSNorm"):
+            if not n.attrs.get("affine_folded", False):
                 raise ValueError(
-                    f"Norm node {cur.op_id} must be folded into downstream Linear before scheduling"
+                    f"Norm node {n.op_id} must be folded into downstream Linear before scheduling"
                 )
-            norm_out = cur.outputs[0]
+            norm_out = n.outputs[0]
             norm_cons = consumers.get(norm_out, [])
-            if len(norm_cons) != 1 or norm_cons[0].op_type != "Linear":
-                raise NotImplementedError(
-                    f"Only single-consumer Norm->Linear fusion is supported in v0.1 (node {cur.op_id})"
+            norm_kind = "LAYERNORM" if n.op_type == "LayerNorm" else "RMSNORM"
+            eps = float(n.attrs.get("eps", 1e-5))
+            if len(norm_cons) == 1 and norm_cons[0].op_type == "Linear" and norm_out not in graph_outputs:
+                lin = norm_cons[0]
+                consumed_ids.add(n.op_id)
+                consumed_ids.add(lin.op_id)
+                steps.append(_fuse_linear_tail(
+                    lin, n.inputs[0], [n.op_id, lin.op_id], norm_kind, eps, consumers, graph_outputs, consumed_ids
+                ))
+            else:
+                consumed_ids.add(n.op_id)
+                steps.append(
+                    _RawStep(
+                        op_kind="NORM",
+                        source_op_ids=[n.op_id],
+                        input_tensor=n.inputs[0],
+                        output_tensor=norm_out,
+                        pre_norm=norm_kind,
+                        norm_eps=eps,
+                    )
                 )
-            pre_norm = "LAYERNORM" if cur.op_type == "LayerNorm" else "RMSNORM"
-            norm_eps = float(cur.attrs.get("eps", 1e-5))
-            source_ids.append(cur.op_id)
-            consumed_ids.add(cur.op_id)
-            cur = norm_cons[0]
+            continue
 
-        if cur.op_type != "Linear":
-            raise NotImplementedError(
-                f"AT-Turbo v0.1 expects fused [Norm]->Linear->[Act]->[Add] chains; got {cur.op_type} ({cur.op_id})"
+        # 2. Standalone Linear (+ optional Act + optional Residual Add).
+        if n.op_type == "Linear":
+            consumed_ids.add(n.op_id)
+            steps.append(_fuse_linear_tail(
+                n, n.inputs[0], [n.op_id], "NONE", 1e-5, consumers, graph_outputs, consumed_ids
+            ))
+            continue
+
+        # 3. RoPE
+        if n.op_type == "RoPE":
+            consumed_ids.add(n.op_id)
+            steps.append(
+                _RawStep(
+                    op_kind="ROPE",
+                    source_op_ids=[n.op_id],
+                    input_tensor=n.inputs[0],
+                    output_tensor=n.outputs[0],
+                    num_q_heads=int(n.attrs["num_heads"]),
+                    head_dim=int(n.attrs["head_dim"]),
+                    rope_theta=float(n.attrs.get("theta", 10000.0)),
+                )
             )
+            continue
 
-        source_ids.append(cur.op_id)
-        consumed_ids.add(cur.op_id)
-        weight_param = cur.params["weight"]
-        bias_param = cur.params.get("bias")
-        precision_hint = cur.precision_hint
-        out_tensor = cur.outputs[0]
+        # 4. ScaledDotProductAttn (Head-sharded L1 FlashAttention)
+        if n.op_type == "ScaledDotProductAttn":
+            consumed_ids.add(n.op_id)
+            steps.append(
+                _RawStep(
+                    op_kind="FLASH_ATTN",
+                    source_op_ids=[n.op_id],
+                    input_tensor=n.inputs[0],
+                    src1_tensor=n.inputs[1],
+                    src2_tensor=n.inputs[2],
+                    output_tensor=n.outputs[0],
+                    num_q_heads=int(n.attrs["num_q_heads"]),
+                    num_kv_heads=int(n.attrs["num_kv_heads"]),
+                    head_dim=int(n.attrs["head_dim"]),
+                    causal=bool(n.attrs.get("causal", False)),
+                    attn_scale=float(n.attrs["scale"]),
+                )
+            )
+            continue
 
-        # Optional fused activation (GELU / SiLU / ReLU).
-        activation = "NONE"
-        if out_tensor not in graph_outputs:
-            cons = consumers.get(out_tensor, [])
-            if len(cons) == 1 and cons[0].op_type in ("GELU", "SiLU", "ReLU"):
-                act = cons[0]
-                activation = act.op_type.upper()
-                source_ids.append(act.op_id)
-                consumed_ids.add(act.op_id)
-                out_tensor = act.outputs[0]
+        # 5. Gated / Elementwise binary ops (SwiGLU, GeGLU, Mul, Add)
+        if n.op_type in ("SwiGLU", "GeGLU", "Mul", "Add"):
+            consumed_ids.add(n.op_id)
+            mode = n.op_type.upper()
+            steps.append(
+                _RawStep(
+                    op_kind="GATED_ACT",
+                    source_op_ids=[n.op_id],
+                    input_tensor=n.inputs[0],
+                    src1_tensor=n.inputs[1],
+                    output_tensor=n.outputs[0],
+                    gated_mode=mode,
+                )
+            )
+            continue
 
-        # Optional fused residual Add.
-        residual_tensor: Optional[str] = None
-        if out_tensor not in graph_outputs:
-            cons = consumers.get(out_tensor, [])
-            if len(cons) == 1 and cons[0].op_type == "Add":
-                add = cons[0]
-                other = add.inputs[1] if add.inputs[0] == out_tensor else add.inputs[0]
+        raise NotImplementedError(f"AT-Turbo DAG scheduler: unsupported op {n.op_type!r} ({n.op_id})")
+
+    return steps
+
+
+def _fuse_linear_tail(
+    lin: OpNode,
+    inp_tensor: str,
+    source_ids: List[str],
+    pre_norm: str,
+    norm_eps: float,
+    consumers: Dict[str, List[OpNode]],
+    graph_outputs: set,
+    consumed_ids: set,
+) -> _RawStep:
+    out_tensor = lin.outputs[0]
+    activation = "NONE"
+
+    # Fuse single-consumer activation (GELU / SiLU / ReLU).
+    if out_tensor not in graph_outputs:
+        cons = consumers.get(out_tensor, [])
+        if len(cons) == 1 and cons[0].op_type in ("GELU", "SiLU", "ReLU"):
+            act = cons[0]
+            activation = act.op_type.upper()
+            source_ids.append(act.op_id)
+            consumed_ids.add(act.op_id)
+            out_tensor = act.outputs[0]
+
+    # Fuse single-consumer residual Add only if the other operand is ALREADY produced earlier in SSA order.
+    residual_tensor: Optional[str] = None
+    if out_tensor not in graph_outputs:
+        cons = consumers.get(out_tensor, [])
+        if len(cons) == 1 and cons[0].op_type == "Add":
+            add = cons[0]
+            other = add.inputs[1] if add.inputs[0] == out_tensor else add.inputs[0]
+            # Fuse Add into Linear epilogue when `other` is already live before this Add (always true for residual skips).
+            if other != out_tensor:
                 residual_tensor = other
                 source_ids.append(add.op_id)
                 consumed_ids.add(add.op_id)
                 out_tensor = add.outputs[0]
 
-        groups.append(
-            _RawFusedGroup(
-                source_op_ids=source_ids,
-                input_tensor=inp_tensor,
-                output_tensor=out_tensor,
-                residual_tensor=residual_tensor,
-                pre_norm=pre_norm,
-                norm_eps=norm_eps,
-                weight_param=weight_param,
-                bias_param=bias_param,
-                activation=activation,
-                precision_hint=precision_hint,
-            )
-        )
-        idx += 1
-
-    return groups
+    return _RawStep(
+        op_kind="LINEAR_FUSED",
+        source_op_ids=source_ids,
+        input_tensor=inp_tensor,
+        output_tensor=out_tensor,
+        residual_tensor=residual_tensor,
+        pre_norm=pre_norm,
+        norm_eps=norm_eps,
+        weight_param=lin.params["weight"],
+        bias_param=lin.params.get("bias"),
+        activation=activation,
+        precision_hint=lin.precision_hint,
+        fidelity_hint=int(lin.attrs["fidelity_hint"]) if "fidelity_hint" in lin.attrs else None,
+    )
 
 
-def _choose_active_tiles(spec: TargetSpec, max_strips: int, max_tiles_override: Optional[int]) -> int:
+def _tensor_rows_cols(shape: List[int]) -> Tuple[int, int]:
+    m = 1
+    for d in shape[:-1]:
+        m *= d
+    return m, shape[-1]
+
+
+def _choose_active_tiles(spec: TargetSpec, max_parallelism: int, max_tiles_override: Optional[int]) -> int:
     cap = spec.grid.usable_tiles
     if max_tiles_override is not None:
         cap = min(cap, max(1, max_tiles_override))
-    return max(1, min(cap, max_strips))
+    return max(1, min(cap, max_parallelism))
 
 
 def schedule_graph(
@@ -160,97 +246,122 @@ def schedule_graph(
     max_tiles: Optional[int] = None,
     protect_last_layer_bf16: bool = True,
 ) -> ATSchedule:
-    """Compile an ATGraph into a target-specialized low-latency ATSchedule."""
+    """Compile a general multi-branch SSA ATGraph into a Persistent Megakernel ATSchedule."""
     graph.validate()
     wfmt_default = weight_format or spec.compute.default_weight_format
     fid_default = fidelity or spec.compute.default_fidelity
 
-    groups = _fuse_graph_into_layers(graph)
-    if not groups:
-        raise ValueError("Graph contains zero fused layers")
+    steps = _lower_dag_to_steps(graph)
+    if not steps:
+        raise ValueError("Graph contains zero schedulable steps")
 
-    # Compute logical/padded dimensions per layer.
-    layer_dims: List[Tuple[int, int, int, int, int, int, str, int]] = []
-    max_strips = 1
-    max_act_elems = 0
-    max_k_padded = 0
-    max_m_padded = 0
+    # Identify last LINEAR_FUSED index for optional BF16 output head protection.
+    last_linear_idx = max((i for i, st in enumerate(steps) if st.op_kind == "LINEAR_FUSED"), default=-1)
 
-    for i, g in enumerate(groups):
-        in_shape = graph.tensors[g.input_tensor].shape
-        out_shape = graph.tensors[g.output_tensor].shape
-        m_log = 1
-        for d in in_shape[:-1]:
-            m_log *= d
-        k_log = in_shape[-1]
-        n_log = out_shape[-1]
+    # First pass: compute dimensions and parallelism across all steps.
+    step_dims: List[Tuple[int, int, int, int, int, int, str, int]] = []
+    max_parallelism = 1
+    max_k_padded = spec.compute.tile_dim * spec.compute.k_tile_multiple
+    max_m_padded = spec.compute.min_m_group_rows
 
+    for i, st in enumerate(steps):
+        m_in, k_log = _tensor_rows_cols(graph.tensors[st.input_tensor].shape)
+        m_out, n_log = _tensor_rows_cols(graph.tensors[st.output_tensor].shape)
+        m_log = m_out
         m_pad = spec.pad_m(m_log)
         k_pad = spec.pad_k(k_log)
         n_pad = spec.pad_n(n_log)
 
-        # Protect the final output projection head in BF16 (high numerical fidelity for actions/control).
-        if g.precision_hint:
-            l_fmt = g.precision_hint
-        elif protect_last_layer_bf16 and i == len(groups) - 1:
-            l_fmt = "BF16"
+        if st.op_kind == "LINEAR_FUSED":
+            if st.precision_hint:
+                l_fmt = st.precision_hint
+            elif protect_last_layer_bf16 and i == last_linear_idx:
+                l_fmt = "BF16"
+            else:
+                l_fmt = wfmt_default
+            l_fid = st.fidelity_hint if st.fidelity_hint is not None else fid_default
+            max_parallelism = max(max_parallelism, n_pad // spec.compute.tile_dim)
+            max_k_padded = max(max_k_padded, k_pad)
+            max_m_padded = max(max_m_padded, m_pad)
         else:
-            l_fmt = wfmt_default
-        l_fid = fid_default
+            l_fmt = "BF16"
+            l_fid = 1
+            if st.op_kind in ("FLASH_ATTN", "ROPE"):
+                max_parallelism = max(max_parallelism, st.num_q_heads)
 
-        n_strips = n_pad // spec.compute.tile_dim
-        max_strips = max(max_strips, n_strips)
-        max_act_elems = max(max_act_elems, m_log * max(k_pad, n_pad))
-        max_k_padded = max(max_k_padded, k_pad)
-        max_m_padded = max(max_m_padded, m_pad)
-        layer_dims.append((m_log, m_pad, k_log, k_pad, n_log, n_pad, l_fmt, l_fid))
+        step_dims.append((m_log, m_pad, k_log, k_pad, n_log, n_pad, l_fmt, l_fid))
 
-    active_tiles = _choose_active_tiles(spec, max_strips, max_tiles)
+    active_tiles = _choose_active_tiles(spec, max_parallelism, max_tiles)
 
-    # Shard each layer's 16-row weight strips evenly across active_tiles.
-    per_layer_shards: List[List[Tuple[int, int, int]]] = []  # (tile_idx, strip_start, strip_count)
-    weight_reqs: List[Tuple[int, int, int, int]] = []
+    # Compute exact SSA tensor lifetimes [birth_step, last_use_step] across the DAG.
+    # Input tensor is born at step 0; each step's output is born at step `i`.
+    # Every tensor consumed at step `i` stays live through step `i` (so input != output address!).
+    birth: Dict[str, int] = {graph.inputs[0]: 0}
+    last_use: Dict[str, int] = {graph.inputs[0]: 0}
+    ordered_tensors: List[str] = [graph.inputs[0]]
+
+    for i, st in enumerate(steps):
+        for t in (st.input_tensor, st.src1_tensor, st.src2_tensor, st.residual_tensor):
+            if t is not None:
+                last_use[t] = max(last_use.get(t, 0), i)
+        out_t = st.output_tensor
+        birth[out_t] = i
+        last_use[out_t] = i
+        if out_t not in ordered_tensors:
+            ordered_tensors.append(out_t)
+    # Graph output remains live until the final step so host can read/DMA it safely.
+    last_use[graph.outputs[0]] = len(steps) - 1
+
+    tensor_lifetimes: List[Tuple[str, int, int, int]] = []
+    for tname in ordered_tensors:
+        td = graph.tensors[tname]
+        tensor_lifetimes.append((tname, td.numel() * 4, birth[tname], last_use[tname]))
+
+    # Compute per-step weight shards & handoff (bias / RoPE table) requirements.
+    per_step_shards: List[List[Tuple[int, int, int]]] = []
+    handoff_weight_reqs: List[Tuple[int, int, int, int, int]] = []
     max_strips_per_tile_global = 1
 
-    for i, g in enumerate(groups):
-        m_log, m_pad, k_log, k_pad, n_log, n_pad, l_fmt, l_fid = layer_dims[i]
-        n_strips = n_pad // spec.compute.tile_dim
-        strip_b = spec.strip_bytes(l_fmt, k_pad)
-        shards_raw: List[Tuple[int, int, int]] = []
-        base = n_strips // active_tiles
-        rem = n_strips % active_tiles
-        cursor_s = 0
-        max_s = 0
-        for t in range(active_tiles):
-            cnt = base + (1 if t < rem else 0)
-            shards_raw.append((t, cursor_s, cnt))
-            cursor_s += cnt
-            max_s = max(max_s, cnt)
-        max_strips_per_tile_global = max(max_strips_per_tile_global, max_s)
-        per_layer_shards.append(shards_raw)
-
-        bias_bytes = (n_pad * 4) if g.bias_param is not None else 0
+    for i, st in enumerate(steps):
+        m_log, m_pad, k_log, k_pad, n_log, n_pad, l_fmt, l_fid = step_dims[i]
         reuse_count = int(graph.metadata.get("reuse_steps", 1))
-        weight_reqs.append((i, max_s * strip_b, bias_bytes, reuse_count))
+        if st.op_kind == "LINEAR_FUSED":
+            n_strips = n_pad // spec.compute.tile_dim
+            strip_b = spec.strip_bytes(l_fmt, k_pad)
+            shards_raw: List[Tuple[int, int, int]] = []
+            base = n_strips // active_tiles
+            rem = n_strips % active_tiles
+            cursor_s = 0
+            max_s = 0
+            for t in range(active_tiles):
+                cnt = base + (1 if t < rem else 0)
+                shards_raw.append((t, cursor_s, cnt))
+                cursor_s += cnt
+                max_s = max(max_s, cnt)
+            max_strips_per_tile_global = max(max_strips_per_tile_global, max_s)
+            per_step_shards.append(shards_raw)
+            bias_bytes = (n_pad * 4) if st.bias_param is not None else 0
+            handoff_weight_reqs.append((i, max_s * strip_b, bias_bytes, 0, reuse_count))
+        elif st.op_kind == "ROPE":
+            per_step_shards.append([(t, 0, 0) for t in range(active_tiles)])
+            # Precomputed FP32 (cos, sin) table: [seq, head_dim] floats (half cos + half sin per position).
+            aux_bytes = m_log * st.head_dim * 4
+            handoff_weight_reqs.append((i, 0, 0, aux_bytes, reuse_count))
+        else:
+            per_step_shards.append([(t, 0, 0) for t in range(active_tiles)])
+            handoff_weight_reqs.append((i, 0, 0, 0, reuse_count))
 
-    # Static L1 allocation (persistent base + transient scratch + persistent pinned weights & biases).
+    # Static L1 allocation via Lifetime Interval Coloring + Knapsack Weight Pinning.
     base_regions = build_base_persistent_regions(spec)
-    scratch = plan_scratch_buffers(
-        spec,
-        max_act_elems=max_act_elems,
+    scratch = allocate_ssa_scratch(
+        spec=spec,
+        tensor_lifetimes=tensor_lifetimes,
         max_k_padded=max_k_padded,
         max_m_padded=max_m_padded,
         max_strips_per_tile=max_strips_per_tile_global,
-        num_steps=len(groups),
+        num_steps=len(steps),
     )
-    weight_allocs, weight_regions = plan_weights_and_biases(spec, weight_reqs)
-
-    # Track which ping-pong L1 activation buffer holds each SSA tensor.
-    tensor_l1_buf: Dict[str, int] = {graph.inputs[0]: scratch.act_a_addr}
-    residual_needed = {g.residual_tensor for g in groups if g.residual_tensor is not None}
-    residual_saved_buf: Dict[str, int] = {}
-    if graph.inputs[0] in residual_needed:
-        residual_saved_buf[graph.inputs[0]] = scratch.act_res_addr
+    weight_allocs, weight_regions = plan_weights_and_handoff(spec, handoff_weight_reqs)
 
     layers: List[FusedLayerPlan] = []
     noc_transfers: List[NoCTransfer] = []
@@ -266,85 +377,126 @@ def schedule_graph(
     total_epilogue_cyc = 0.0
     total_cyc = 0.0
 
-    for i, g in enumerate(groups):
-        m_log, m_pad, k_log, k_pad, n_log, n_pad, l_fmt, l_fid = layer_dims[i]
+    for i, st in enumerate(steps):
+        m_log, m_pad, k_log, k_pad, n_log, n_pad, l_fmt, l_fid = step_dims[i]
         wa = weight_allocs[i]
-        strip_b = spec.strip_bytes(l_fmt, k_pad)
 
-        in_addr = tensor_l1_buf[g.input_tensor]
-        out_addr = scratch.act_b_addr if in_addr == scratch.act_a_addr else scratch.act_a_addr
-        res_addr = 0
-        if g.residual_tensor is not None:
-            res_addr = residual_saved_buf.get(g.residual_tensor, tensor_l1_buf[g.residual_tensor])
-
-        save_res_addr = scratch.act_res_addr if g.output_tensor in residual_needed else 0
-        if save_res_addr:
-            residual_saved_buf[g.output_tensor] = save_res_addr
-        tensor_l1_buf[g.output_tensor] = out_addr
+        in_addr = scratch.tensor_addrs[st.input_tensor]
+        out_addr = scratch.tensor_addrs[st.output_tensor]
+        src1_addr = scratch.tensor_addrs[st.src1_tensor] if st.src1_tensor else 0
+        src2_addr = scratch.tensor_addrs[st.src2_tensor] if st.src2_tensor else 0
+        res_addr = scratch.tensor_addrs[st.residual_tensor] if st.residual_tensor else 0
 
         tile_shards: List[TileShard] = []
         max_trips = 0
-        for tile_idx, s_start, s_cnt in per_layer_shards[i]:
-            p_bytes = align_up(s_cnt * strip_b, spec.memory.l1_align_bytes) if (wa.l1_pinned and s_cnt > 0) else 0
-            d_bytes = align_up(max(s_cnt * strip_b, spec.memory.dram_min_req_bytes), spec.memory.dram_align_bytes) if (not wa.l1_pinned and s_cnt > 0) else 0
-            tile_shards.append(
-                TileShard(
-                    tile_idx=tile_idx,
-                    strip_start=s_start,
-                    strip_count=s_cnt,
-                    n_start=s_start * spec.compute.tile_dim,
-                    n_count=s_cnt * spec.compute.tile_dim,
-                    pin_l1_addr=wa.pin_l1_addr if (wa.l1_pinned and s_cnt > 0) else 0,
-                    pin_l1_bytes=p_bytes,
-                    dram_channel=wa.dram_channel,
-                    dram_offset=wa.dram_offset + tile_idx * d_bytes,
-                    dram_bytes=d_bytes,
-                )
-            )
-            max_trips = max(max_trips, s_cnt)
 
-        # If weights are DRAM-streamed, emit explicit Design (A) GLOBAL_LANDED NoC0 read transfer.
-        if not wa.l1_pinned:
-            noc_transfers.append(
-                NoCTransfer(
-                    transfer_id=f"l{i}_dram_w_read",
+        if st.op_kind == "LINEAR_FUSED":
+            strip_b = spec.strip_bytes(l_fmt, k_pad)
+            for tile_idx, s_start, s_cnt in per_step_shards[i]:
+                p_bytes = align_up(s_cnt * strip_b, spec.memory.l1_align_bytes) if (wa.l1_pinned and s_cnt > 0) else 0
+                d_bytes = (
+                    align_up(max(s_cnt * strip_b, spec.memory.dram_min_req_bytes), spec.memory.dram_align_bytes)
+                    if (not wa.l1_pinned and s_cnt > 0)
+                    else 0
+                )
+                tile_shards.append(
+                    TileShard(
+                        tile_idx=tile_idx,
+                        strip_start=s_start,
+                        strip_count=s_cnt,
+                        n_start=s_start * spec.compute.tile_dim,
+                        n_count=s_cnt * spec.compute.tile_dim,
+                        pin_l1_addr=wa.pin_l1_addr if (wa.l1_pinned and s_cnt > 0) else 0,
+                        pin_l1_bytes=p_bytes,
+                        dram_channel=wa.dram_channel,
+                        dram_offset=wa.dram_offset + tile_idx * d_bytes,
+                        dram_bytes=d_bytes,
+                    )
+                )
+                max_trips = max(max_trips, s_cnt)
+
+            if not wa.l1_pinned:
+                noc_transfers.append(
+                    NoCTransfer(
+                        transfer_id=f"s{i}_dram_w_read",
+                        step_idx=i,
+                        direction="READ",
+                        noc_id=spec.noc.read_noc,
+                        src_space="DRAM",
+                        dst_space="L1",
+                        addr=scratch.x_tiled_addr,
+                        size_bytes=max(wa.dram_bytes, spec.memory.dram_min_req_bytes),
+                        guard_kind="GLOBAL_LANDED",
+                        bounded_wait=True,
+                        used_after=True,
+                    )
+                )
+
+            trisc_dispatches.append(
+                TriscDispatch(
                     step_idx=i,
-                    direction="READ",
-                    noc_id=spec.noc.read_noc,
-                    src_space="DRAM",
-                    dst_space="L1",
-                    addr=scratch.x_tiled_addr,
-                    size_bytes=max(wa.dram_bytes, spec.memory.dram_min_req_bytes),
-                    guard_kind="GLOBAL_LANDED",
+                    kernel_kind="STRIP_MM",
+                    trisc0_trips=max_trips,
+                    trisc1_trips=max_trips,
+                    trisc2_trips=max_trips,
+                    cb_producers={
+                        "cb_src_a_w": "TRISC0",
+                        "cb_src_b_x": "TRISC0",
+                        "cb_dst_acc": "TRISC1",
+                        "cb_out_l1": "TRISC2",
+                    },
                     bounded_wait=True,
-                    used_after=True,
                 )
             )
-
-        # Emit equal-trip 3-TRISC dispatch for STRIP_MM (all 3 TRISCs execute identical strip iterations).
-        trisc_dispatches.append(
-            TriscDispatch(
-                step_idx=i,
-                kernel_kind="STRIP_MM",
-                trisc0_trips=max_trips,
-                trisc1_trips=max_trips,
-                trisc2_trips=max_trips,
-                cb_producers={
-                    "cb_src_a_w": "TRISC0",
-                    "cb_src_b_x": "TRISC0",
-                    "cb_dst_acc": "TRISC1",
-                    "cb_out_l1": "TRISC2",
-                },
-                bounded_wait=True,
+            cost = estimate_linear_layer(
+                spec=spec,
+                m_rows=m_log,
+                k_padded=k_pad,
+                n_padded=n_pad,
+                active_tiles=active_tiles,
+                weight_format=l_fmt,
+                fidelity=l_fid,
+                l1_pinned=wa.l1_pinned,
+                has_activation=(st.activation != "NONE"),
+                has_residual=(st.residual_tensor is not None),
+                has_pre_norm=(st.pre_norm != "NONE"),
             )
-        )
+            step_cyc = cost.total_cycles
+            total_compute_cyc += cost.compute_cycles
+            total_dram_cyc += cost.dram_cycles
+            total_noc_cyc += cost.noc_cycles
+            total_epilogue_cyc += cost.epilogue_cycles
+            template = "L1_PINNED_STRIP_GEMM" if wa.l1_pinned else "DRAM_STREAMED_STRIP_GEMM"
+        else:
+            for t in range(active_tiles):
+                tile_shards.append(TileShard(t, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+            # Analytical cycle estimate for non-Linear orthogonal ops (NORM / ROPE / FLASH_ATTN / GATED_ACT).
+            if st.op_kind == "FLASH_ATTN":
+                heads_per_tile = (st.num_q_heads + active_tiles - 1) // active_tiles
+                # Online softmax FlashAttention: O(S^2 * d_h) per head
+                step_cyc = 3000.0 + heads_per_tile * (m_log * m_log * st.head_dim * 2.5)
+                template = "L1_FLASH_ATTN_HEAD_SHARDED"
+            elif st.op_kind == "ROPE":
+                heads_per_tile = (st.num_q_heads + active_tiles - 1) // active_tiles
+                step_cyc = 2000.0 + heads_per_tile * (m_log * st.head_dim * 12.0)
+                template = "L1_ROPE_SPLIT_HALF"
+            elif st.op_kind == "NORM":
+                step_cyc = 2000.0 + m_log * k_log * 36.0
+                template = f"L1_{st.pre_norm}"
+            else:  # GATED_ACT
+                elems_per_tile = (m_log * n_log + active_tiles - 1) // active_tiles
+                step_cyc = 2000.0 + elems_per_tile * 35.0
+                template = f"L1_{st.gated_mode}"
+            total_epilogue_cyc += step_cyc
 
-        # Multi-tile gather to tile 0 + broadcast of next layer activation across tiles.
+        total_cyc += step_cyc
+
+        # Multi-tile gather & broadcast barriers for every step when active_tiles > 1.
         if active_tiles > 1:
-            out_bytes_l1 = align_up(m_log * n_pad * 4, spec.memory.l1_align_bytes)
+            out_bytes_l1 = align_up(m_log * n_log * 4, spec.memory.l1_align_bytes)
             noc_transfers.append(
                 NoCTransfer(
-                    transfer_id=f"l{i}_gather_write",
+                    transfer_id=f"s{i}_gather_write",
                     step_idx=i,
                     direction="WRITE",
                     noc_id=spec.noc.write_noc,
@@ -358,7 +510,7 @@ def schedule_graph(
                 )
             )
             seq_counter += 1
-            b_gather = f"barrier_l{i}_gather"
+            b_gather = f"barrier_s{i}_gather"
             barriers.append(
                 SyncBarrier(
                     barrier_id=b_gather,
@@ -371,11 +523,10 @@ def schedule_graph(
             )
             prev_barrier_id = b_gather
 
-            # Broadcast gathered output from root tile 0 to all active tiles for the next layer.
-            if i + 1 < len(groups):
+            if i + 1 < len(steps):
                 noc_transfers.append(
                     NoCTransfer(
-                        transfer_id=f"l{i}_bcast_mcast",
+                        transfer_id=f"s{i}_bcast_mcast",
                         step_idx=i,
                         direction="MCAST",
                         noc_id=spec.noc.read_noc,
@@ -391,7 +542,7 @@ def schedule_graph(
                     )
                 )
                 seq_counter += 1
-                b_bcast = f"barrier_l{i}_bcast"
+                b_bcast = f"barrier_s{i}_bcast"
                 barriers.append(
                     SyncBarrier(
                         barrier_id=b_bcast,
@@ -404,77 +555,73 @@ def schedule_graph(
                 )
                 prev_barrier_id = b_bcast
 
-        cost = estimate_linear_layer(
-            spec=spec,
-            m_rows=m_log,
-            k_padded=k_pad,
-            n_padded=n_pad,
-            active_tiles=active_tiles,
-            weight_format=l_fmt,
-            fidelity=l_fid,
-            l1_pinned=wa.l1_pinned,
-            has_activation=(g.activation != "NONE"),
-            has_residual=(g.residual_tensor is not None),
-            has_pre_norm=(g.pre_norm != "NONE"),
-        )
-        total_compute_cyc += cost.compute_cycles
-        total_dram_cyc += cost.dram_cycles
-        total_noc_cyc += cost.noc_cycles
-        total_epilogue_cyc += cost.epilogue_cycles
-        total_cyc += cost.total_cycles
-
-        template = (
-            "L1_PINNED_STRIP_GEMM"
-            if wa.l1_pinned
-            else "DRAM_STREAMED_STRIP_GEMM"
-        )
         layers.append(
             FusedLayerPlan(
                 step_idx=i,
-                name=f"layer_{i:02d}_{g.activation.lower()}",
-                source_op_ids=g.source_op_ids,
+                name=f"step_{i:02d}_{st.op_kind.lower()}",
+                source_op_ids=st.source_op_ids,
                 kernel_template=template,
-                input_tensor=g.input_tensor,
-                output_tensor=g.output_tensor,
-                residual_tensor=g.residual_tensor,
+                input_tensor=st.input_tensor,
+                output_tensor=st.output_tensor,
+                residual_tensor=st.residual_tensor,
                 m_logical=m_log,
                 m_padded=m_pad,
                 k_logical=k_log,
                 k_padded=k_pad,
                 n_logical=n_log,
                 n_padded=n_pad,
-                weight_param=g.weight_param,
-                bias_param=g.bias_param,
+                weight_param=st.weight_param,
+                bias_param=st.bias_param,
                 weight_format=l_fmt,
                 fidelity=l_fid,
-                pre_norm=g.pre_norm,
-                norm_eps=g.norm_eps,
-                activation=g.activation,
+                pre_norm=st.pre_norm,
+                norm_eps=st.norm_eps,
+                activation=st.activation,
                 l1_pinned=wa.l1_pinned,
                 input_l1_addr=in_addr,
                 output_l1_addr=out_addr,
                 residual_l1_addr=res_addr,
-                save_residual_l1_addr=save_res_addr,
+                save_residual_l1_addr=0,  # Interval coloring natively preserves residual tensors in L1!
                 bias_l1_addr=wa.bias_l1_addr,
                 bias_l1_bytes=wa.bias_l1_bytes,
                 shards=tile_shards,
-                predicted_cycles=cost.total_cycles,
+                predicted_cycles=step_cyc,
+                op_kind=st.op_kind,
+                src1_l1_addr=src1_addr,
+                src2_l1_addr=src2_addr,
+                aux_l1_addr=wa.aux_l1_addr,
+                aux_l1_bytes=wa.aux_l1_bytes,
+                num_q_heads=st.num_q_heads,
+                num_kv_heads=st.num_kv_heads,
+                head_dim=st.head_dim,
+                causal=st.causal,
+                attn_scale=st.attn_scale,
+                rope_theta=st.rope_theta,
+                gated_mode=st.gated_mode,
             )
         )
 
-    pinned_layers = sum(1 for lyr in layers if lyr.l1_pinned)
+    linear_layers = [lyr for lyr in layers if lyr.op_kind == "LINEAR_FUSED"]
+    pinned_layers = sum(1 for lyr in linear_layers if lyr.l1_pinned)
+    # Compute peak L1 usage across base + handoff + pin + peak scratch end
+    max_scratch_end = max((r.end for r in scratch.regions), default=spec.l1_layout_defaults["scratch_base"])
+    peak_scratch_used = max_scratch_end - spec.l1_layout_defaults["scratch_base"]
+    persistent_used = sum(r.size for r in base_regions + weight_regions)
+
     summary = {
         "num_fused_layers": len(layers),
+        "num_linear_layers": len(linear_layers),
         "active_tiles": active_tiles,
         "l1_pinned_layers": pinned_layers,
-        "l1_pin_ratio": pinned_layers / len(layers),
+        "l1_pin_ratio": (pinned_layers / len(linear_layers)) if linear_layers else 1.0,
         "predicted_total_cycles": round(total_cyc, 1),
         "predicted_latency_us": round(spec.cycles_to_us(total_cyc), 2),
         "predicted_compute_cycles": round(total_compute_cyc, 1),
         "predicted_dram_cycles": round(total_dram_cyc, 1),
         "predicted_noc_cycles": round(total_noc_cyc, 1),
         "predicted_epilogue_cycles": round(total_epilogue_cyc, 1),
-        "l1_used_bytes_per_tile": sum(r.size for r in base_regions + scratch.regions + weight_regions),
+        "peak_scratch_bytes": peak_scratch_used,
+        "l1_used_bytes_per_tile": persistent_used + peak_scratch_used,
         "l1_capacity_bytes_per_tile": spec.memory.l1_bytes_per_tile,
     }
 

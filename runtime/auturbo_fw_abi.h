@@ -128,6 +128,20 @@
 #define AT_NORM_LAYERNORM      1u
 #define AT_NORM_RMSNORM        2u
 
+// Descriptor-Driven Persistent Megakernel orthogonal opcodes (4 hardware families).
+#define AT_KOP_LINEAR_FUSED    0u
+#define AT_KOP_NORM            1u
+#define AT_KOP_ROPE            2u
+#define AT_KOP_FLASH_ATTN      3u
+#define AT_KOP_GATED_ACT       4u
+
+// Gated / binary elementwise modes for AT_KOP_GATED_ACT.
+#define AT_GATED_NONE          0u
+#define AT_GATED_SWIGLU        1u
+#define AT_GATED_GEGLU         2u
+#define AT_GATED_MUL           3u
+#define AT_GATED_ADD           4u
+
 struct AuturboConfig {
     uint32_t tile_idx;
     uint32_t num_tiles;
