@@ -393,18 +393,22 @@ static void at_sync() {
     }
 }
 
-static uint32_t trisc_issue(uint32_t tr, uint32_t cmd, uint32_t a0 = 0u) {
+static uint32_t trisc_issue4(uint32_t tr, uint32_t cmd, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
     volatile AuturboTriscMailbox &box = *(volatile AuturboTriscMailbox *)AT_TRISC_MAILBOX(tr);
     box.cmd = cmd;
     box.args[0] = a0;
-    box.args[1] = 0u;
-    box.args[2] = 0u;
-    box.args[3] = 0u;
+    box.args[1] = a1;
+    box.args[2] = a2;
+    box.args[3] = a3;
     FENCE_L1();
     const uint32_t next = ++at_trisc_seq[tr];
     box.seq = next;
     FENCE_L1();
     return next;
+}
+
+static uint32_t trisc_issue(uint32_t tr, uint32_t cmd, uint32_t a0 = 0u) {
+    return trisc_issue4(tr, cmd, a0, 0u, 0u, 0u);
 }
 
 static void trisc_wait(uint32_t tr, uint32_t seq) {
@@ -724,93 +728,102 @@ extern "C" void *memset(void *dst, int c, unsigned int n) {
                                 (lyr.m_logical == last_xt_m) && (lyr.k_logical == last_xt_k);
 
             if (!xt_hit) {
-                // Row-parallel BF16 packing (with coalesced 32-bit writes) across all active tiles!
-                const uint32_t r0 = (lyr.m_logical > 1u && active > 1u) ? ((tile * lyr.m_logical) / active) : 0u;
-                const uint32_t r1 = (lyr.m_logical > 1u && active > 1u) ? (((tile + 1u) * lyr.m_logical) / active)
-                                                                        : (!tile ? lyr.m_logical : 0u);
-                const float *in_f32 = (const float *)lyr.input_l1_addr;
-                const uint32_t row_bf16_bytes = lyr.k_logical * 2u;
-                if (r1 > r0) {
-                    uint16_t *compact = (tile == 0u) ? (uint16_t *)compact_bf16_addr : (uint16_t *)local_stage_addr;
-                    for (uint32_t r = r0; r < r1; ++r) {
-                        const float *row_in = in_f32 + r * lyr.k_logical;
-                        uint16_t *row_dst = compact + (tile == 0u ? r : (r - r0)) * lyr.k_logical;
-                        if (lyr.pre_norm == AT_NORM_LAYERNORM) {
-                            at_layernorm_pack_bf16(row_in, row_dst, lyr.k_logical, lyr.norm_eps);
-                        } else if (lyr.pre_norm == AT_NORM_RMSNORM) {
-                            at_rmsnorm_pack_bf16(row_in, row_dst, lyr.k_logical, lyr.norm_eps);
-                        } else if ((lyr.k_logical & 1u) == 0u && ((uintptr_t(row_dst) & 3u) == 0u)) {
-                            auto *dst32 = reinterpret_cast<uint32_t *>(row_dst);
-                            for (uint32_t k = 0u; k < lyr.k_logical; k += 2u) {
-                                const uint32_t b0 = at_pack_bf16(row_in[k]);
-                                const uint32_t b1 = at_pack_bf16(row_in[k + 1u]);
-                                dst32[k >> 1] = b0 | (b1 << 16);
-                            }
-                        } else {
-                            for (uint32_t k = 0u; k < lyr.k_logical; ++k) {
-                                row_dst[k] = at_pack_bf16(row_in[k]);
-                            }
+                if (lyr.pre_norm == AT_NORM_NONE) {
+                    // ZERO-NoC 4-CPU on-tile parallel direct FP32 -> x_tiled BF16 packing!
+                    // Eliminates compact_bf16 double-copy, noc_write_sync, mcast_write, and 2 collective barriers!
+                    if (lyr.m_logical >= 4u) {
+                        const uint32_t k_arg = (lyr.k_logical & 0xFFFFu) | (lyr.k_padded << 16);
+                        const uint32_t m_arg = (lyr.m_logical & 0xFFFFu) | (lyr.m_padded << 16);
+                        const uint32_t p0 = trisc_issue4(0u, AT_TRISC_CMD_PACK_X, lyr.input_l1_addr, AT_MODEL_X_TILED_ADDR, k_arg, m_arg);
+                        const uint32_t p1 = trisc_issue4(1u, AT_TRISC_CMD_PACK_X, lyr.input_l1_addr, AT_MODEL_X_TILED_ADDR, k_arg, m_arg);
+                        const uint32_t p2 = trisc_issue4(2u, AT_TRISC_CMD_PACK_X, lyr.input_l1_addr, AT_MODEL_X_TILED_ADDR, k_arg, m_arg);
+                        const uint32_t r1 = lyr.m_logical / 4u;
+                        if (r1 > 0u) {
+                            at_pack_x_tiled_rows((const float *)lyr.input_l1_addr, AT_MODEL_X_TILED_ADDR,
+                                                 lyr.k_logical, lyr.k_padded, lyr.m_padded, 0u, r1);
                         }
+                        trisc_wait(0u, p0);
+                        trisc_wait(1u, p1);
+                        trisc_wait(2u, p2);
+                    } else {
+                        at_pack_x_tiled_rows((const float *)lyr.input_l1_addr, AT_MODEL_X_TILED_ADDR,
+                                             lyr.k_logical, lyr.k_padded, lyr.m_padded, 0u, lyr.m_logical);
                     }
                     FENCE_L1();
-                    if (tile != 0u) {
-                        noc_write_sync(c->root_coord, compact_bf16_addr + r0 * row_bf16_bytes,
-                                       local_stage_addr, (r1 - r0) * row_bf16_bytes);
-                    }
-                }
-                if (active > 1u) {
-                    if (lyr.m_logical > 1u) {
-                        at_sync_active();
-                    }
-                    if (!tile) {
-                        const uint32_t compact_bytes = ((lyr.m_logical * row_bf16_bytes) + 3u) & ~3u;
-                        FENCE_L1();
-                        mcast_write(compact_bf16_addr, compact_bf16_addr, compact_bytes);
-                    }
-                    at_sync_active();
-                }
-
-                // Coalesced 32-bit scatter from compact_bf16 into x_tiled [k_tiles][nt][16] BF16 (2x fewer L1 ops!).
-                const uint32_t nt = lyr.m_padded;
-                if ((lyr.k_logical & 15u) == 0u) {
-                    const auto *src32 = (const uint32_t *)compact_bf16_addr;
-                    auto *xt32 = (uint32_t *)AT_MODEL_X_TILED_ADDR;
-                    const uint32_t k_tiles_valid = lyr.k_logical >> 4;
-                    const uint32_t k_tiles_pad = lyr.k_padded >> 4;
-                    for (uint32_t r = 0u; r < lyr.m_logical; ++r) {
-                        const uint32_t *srow = src32 + r * (lyr.k_logical >> 1);
-                        for (uint32_t kt = 0u; kt < k_tiles_valid; ++kt) {
-                            uint32_t *dface = xt32 + (kt * nt + r) * 8u;
-                            const uint32_t *sface = srow + kt * 8u;
-                            for (uint32_t w = 0u; w < 8u; ++w) {
-                                dface[w] = sface[w];
-                            }
-                        }
-                        for (uint32_t kt = k_tiles_valid; kt < k_tiles_pad; ++kt) {
-                            uint32_t *dface = xt32 + (kt * nt + r) * 8u;
-                            for (uint32_t w = 0u; w < 8u; ++w) {
-                                dface[w] = 0u;
-                            }
-                        }
-                    }
-                } else {
-                    const uint16_t *compact = (const uint16_t *)compact_bf16_addr;
-                    uint16_t *x_tiled = (uint16_t *)AT_MODEL_X_TILED_ADDR;
-                    for (uint32_t r = 0u; r < lyr.m_logical; ++r) {
-                        for (uint32_t k = 0u; k < lyr.k_logical; ++k) {
-                            x_tiled[((k >> 4) * nt + r) * 16u + (k & 15u)] = compact[r * lyr.k_logical + k];
-                        }
-                        for (uint32_t k = lyr.k_logical; k < lyr.k_padded; ++k) {
-                            x_tiled[((k >> 4) * nt + r) * 16u + (k & 15u)] = 0u;
-                        }
-                    }
-                }
-                FENCE_L1();
-                if (lyr.pre_norm == AT_NORM_NONE) {
                     last_xt_src = lyr.input_l1_addr;
                     last_xt_m = lyr.m_logical;
                     last_xt_k = lyr.k_logical;
                 } else {
+                    // Row-parallel pre-norm + BF16 packing across active tiles.
+                    const uint32_t r0 = (lyr.m_logical > 1u && active > 1u) ? ((tile * lyr.m_logical) / active) : 0u;
+                    const uint32_t r1 = (lyr.m_logical > 1u && active > 1u) ? (((tile + 1u) * lyr.m_logical) / active)
+                                                                            : (!tile ? lyr.m_logical : 0u);
+                    const float *in_f32 = (const float *)lyr.input_l1_addr;
+                    const uint32_t row_bf16_bytes = lyr.k_logical * 2u;
+                    if (r1 > r0) {
+                        uint16_t *compact = (tile == 0u) ? (uint16_t *)compact_bf16_addr : (uint16_t *)local_stage_addr;
+                        for (uint32_t r = r0; r < r1; ++r) {
+                            const float *row_in = in_f32 + r * lyr.k_logical;
+                            uint16_t *row_dst = compact + (tile == 0u ? r : (r - r0)) * lyr.k_logical;
+                            if (lyr.pre_norm == AT_NORM_LAYERNORM) {
+                                at_layernorm_pack_bf16(row_in, row_dst, lyr.k_logical, lyr.norm_eps);
+                            } else {
+                                at_rmsnorm_pack_bf16(row_in, row_dst, lyr.k_logical, lyr.norm_eps);
+                            }
+                        }
+                        FENCE_L1();
+                        if (tile != 0u) {
+                            noc_write_sync(c->root_coord, compact_bf16_addr + r0 * row_bf16_bytes,
+                                           local_stage_addr, (r1 - r0) * row_bf16_bytes);
+                        }
+                    }
+                    if (active > 1u) {
+                        if (lyr.m_logical > 1u) {
+                            at_sync_active();
+                        }
+                        if (!tile) {
+                            const uint32_t compact_bytes = ((lyr.m_logical * row_bf16_bytes) + 3u) & ~3u;
+                            FENCE_L1();
+                            mcast_write(compact_bf16_addr, compact_bf16_addr, compact_bytes);
+                        }
+                        at_sync_active();
+                    }
+
+                    const uint32_t nt = lyr.m_padded;
+                    if ((lyr.k_logical & 15u) == 0u) {
+                        const auto *src32 = (const uint32_t *)compact_bf16_addr;
+                        auto *xt32 = (uint32_t *)AT_MODEL_X_TILED_ADDR;
+                        const uint32_t k_tiles_valid = lyr.k_logical >> 4;
+                        const uint32_t k_tiles_pad = lyr.k_padded >> 4;
+                        for (uint32_t r = 0u; r < lyr.m_logical; ++r) {
+                            const uint32_t *srow = src32 + r * (lyr.k_logical >> 1);
+                            for (uint32_t kt = 0u; kt < k_tiles_valid; ++kt) {
+                                uint32_t *dface = xt32 + (kt * nt + r) * 8u;
+                                const uint32_t *sface = srow + kt * 8u;
+                                for (uint32_t w = 0u; w < 8u; ++w) {
+                                    dface[w] = sface[w];
+                                }
+                            }
+                            for (uint32_t kt = k_tiles_valid; kt < k_tiles_pad; ++kt) {
+                                uint32_t *dface = xt32 + (kt * nt + r) * 8u;
+                                for (uint32_t w = 0u; w < 8u; ++w) {
+                                    dface[w] = 0u;
+                                }
+                            }
+                        }
+                    } else {
+                        const uint16_t *compact = (const uint16_t *)compact_bf16_addr;
+                        uint16_t *x_tiled = (uint16_t *)AT_MODEL_X_TILED_ADDR;
+                        for (uint32_t r = 0u; r < lyr.m_logical; ++r) {
+                            for (uint32_t k = 0u; k < lyr.k_logical; ++k) {
+                                x_tiled[((k >> 4) * nt + r) * 16u + (k & 15u)] = compact[r * lyr.k_logical + k];
+                            }
+                            for (uint32_t k = lyr.k_logical; k < lyr.k_padded; ++k) {
+                                x_tiled[((k >> 4) * nt + r) * 16u + (k & 15u)] = 0u;
+                            }
+                        }
+                    }
+                    FENCE_L1();
                     last_xt_src = 0u;
                 }
             }
@@ -855,10 +868,11 @@ extern "C" void *memset(void *dst, int c, unsigned int n) {
                             if (res_ptr) {
                                 v = q4_add(v, res_ptr[r * lyr.n_logical + c_idx]);
                             }
+                            const uint32_t sh_n_count = uint32_t(sh.strip_count) * 16u;
                             if (tile == 0u) {
                                 local_stage[r * lyr.n_logical + c_idx] = v;
                             } else {
-                                local_stage[r * sh.n_count + s * 16u + i] = v;
+                                local_stage[r * sh_n_count + s * 16u + i] = v;
                             }
                         }
                     }
@@ -866,13 +880,18 @@ extern "C" void *memset(void *dst, int c, unsigned int n) {
                 FENCE_L1();
 
                 if (tile != 0u) {
+                    const uint32_t sh_n_start = uint32_t(sh.strip_start) * 16u;
+                    const uint32_t sh_n_count = uint32_t(sh.strip_count) * 16u;
+                    const uint32_t base_acks = noc_write_acks();
+                    uint32_t exp_acks = 0u;
                     for (uint32_t r = 0u; r < lyr.m_logical; ++r) {
                         const uint32_t n_valid =
-                            (sh.n_start + sh.n_count <= lyr.n_logical) ? sh.n_count : (lyr.n_logical - sh.n_start);
-                        const uint32_t src_a = local_stage_addr + (r * sh.n_count) * 4u;
-                        const uint32_t dst_a = lyr.output_l1_addr + (r * lyr.n_logical + sh.n_start) * 4u;
-                        noc_write_sync(c->root_coord, dst_a, src_a, n_valid * 4u);
+                            (sh_n_start + sh_n_count <= lyr.n_logical) ? sh_n_count : (lyr.n_logical - sh_n_start);
+                        const uint32_t src_a = local_stage_addr + (r * sh_n_count) * 4u;
+                        const uint32_t dst_a = lyr.output_l1_addr + (r * lyr.n_logical + sh_n_start) * 4u;
+                        exp_acks += noc_write_async(c->root_coord, dst_a, src_a, n_valid * 4u);
                     }
+                    AT_WAIT(noc_write_acks() - base_acks >= exp_acks, AT_FAM_MCAST, AT_SITE(0x06u), true);
                 }
             }
         } else if (lyr.op_kind == AT_KOP_NORM) {
@@ -898,55 +917,80 @@ extern "C" void *memset(void *dst, int c, unsigned int n) {
                 FENCE_L1();
             }
         } else if (lyr.op_kind == AT_KOP_ROPE) {
-            // Head-sharded split-half RoPE across active tiles using precomputed L1 (cos, sin).
-            const uint32_t h0 = (tile * lyr.num_q_heads) / active;
-            const uint32_t h1 = ((tile + 1u) * lyr.num_q_heads) / active;
-            if (h1 > h0) {
-                const uint32_t n_local = h1 - h0;
+            // 2D (head, pos)-sharded split-half RoPE across ALL active tiles (100% tile utilization even for 2 KV heads!).
+            const uint32_t total_work = lyr.num_q_heads * lyr.m_logical;
+            const uint32_t w0 = (tile * total_work) / active;
+            const uint32_t w1 = ((tile + 1u) * total_work) / active;
+            if (w1 > w0) {
                 const uint32_t dh = lyr.head_dim;
+                const uint32_t dh_bytes = dh * 4u;
                 const float *in_f32 = (const float *)lyr.input_l1_addr;
                 const float *cs = (const float *)lyr.aux_l1_addr;
-                float *dst_base = (tile == 0u) ? (float *)lyr.output_l1_addr : (float *)local_stage_addr;
-                const uint32_t row_stride = (tile == 0u) ? lyr.n_logical : (n_local * dh);
-                for (uint32_t h = h0; h < h1; ++h) {
-                    const uint32_t hoff = (tile == 0u) ? (h * dh) : ((h - h0) * dh);
-                    at_rope_head(in_f32, dst_base, row_stride, hoff, cs, lyr.m_logical, lyr.num_q_heads, dh, h);
-                }
-                FENCE_L1();
-                if (tile != 0u) {
-                    const uint32_t slice_bytes = n_local * dh * 4u;
-                    for (uint32_t r = 0u; r < lyr.m_logical; ++r) {
-                        const uint32_t src_a = local_stage_addr + (r * n_local * dh) * 4u;
-                        const uint32_t dst_a = lyr.output_l1_addr + (r * lyr.n_logical + h0 * dh) * 4u;
-                        noc_write_sync(c->root_coord, dst_a, src_a, slice_bytes);
+                const uint32_t base_acks = noc_write_acks();
+                uint32_t exp_acks = 0u;
+                for (uint32_t w = w0; w < w1; ++w) {
+                    const uint32_t h = w / lyr.m_logical;
+                    const uint32_t r = w - h * lyr.m_logical;
+                    float *dst = (tile == 0u) ? ((float *)lyr.output_l1_addr + r * lyr.n_logical + h * dh)
+                                              : ((float *)local_stage_addr + (w - w0) * dh);
+                    at_rope_one(in_f32, dst, cs, lyr.num_q_heads, dh, h, r);
+                    if (tile != 0u) {
+                        FENCE_L1();
+                        const uint32_t src_a = local_stage_addr + (w - w0) * dh_bytes;
+                        const uint32_t dst_a = lyr.output_l1_addr + (r * lyr.n_logical + h * dh) * 4u;
+                        exp_acks += noc_write_async(c->root_coord, dst_a, src_a, dh_bytes);
                     }
+                }
+                if (tile != 0u && exp_acks > 0u) {
+                    AT_WAIT(noc_write_acks() - base_acks >= exp_acks, AT_FAM_MCAST, AT_SITE(0x06u), true);
+                }
+                if (tile == 0u) {
+                    FENCE_L1();
                 }
             }
         } else if (lyr.op_kind == AT_KOP_FLASH_ATTN) {
-            // Head-sharded Online-Softmax Multi-Head / GQA / MQA FlashAttention in L1 SRAM.
-            const uint32_t h0 = (tile * lyr.num_q_heads) / active;
-            const uint32_t h1 = ((tile + 1u) * lyr.num_q_heads) / active;
-            if (h1 > h0) {
-                const uint32_t n_local = h1 - h0;
+            // 2D (head, query_row)-sharded Online-Softmax Multi-Head / GQA / MQA FlashAttention across ALL active tiles!
+            const uint32_t total_work = lyr.num_q_heads * lyr.m_logical;
+            const uint32_t w0 = (tile * total_work) / active;
+            const uint32_t w1 = ((tile + 1u) * total_work) / active;
+            if (w1 > w0) {
                 const uint32_t dh = lyr.head_dim;
+                const uint32_t dh_bytes = dh * 4u;
                 const float *Q = (const float *)lyr.input_l1_addr;
                 const float *K = (const float *)lyr.src1_l1_addr;
                 const float *V = (const float *)lyr.src2_l1_addr;
-                float *dst_base = (tile == 0u) ? (float *)lyr.output_l1_addr : (float *)local_stage_addr;
-                const uint32_t row_stride = (tile == 0u) ? lyr.n_logical : (n_local * dh);
-                for (uint32_t h = h0; h < h1; ++h) {
-                    const uint32_t hoff = (tile == 0u) ? (h * dh) : ((h - h0) * dh);
-                    at_flash_attn_head(Q, K, V, dst_base, row_stride, hoff, lyr.m_logical,
-                                       lyr.num_q_heads, lyr.num_kv_heads, dh, h, lyr.attn_scale, lyr.causal != 0u);
-                }
-                FENCE_L1();
-                if (tile != 0u) {
-                    const uint32_t slice_bytes = n_local * dh * 4u;
-                    for (uint32_t r = 0u; r < lyr.m_logical; ++r) {
-                        const uint32_t src_a = local_stage_addr + (r * n_local * dh) * 4u;
-                        const uint32_t dst_a = lyr.output_l1_addr + (r * lyr.n_logical + h0 * dh) * 4u;
-                        noc_write_sync(c->root_coord, dst_a, src_a, slice_bytes);
+                // Group contiguous query rows belonging to the same head so K_head is staged once in 1-cycle SRAM!
+                uint32_t w = w0;
+                while (w < w1) {
+                    const uint32_t h = w / lyr.m_logical;
+                    const uint32_t qi0 = w - h * lyr.m_logical;
+                    const uint32_t head_end = (h + 1u) * lyr.m_logical;
+                    const uint32_t w_seg = (w1 < head_end) ? w1 : head_end;
+                    const uint32_t qi1 = w_seg - h * lyr.m_logical;
+                    if (tile == 0u) {
+                        at_flash_attn_rows(Q, K, V,
+                                           (float *)lyr.output_l1_addr + qi0 * lyr.n_logical,
+                                           lyr.n_logical, h * dh, lyr.m_logical,
+                                           lyr.num_q_heads, lyr.num_kv_heads, dh, h, qi0, qi1,
+                                           lyr.attn_scale, lyr.causal != 0u);
+                    } else {
+                        at_flash_attn_rows(Q, K, V, (float *)local_stage_addr, dh, 0u, lyr.m_logical,
+                                           lyr.num_q_heads, lyr.num_kv_heads, dh, h, qi0, qi1,
+                                           lyr.attn_scale, lyr.causal != 0u);
+                        FENCE_L1();
+                        const uint32_t base_acks = noc_write_acks();
+                        uint32_t exp_acks = 0u;
+                        for (uint32_t qi = qi0; qi < qi1; ++qi) {
+                            const uint32_t src_a = local_stage_addr + (qi - qi0) * dh_bytes;
+                            const uint32_t dst_a = lyr.output_l1_addr + (qi * lyr.n_logical + h * dh) * 4u;
+                            exp_acks += noc_write_async(c->root_coord, dst_a, src_a, dh_bytes);
+                        }
+                        AT_WAIT(noc_write_acks() - base_acks >= exp_acks, AT_FAM_MCAST, AT_SITE(0x06u), true);
                     }
+                    w = w_seg;
+                }
+                if (tile == 0u) {
+                    FENCE_L1();
                 }
             }
         } else if (lyr.op_kind == AT_KOP_GATED_ACT) {

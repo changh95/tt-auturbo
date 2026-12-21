@@ -68,13 +68,14 @@ def autotune_offline(
     np.ascontiguousarray(calib_input, dtype="<f4").tofile(in_bin)
     np.ascontiguousarray(golden_output, dtype="<f4").tofile(gold_bin)
 
-    # Phase 1: Synthesize mixed-precision profiles purely in SW on CPU.
+    # Phase 1: Synthesize mixed-precision profiles purely in SW on CPU (with small margin for exact LoFi proxy).
+    quant_search_pcc = min(0.9998, target_pcc + 0.0002)
     profiles: List[Tuple[str, ATGraph, float]] = []
     for pname, min_rung in [("mixed_bfp4_floor", 0), ("mixed_bfp8_floor", 1)]:
         g_copy = copy.deepcopy(graph)
         aq = auto_quantize_graph(
             g_copy, params, spec, [calib_input], [golden_output],
-            target_pcc=target_pcc, min_rung=min_rung,
+            target_pcc=quant_search_pcc, min_rung=min_rung,
         )
         apply_precision_hints(g_copy, aq.op_precision)
         fmt_summary = ", ".join(f"{k}:{v[0]}/F{v[1]}" for k, v in aq.op_precision.items())
@@ -151,7 +152,9 @@ def autotune_offline(
     env["TTSIM_NOC_RACE_STEP"] = "1"
 
     evaluated: List[TunedCandidate] = []
-    for cand in verified_pool[: max(1, verify_top_k)]:
+    for cand in verified_pool:
+        if len(evaluated) >= max(1, verify_top_k):
+            break
         cdir = out_root / cand.tag
         cdir.mkdir(parents=True, exist_ok=True)
         cand.schedule.save(cdir / f"{cand.schedule.model_name}.atschedule.json")

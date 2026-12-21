@@ -12,9 +12,9 @@
 #include "third_party/q4_math.h"
 
 #ifdef __riscv
-#define AT_STACK_HELPER [[gnu::noinline]] static
+#define AT_STACK_HELPER [[maybe_unused, gnu::noinline]] static
 #else
-#define AT_STACK_HELPER static inline
+#define AT_STACK_HELPER [[maybe_unused]] static inline
 #endif
 
 static inline uint16_t at_pack_bf16(float x) {
@@ -208,35 +208,39 @@ AT_STACK_HELPER void at_rmsnorm_folded(const float *in, float *out, uint32_t k, 
     }
 }
 
-// Split-half RoPE for one head `h` across positions [0..seq-1].
-static inline void at_rope_head(const float *in, float *out, uint32_t out_row_stride, uint32_t out_head_offset,
-                                const float *cos_sin, uint32_t seq, uint32_t n_heads, uint32_t head_dim, uint32_t h) {
+// Split-half RoPE for one (head `h`, position `r`) slice.
+static inline void at_rope_one(const float *in, float *out_row, const float *cos_sin,
+                               uint32_t n_heads, uint32_t head_dim, uint32_t h, uint32_t r) {
     const uint32_t half = head_dim >> 1;
-    const uint32_t in_stride = n_heads * head_dim;
-    for (uint32_t r = 0u; r < seq; ++r) {
-        const float *x = in + r * in_stride + h * head_dim;
-        float *y = out + r * out_row_stride + out_head_offset;
-        const float *c = cos_sin + r * head_dim;
-        const float *s = c + half;
-        for (uint32_t j = 0u; j < half; ++j) {
-            const float x1 = x[j];
-            const float x2 = x[j + half];
-            const float cj = c[j];
-            const float sj = s[j];
-            y[j] = q4_sub(q4_mul(x1, cj), q4_mul(x2, sj));
-            y[j + half] = q4_add(q4_mul(x2, cj), q4_mul(x1, sj));
-        }
+    const float *x = in + r * (n_heads * head_dim) + h * head_dim;
+    const float *c = cos_sin + r * head_dim;
+    const float *s = c + half;
+    for (uint32_t j = 0u; j < half; ++j) {
+        const float x1 = x[j];
+        const float x2 = x[j + half];
+        const float cj = c[j];
+        const float sj = s[j];
+        out_row[j] = q4_sub(q4_mul(x1, cj), q4_mul(x2, sj));
+        out_row[j + half] = q4_add(q4_mul(x2, cj), q4_mul(x1, sj));
     }
 }
 
-// Online-Softmax Multi-Head / GQA / MQA FlashAttention for one query head `hq_idx`.
-// Stages K_head and V_head once into 1-cycle local RISC-V SRAM when seq * dh <= 512,
-// slashing uncached L1 loads by ~16x while staying strictly bit-exact (0 bit diffs)
-// and within BRISC's 7,168 B callgraph stack limit!
-AT_STACK_HELPER void at_flash_attn_head(const float *Q, const float *K, const float *V,
+// Split-half RoPE for one head `h` across all positions [0..seq-1].
+static inline void at_rope_head(const float *in, float *out, uint32_t out_row_stride, uint32_t out_head_offset,
+                                const float *cos_sin, uint32_t seq, uint32_t n_heads, uint32_t head_dim, uint32_t h) {
+    for (uint32_t r = 0u; r < seq; ++r) {
+        at_rope_one(in, out + r * out_row_stride + out_head_offset, cos_sin, n_heads, head_dim, h, r);
+    }
+}
+
+// Online-Softmax Multi-Head / GQA / MQA FlashAttention for query rows [qi_start..qi_end) of head `hq_idx`.
+// Stages K_head, Q_row, and acc in 1-cycle local RISC-V SRAM when seq * dh <= 512,
+// strictly bit-exact (0 bit diffs) and within BRISC's 7,168 B callgraph stack limit.
+AT_STACK_HELPER void at_flash_attn_rows(const float *Q, const float *K, const float *V,
                                         float *out, uint32_t out_row_stride, uint32_t out_head_offset,
                                         uint32_t seq, uint32_t hq, uint32_t hkv, uint32_t dh,
-                                        uint32_t hq_idx, float scale, bool causal) {
+                                        uint32_t hq_idx, uint32_t qi_start, uint32_t qi_end,
+                                        float scale, bool causal) {
     const uint32_t q_stride = hq * dh;
     const uint32_t kv_stride = hkv * dh;
     const uint32_t rep = hq / hkv;
@@ -246,14 +250,15 @@ AT_STACK_HELPER void at_flash_attn_head(const float *Q, const float *K, const fl
         float k_loc[512];
         float q_loc[64];
         float acc[64];
-        for (uint32_t ki = 0u; ki < seq; ++ki) {
+        const uint32_t k_max = causal ? qi_end : seq;
+        for (uint32_t ki = 0u; ki < k_max; ++ki) {
             const float *kr = K + ki * kv_stride + kvh * dh;
             float *kd = k_loc + ki * dh;
             for (uint32_t d = 0u; d < dh; ++d) {
                 kd[d] = kr[d];
             }
         }
-        for (uint32_t qi = 0u; qi < seq; ++qi) {
+        for (uint32_t qi = qi_start; qi < qi_end; ++qi) {
             const float *qr = Q + qi * q_stride + hq_idx * dh;
             for (uint32_t d = 0u; d < dh; ++d) {
                 q_loc[d] = qr[d];
@@ -280,7 +285,7 @@ AT_STACK_HELPER void at_flash_attn_head(const float *Q, const float *K, const fl
                 m = m_new;
             }
             const float inv_l = q4_recip(l);
-            float *o_row = out + qi * out_row_stride + out_head_offset;
+            float *o_row = out + (qi - qi_start) * out_row_stride + out_head_offset;
             for (uint32_t d = 0u; d < dh; ++d) {
                 o_row[d] = q4_mul(acc[d], inv_l);
             }
@@ -289,7 +294,7 @@ AT_STACK_HELPER void at_flash_attn_head(const float *Q, const float *K, const fl
     }
 
     float acc[128];
-    for (uint32_t qi = 0u; qi < seq; ++qi) {
+    for (uint32_t qi = qi_start; qi < qi_end; ++qi) {
         const float *q_row = Q + qi * q_stride + hq_idx * dh;
         const uint32_t k_end = causal ? (qi + 1u) : seq;
         float m = -1.0e30f;
@@ -309,8 +314,56 @@ AT_STACK_HELPER void at_flash_attn_head(const float *Q, const float *K, const fl
             m = m_new;
         }
         const float inv_l = q4_recip(l);
-        float *o_row = out + qi * out_row_stride + out_head_offset;
+        float *o_row = out + (qi - qi_start) * out_row_stride + out_head_offset;
         for (uint32_t d = 0u; d < dh; ++d) o_row[d] = q4_mul(acc[d], inv_l);
+    }
+}
+
+static inline void at_flash_attn_head(const float *Q, const float *K, const float *V,
+                                      float *out, uint32_t out_row_stride, uint32_t out_head_offset,
+                                      uint32_t seq, uint32_t hq, uint32_t hkv, uint32_t dh,
+                                      uint32_t hq_idx, float scale, bool causal) {
+    at_flash_attn_rows(Q, K, V, out, out_row_stride, out_head_offset, seq, hq, hkv, dh, hq_idx, 0u, seq, scale, causal);
+}
+
+// Direct coalesced 32-bit FP32 -> x_tiled [k_tiles][nt][16] BF16 packer for rows [r0..r1).
+// Executed in parallel by 4 RISC-V CPUs per tile (BRISC + TRISC0/1/2) with zero NoC traffic!
+static inline void at_pack_x_tiled_rows(const float *in_f32, uint32_t x_tiled_addr,
+                                        uint32_t k_logical, uint32_t k_padded, uint32_t nt,
+                                        uint32_t r0, uint32_t r1) {
+    auto *xt32 = (uint32_t *)x_tiled_addr;
+    const uint32_t k_tiles_pad = k_padded >> 4;
+    if ((k_logical & 15u) == 0u) {
+        const uint32_t k_tiles_valid = k_logical >> 4;
+        for (uint32_t r = r0; r < r1; ++r) {
+            const float *srow = in_f32 + r * k_logical;
+            for (uint32_t kt = 0u; kt < k_tiles_valid; ++kt) {
+                const float *sf = srow + (kt << 4);
+                uint32_t *df = xt32 + (kt * nt + r) * 8u;
+                for (uint32_t w = 0u; w < 8u; ++w) {
+                    const uint32_t b0 = at_pack_bf16(sf[w * 2u]);
+                    const uint32_t b1 = at_pack_bf16(sf[w * 2u + 1u]);
+                    df[w] = b0 | (b1 << 16);
+                }
+            }
+            for (uint32_t kt = k_tiles_valid; kt < k_tiles_pad; ++kt) {
+                uint32_t *df = xt32 + (kt * nt + r) * 8u;
+                for (uint32_t w = 0u; w < 8u; ++w) {
+                    df[w] = 0u;
+                }
+            }
+        }
+    } else {
+        auto *xt16 = (uint16_t *)x_tiled_addr;
+        for (uint32_t r = r0; r < r1; ++r) {
+            const float *srow = in_f32 + r * k_logical;
+            for (uint32_t k = 0u; k < k_logical; ++k) {
+                xt16[((k >> 4) * nt + r) * 16u + (k & 15u)] = at_pack_bf16(srow[k]);
+            }
+            for (uint32_t k = k_logical; k < k_padded; ++k) {
+                xt16[((k >> 4) * nt + r) * 16u + (k & 15u)] = 0u;
+            }
+        }
     }
 }
 

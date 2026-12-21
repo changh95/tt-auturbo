@@ -9,6 +9,7 @@
 #include "third_party/ckernel_ops.h"
 #include "third_party/fw.h"
 #include "auturbo_fw_abi.h"
+#include "auturbo_math.h"
 
 #if TT_TRISC_INDEX == 1
 #pragma GCC diagnostic push
@@ -301,6 +302,21 @@ extern "C" [[gnu::optimize("Os")]] void trisc_main() {
 #else
             run_strip_trisc2(sd);
 #endif
+        } else if (cmd == AT_TRISC_CMD_PACK_X) {
+            // 4-CPU on-tile parallel FP32 -> x_tiled BF16 pack (args: in_addr, x_tiled_addr, k_log|k_pad<<16, m_log|nt<<16)
+            const uint32_t in_addr = args[0];
+            const uint32_t xt_addr = args[1];
+            const uint32_t k_log = args[2] & 0xFFFFu;
+            const uint32_t k_pad = args[2] >> 16;
+            const uint32_t m_log = args[3] & 0xFFFFu;
+            const uint32_t nt = args[3] >> 16;
+            const uint32_t cpu = TT_TRISC_INDEX + 1u; // 1, 2, 3 (BRISC is 0)
+            const uint32_t r0 = (cpu * m_log) / 4u;
+            const uint32_t r1 = ((cpu + 1u) * m_log) / 4u;
+            if (r1 > r0) {
+                at_pack_x_tiled_rows((const float *)in_addr, xt_addr, k_log, k_pad, nt, r0, r1);
+                FENCE_L1();
+            }
         }
         FENCE();
         box.done = seq;

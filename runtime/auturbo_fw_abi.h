@@ -79,9 +79,9 @@
 #define AT_ACTIVE_STEP_GO      (AT_CTRL_ADDR + 0x068u)
 #define AT_ACTIVE_STEP_SEQ     (AT_CTRL_ADDR + 0x06Cu)
 
-// Per-layer cycle profiling slots inside AT_CTRL_ADDR + 0x100 (up to 64 layers).
+// Per-layer cycle profiling slots inside AT_CTRL_ADDR + 0x100 (up to 256 steps).
 #define AT_LAYER_CYCLES_ADDR   (AT_CTRL_ADDR + 0x100u)
-#define AT_MAX_PROFILE_LAYERS  64u
+#define AT_MAX_PROFILE_LAYERS  256u
 
 // Blackhole NoC & CSR constants.
 #define AT_NOC1_BASE               0xFFB30000u
@@ -110,6 +110,7 @@
 #define AT_TRISC_CMD_PARK      3u
 #define AT_TRISC_CMD_STRIP_INIT 4u
 #define AT_TRISC_CMD_STRIP_MM  5u
+#define AT_TRISC_CMD_PACK_X    6u
 
 #define AT_SEM_EMPTY           (1u << 0)
 #define AT_SEM_FILLED          (1u << 1)

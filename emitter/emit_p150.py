@@ -243,10 +243,8 @@ def generate_schedule_header(schedule: ATSchedule, spec: TargetSpec) -> str:
         "};",
         "",
         "struct AtTileShard {",
-        "    uint32_t strip_start;",
-        "    uint32_t strip_count;",
-        "    uint32_t n_start;",
-        "    uint32_t n_count;",
+        "    uint16_t strip_start;",
+        "    uint16_t strip_count;",
         "    uint32_t pin_l1_addr;",
         "};",
         "",
@@ -290,7 +288,7 @@ def generate_schedule_header(schedule: ATSchedule, spec: TargetSpec) -> str:
         lines.append("    {")
         for sh in lyr.shards:
             lines.append(
-                f"        {{{sh.strip_start}u, {sh.strip_count}u, {sh.n_start}u, {sh.n_count}u, 0x{sh.pin_l1_addr:08x}u}},"
+                f"        {{{sh.strip_start}u, {sh.strip_count}u, 0x{sh.pin_l1_addr:08x}u}},"
             )
         lines.append("    },")
     lines.append("};")
@@ -735,15 +733,30 @@ int main(int argc, char **argv) {
                 st.layers_executed, st.total_cycles, us_at_135);
 
     if (do_profile) {
-        std::vector<uint32_t> lcyc(AT_MODEL_NUM_LAYERS, 0u);
-        dev.read_l1(0, AT_LAYER_CYCLES_ADDR, lcyc.data(), AT_MODEL_NUM_LAYERS * 4u);
+        const uint32_t nprof = (AT_MODEL_NUM_LAYERS < AT_MAX_PROFILE_LAYERS) ? AT_MODEL_NUM_LAYERS : AT_MAX_PROFILE_LAYERS;
+        std::vector<uint32_t> lcyc(nprof, 0u);
+        dev.read_l1(0, AT_LAYER_CYCLES_ADDR, lcyc.data(), nprof * 4u);
         static constexpr const char *kop_names[7] = {
             "LINEAR_FUSED", "NORM", "ROPE", "FLASH_ATTN", "GATED_ACT", "IM2COL", "CONCAT_C"
         };
-        for (uint32_t l = 0u; l < AT_MODEL_NUM_LAYERS; ++l) {
+        uint64_t by_kind[7] = {};
+        uint32_t cnt_kind[7] = {};
+        for (uint32_t l = 0u; l < nprof; ++l) {
             const uint32_t k = AT_MODEL_LAYERS[l].op_kind;
-            std::printf("  step %2u [%-12s]: %8u cycles (%6.2f us @ 1.35 GHz)\n",
-                        l, k < 7u ? kop_names[k] : "?", lcyc[l], double(lcyc[l]) / 1350.0);
+            if (k < 7u) { by_kind[k] += lcyc[l]; cnt_kind[k] += 1u; }
+            if (nprof <= 20u) {
+                std::printf("  step %2u [%-12s]: %8u cycles (%6.2f us @ 1.35 GHz)\n",
+                            l, k < 7u ? kop_names[k] : "?", lcyc[l], double(lcyc[l]) / 1350.0);
+            }
+        }
+        if (nprof > 20u) {
+            for (uint32_t k = 0u; k < 7u; ++k) {
+                if (cnt_kind[k] > 0u) {
+                    std::printf("  kind %-12s (%2u steps): %9llu cycles (%7.2f us @ 1.35 GHz)\n",
+                                kop_names[k], cnt_kind[k],
+                                static_cast<unsigned long long>(by_kind[k]), double(by_kind[k]) / 1350.0);
+                }
+            }
         }
     }
 
