@@ -198,6 +198,44 @@ static void run_strip_trisc1(const AuturboStripDesc &sd) {
         }
     }
 
+    if (sd.mode == AT_STRIP_MODE_ATTN_QK) {
+        // Multi-strip Q @ K_blk^T kept live in DST half 0 (rows [0..n_strips*stride_rows)),
+        // followed by in-place 32-lane Hardware SFPU scale -> row-max -> sub -> exp_neg -> row-sum!
+        // DST half 1 rows [256..256+stride_rows) hold m_blk; [320..320+stride_rows) hold l_blk.
+        const uint32_t stride_rows = g8 << 3;
+        tensix_instruction(TT_OP_SEMWAIT(STALL_MATH | STALL_SYNC, AT_SEM_EMPTY, 1u));
+        tensix_instruction(TT_OP_SEMGET(AT_SEM_EMPTY));
+        tensix_instruction(TT_OP_SEMWAIT(STALL_MATH | STALL_SYNC, AT_SEM_EMPTY, 1u));
+        tensix_instruction(TT_OP_SEMGET(AT_SEM_EMPTY));
+
+        tensix_instruction(TT_OP_SETC16(1u, 0u));
+        tensix_instruction(TT_OP_ZEROACC(2u, 0u, 0u, 0u, 0u));
+        tensix_instruction(TT_OP_ZEROACC(2u, 0u, 0u, 0u, 1u));
+        for (uint32_t s = 0u; s < sd.n_strips; ++s) {
+            diag().bc[1] = s;
+            tensix_instruction(TT_OP_SETC16(1u, s * stride_rows));
+            strip_math_k_loop(g8, d_last, sd.k_tiles, sd.phases);
+        }
+
+        TTI_STALLWAIT(STALL_SFPU, WAIT_FPU);
+        TTI_SETC16(1u, 0u);
+        for (uint32_t b = 0u; b < b4; ++b) {
+            at_sfpu_scale_rowmax_init(4u * b, 256u + 4u * b, sd.sfpu_scale_bits);
+            for (uint32_t s = 1u; s < sd.n_strips; ++s) {
+                at_sfpu_scale_rowmax_acc(s * stride_rows + 4u * b, 256u + 4u * b, sd.sfpu_scale_bits);
+            }
+            at_sfpu_sub_exp_rowsum_init(4u * b, 256u + 4u * b, 320u + 4u * b);
+            for (uint32_t s = 1u; s < sd.n_strips; ++s) {
+                at_sfpu_sub_exp_rowsum_acc(s * stride_rows + 4u * b, 256u + 4u * b, 320u + 4u * b);
+            }
+        }
+        TTI_STALLWAIT(STALL_SYNC, WAIT_SFPU);
+        tensix_instruction(TT_OP_SEMPOST(AT_SEM_FILLED));
+        wait_tensix(WAIT_FPU | WAIT_SFPU);
+        TTI_SETC16(1u, 0u);
+        return;
+    }
+
     if (is_gu) {
         // Dual-DST fused Gate+Up -> 32-lane Hardware SFPU SwiGLU/GeGLU in-place into DST half 0!
         for (uint32_t s = 0u; s < sd.n_strips; ++s) {
@@ -246,9 +284,12 @@ static void run_strip_trisc1(const AuturboStripDesc &sd) {
         tensix_instruction(TT_OP_SETC16(1u, d_off));
         tensix_instruction(TT_OP_ZEROACC(2u, 0u, 0u, 0u, half));
         strip_math_k_loop(g8, d_last, sd.k_tiles, sd.phases);
-        if (sd.sfpu_act != AT_ACT_NONE) {
+        if (sd.sfpu_act != AT_ACT_NONE || sd.sfpu_scale_bits != 0u) {
             TTI_STALLWAIT(STALL_SFPU, WAIT_FPU);
             TTI_SETC16(1u, 0u);
+            if (sd.sfpu_scale_bits != 0u) {
+                for (uint32_t b = 0u; b < b4; ++b) at_sfpu_scale_inplace(d_off + 4u * b, sd.sfpu_scale_bits);
+            }
             if (sd.sfpu_act == AT_ACT_GELU) {
                 for (uint32_t b = 0u; b < b4; ++b) at_sfpu_gelu_tanh(d_off + 4u * b);
             } else if (sd.sfpu_act == AT_ACT_SILU) {
@@ -280,6 +321,44 @@ static void run_strip_trisc2(const AuturboStripDesc &sd) {
     TTI_SETADCXX(4u, 15u, 0u);
 
     const bool is_gu = (sd.sfpu_act == AT_ACT_SWIGLU_GU || sd.sfpu_act == AT_ACT_GEGLU_GU);
+    if (sd.mode == AT_STRIP_MODE_ATTN_QK) {
+        const uint32_t stride_rows = g8 << 3;
+        tensix_instruction(TT_OP_SEMWAIT(STALL_PACK | STALL_THCON | STALL_CFG | STALL_SYNC, AT_SEM_FILLED, 1u));
+        tensix_instruction(TT_OP_SEMGET(AT_SEM_FILLED));
+        for (uint32_t s = 0u; s < sd.n_strips; ++s) {
+            diag().bc[2] = s;
+            TTI_STALLWAIT(STALL_CFG | STALL_THCON, WAIT_PACK);
+            set_base_pipelined(L1Base::Pack, sd.out_addr + s * strip_out_b);
+            TTI_NOP;
+            TTI_NOP;
+            TTI_NOP;
+            tensix_instruction(TT_OP_SETADC(4u, 0u, 1u, s * stride_rows));
+            for (uint32_t b = 0u; b + 1u < b4; ++b) {
+                TTI_PACR(0u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+            }
+            TTI_PACR(0u, 0u, 0u, 2u, 0u, 0u, 0xFu, 0u, 0u, 0u, 0u, 1u);
+        }
+        // Pack m_blk (DST row 256) and l_blk (DST row 320) to sd.aux_out_addr.
+        const uint32_t aux_dst_rows[2] = {256u, 320u};
+        for (uint32_t a = 0u; a < 2u; ++a) {
+            TTI_STALLWAIT(STALL_CFG | STALL_THCON, WAIT_PACK);
+            set_base_pipelined(L1Base::Pack, sd.aux_out_addr + a * strip_out_b);
+            TTI_NOP;
+            TTI_NOP;
+            TTI_NOP;
+            tensix_instruction(TT_OP_SETADC(4u, 0u, 1u, aux_dst_rows[a]));
+            for (uint32_t b = 0u; b + 1u < b4; ++b) {
+                TTI_PACR(0u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+            }
+            TTI_PACR(0u, 0u, 0u, 2u, 0u, 0u, 0xFu, 0u, 0u, 0u, 0u, 1u);
+        }
+        tensix_instruction(TT_OP_STALLWAIT(STALL_SYNC, WAIT_PACK));
+        tensix_instruction(TT_OP_SEMPOST(AT_SEM_EMPTY));
+        tensix_instruction(TT_OP_SEMPOST(AT_SEM_EMPTY));
+        wait_tensix(WAIT_PACK);
+        return;
+    }
+
     for (uint32_t s = 0u; s < sd.n_strips; ++s) {
         diag().bc[2] = s;
         const uint32_t dst_row = is_gu ? 0u : ((s & 1u) ? 256u : 0u);

@@ -140,12 +140,90 @@ def estimate_flash_attn_layer(
     else:
         heads_per_tile = (num_q_heads + active_tiles - 1) // active_tiles
         rows_per_tile = seq
-    # Uncached L1 K+V head load (~26 cyc/word) once per head + Q load + 1-cycle SRAM 2-pass compute.
-    kv_load_cyc = heads_per_tile * (2 * seq * head_dim) * 26.0
-    q_load_cyc = heads_per_tile * rows_per_tile * head_dim * 26.0
-    compute_cyc = heads_per_tile * rows_per_tile * (seq * head_dim * 5.0 + seq * 28.0)
+    if seq * head_dim <= 512 and seq <= 64 and head_dim <= 64:
+        # Uncached L1 K+V head load (~26 cyc/word) once per head + Q load + 1-cycle SRAM 2-pass compute.
+        kv_load_cyc = heads_per_tile * (2 * seq * head_dim) * 26.0
+        q_load_cyc = heads_per_tile * rows_per_tile * head_dim * 26.0
+        compute_cyc = heads_per_tile * rows_per_tile * (seq * head_dim * 5.0 + seq * 28.0)
+    else:
+        # Exceeds BRISC stack SRAM: uncached L1 reads on every (qi, ki, d)!
+        kv_load_cyc = heads_per_tile * rows_per_tile * (2 * seq * head_dim) * 28.0
+        q_load_cyc = heads_per_tile * rows_per_tile * head_dim * 26.0
+        compute_cyc = heads_per_tile * rows_per_tile * (seq * head_dim * 8.0 + seq * 60.0)
     noc_cyc = _sync_mcast_cycles(spec, active_tiles, seq * num_q_heads * head_dim * 4)
     return kv_load_cyc + q_load_cyc + compute_cyc + noc_cyc
+
+
+def estimate_fpu_flash_attn_layer(
+    spec: TargetSpec,
+    seq: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    active_tiles: int,
+    causal: bool = False,
+) -> float:
+    """Silicon-calibrated cycle estimate for Tiled 3-TRISC Tensix FPU + 32-lane HW SFPU FlashAttention."""
+    if active_tiles >= num_q_heads:
+        tiles_per_head = active_tiles // num_q_heads
+        rows_per_tile = (seq + tiles_per_head - 1) // tiles_per_head
+        heads_per_tile = 1
+    else:
+        heads_per_tile = (num_q_heads + active_tiles - 1) // active_tiles
+        rows_per_tile = seq
+    bq_chunks = max(1, (rows_per_tile + 63) // 64)
+    bq = min(64, rows_per_tile)
+    g8 = max(1, ((bq + 7) // 8))
+    kt_d = max(4, ((head_dim + 63) // 64) * 4)
+    d_strips = max(1, (head_dim + 15) // 16)
+    n_k_blocks = (seq + 63) // 64
+    eff_k_blocks = max(1.0, n_k_blocks * (0.6 if causal else 1.0))
+
+    # Collaborative multi-tile parallel pack of K_blk + V_blk (16x16 BF16 faces) per BK=64 block.
+    faces_per_blk = num_kv_heads * (4 * kt_d + d_strips * 4)
+    faces_per_tile = max(1, (faces_per_blk + active_tiles - 1) // active_tiles)
+    kv_pack_cyc = n_k_blocks * (
+        faces_per_tile * 256 * 14.0
+        + _sync_mcast_cycles(spec, active_tiles, faces_per_blk * 512)
+    )
+    # Per-tile Q pack + 3-TRISC FPU Q@K^T + HW SFPU Softmax + BF16 P pack + FPU P@V + online merge.
+    q_pack_cyc = heads_per_tile * rows_per_tile * head_dim * 16.0
+    qk_fpu_cyc = 1800.0 + 4 * kt_d * g8 * 28.0 + g8 * 4 * 140.0
+    p_pack_cyc = bq * 64 * 12.0
+    pv_fpu_cyc = 1800.0 + d_strips * 4 * g8 * 28.0
+    merge_cyc = bq * head_dim * 16.0
+    per_blk_cyc = qk_fpu_cyc + p_pack_cyc + pv_fpu_cyc + merge_cyc
+    compute_cyc = q_pack_cyc + heads_per_tile * bq_chunks * eff_k_blocks * per_blk_cyc
+    out_noc_cyc = _sync_mcast_cycles(spec, active_tiles, seq * num_q_heads * head_dim * 4)
+    return kv_pack_cyc + compute_cyc + out_noc_cyc
+
+
+def estimate_bmm_layer(
+    spec: TargetSpec,
+    m_rows: int,
+    k_per_head: int,
+    n_per_head: int,
+    num_heads_a: int,
+    num_heads_b: int,
+    active_tiles: int,
+) -> float:
+    """Silicon-calibrated cycle estimate for 3-TRISC Tensix FPU BatchedMatMul."""
+    if active_tiles >= num_heads_a:
+        tph = active_tiles // num_heads_a
+        rows_per_tile = (m_rows + tph - 1) // tph
+        heads_per_tile = 1
+    else:
+        heads_per_tile = (num_heads_a + active_tiles - 1) // active_tiles
+        rows_per_tile = m_rows
+    kt_k = max(4, ((k_per_head + 63) // 64) * 4)
+    n_blocks = max(1, (n_per_head + 63) // 64)
+    g8 = max(1, (min(64, rows_per_tile) + 7) // 8)
+    faces_per_blk = num_heads_b * 4 * kt_k
+    faces_per_tile = max(1, (faces_per_blk + active_tiles - 1) // active_tiles)
+    b_pack_cyc = n_blocks * (faces_per_tile * 256 * 14.0 + _sync_mcast_cycles(spec, active_tiles, faces_per_blk * 512))
+    fpu_cyc = heads_per_tile * n_blocks * (1800.0 + 4 * kt_k * g8 * 28.0)
+    out_noc_cyc = _sync_mcast_cycles(spec, active_tiles, m_rows * num_heads_a * n_per_head * 4)
+    return b_pack_cyc + fpu_cyc + out_noc_cyc
 
 
 def estimate_rope_layer(

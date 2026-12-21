@@ -97,6 +97,8 @@
 #define AT_OP_PING             1u
 #define AT_OP_PARK             2u
 #define AT_OP_RUN_MODEL        3u
+#define AT_HOST_DMA_BYTES      (2u << 20)
+#define AT_HOST_DMA_IN_OFFSET  (1u << 20)
 
 // TRISC mailbox protocol (32 bytes at end of each TRISC region).
 #define AT_TRISC_MAILBOX(tr) \
@@ -139,6 +141,11 @@
 #define AT_KOP_GATED_ACT       4u
 #define AT_KOP_IM2COL          5u
 #define AT_KOP_CONCAT_C        6u
+#define AT_KOP_BMM             7u
+
+// 3-TRISC STRIP_MM execution modes.
+#define AT_STRIP_MODE_STD      0u
+#define AT_STRIP_MODE_ATTN_QK  1u
 
 // Gated / binary elementwise modes for AT_KOP_GATED_ACT.
 #define AT_GATED_NONE          0u
@@ -210,7 +217,10 @@ struct AuturboStripDesc {
     uint32_t phases;
     uint32_t w_format;
     uint32_t sfpu_act;
-    uint32_t pad[6];
+    uint32_t sfpu_scale_bits;
+    uint32_t aux_out_addr;
+    uint32_t mode;
+    uint32_t pad[3];
 };
 
 struct AuturboMmDiag {

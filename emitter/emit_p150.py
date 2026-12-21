@@ -35,7 +35,10 @@ ROOT = Path(__file__).resolve().parent.parent
 FMT_CODE = {"BF16": 5, "BFP8": 6, "BFP4": 7}
 ACT_CODE = {"NONE": 0, "GELU": 1, "SILU": 2, "RELU": 3, "SWIGLU_GU": 4, "GEGLU_GU": 5}
 NORM_CODE = {"NONE": 0, "LAYERNORM": 1, "RMSNORM": 2}
-KOP_CODE = {"LINEAR_FUSED": 0, "NORM": 1, "ROPE": 2, "FLASH_ATTN": 3, "GATED_ACT": 4, "IM2COL": 5, "CONCAT_C": 6}
+KOP_CODE = {
+    "LINEAR_FUSED": 0, "NORM": 1, "ROPE": 2, "FLASH_ATTN": 3,
+    "GATED_ACT": 4, "IM2COL": 5, "CONCAT_C": 6, "BMM": 7,
+}
 GATED_CODE = {"NONE": 0, "SWIGLU": 1, "GEGLU": 2, "MUL": 3, "ADD": 4}
 
 
@@ -199,6 +202,9 @@ def generate_schedule_header(schedule: ATSchedule, spec: TargetSpec) -> str:
     x_tiled_bytes = scratch_map["scratch_x_tiled"].size
     strip_out_addr = scratch_map["scratch_strip_out"].addr
     compact_bf16_addr = scratch_map["scratch_compact_bf16"].addr
+    fpu_dyn_reg = scratch_map.get("scratch_fpu_dyn")
+    fpu_dyn_addr = fpu_dyn_reg.addr if fpu_dyn_reg is not None else 0
+    fpu_dyn_bytes = fpu_dyn_reg.size if fpu_dyn_reg is not None else 0
 
     in_region = scratch_map[f"ssa_{schedule.input_tensor}"]
     out_region = scratch_map[f"ssa_{schedule.output_tensor}"]
@@ -263,6 +269,8 @@ def generate_schedule_header(schedule: ATSchedule, spec: TargetSpec) -> str:
         "    uint32_t out_l1_addrs[3];",
         "    uint32_t out_n_logical[3];",
         "    uint32_t out_strip_end[3];",
+        "    uint32_t attn_fpu;",
+        "    uint32_t bmm_transpose_b;",
         "};",
         "",
         "struct AtTileShard {",
@@ -284,6 +292,8 @@ def generate_schedule_header(schedule: ATSchedule, spec: TargetSpec) -> str:
         f"static constexpr uint32_t AT_MODEL_X_TILED_BYTES = {x_tiled_bytes}u;",
         f"static constexpr uint32_t AT_MODEL_STRIP_OUT_ADDR = 0x{strip_out_addr:08x}u;",
         f"static constexpr uint32_t AT_MODEL_COMPACT_BF16_ADDR = 0x{compact_bf16_addr:08x}u;",
+        f"static constexpr uint32_t AT_MODEL_FPU_DYN_ADDR = 0x{fpu_dyn_addr:08x}u;",
+        f"static constexpr uint32_t AT_MODEL_FPU_DYN_BYTES = {fpu_dyn_bytes}u;",
         "",
         "static constexpr AtLayerDesc AT_MODEL_LAYERS[AT_MODEL_NUM_LAYERS] = {",
     ]
@@ -326,7 +336,8 @@ def generate_schedule_header(schedule: ATSchedule, spec: TargetSpec) -> str:
             f"{1 if lyr.out_to_xtiled else 0}u, {shard_row}u, {out_count}u, "
             f"{{0x{out_addrs[0]:08x}u, 0x{out_addrs[1]:08x}u, 0x{out_addrs[2]:08x}u}}, "
             f"{{{out_ns[0]}u, {out_ns[1]}u, {out_ns[2]}u}}, "
-            f"{{{strip_ends[0]}u, {strip_ends[1]}u, {strip_ends[2]}u}}}},"
+            f"{{{strip_ends[0]}u, {strip_ends[1]}u, {strip_ends[2]}u}}, "
+            f"{1 if lyr.attn_fpu else 0}u, {1 if lyr.bmm_transpose_b else 0}u}},"
         )
     lines.append("};")
     lines.append("")
@@ -650,9 +661,252 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
             const float *K = l1_f32(lyr.src1_l1_addr);
             const float *V = l1_f32(lyr.src2_l1_addr);
             float *out_v = l1_f32(lyr.output_l1_addr);
-            for (uint32_t h = 0u; h < lyr.num_q_heads; ++h) {
-                at_flash_attn_head(Q, K, V, out_v, lyr.n_logical, h * lyr.head_dim, lyr.m_logical,
-                                   lyr.num_q_heads, lyr.num_kv_heads, lyr.head_dim, h, lyr.attn_scale, lyr.causal != 0u);
+            if (lyr.attn_fpu != 0u) {
+                // Bit-exact Host Proxy for Tiled 3-TRISC Tensix FPU + 32-lane HW SFPU FlashAttention!
+                const uint32_t seq = lyr.m_logical;
+                const uint32_t hq = lyr.num_q_heads;
+                const uint32_t hkv = lyr.num_kv_heads;
+                const uint32_t dh = lyr.head_dim;
+                const uint32_t rep = hq / hkv;
+                const uint32_t kt_d = ((dh + 63u) / 64u) * 4u;
+                const uint32_t d_strips = (dh + 15u) / 16u;
+                const uint32_t d_pad = d_strips * 16u;
+                const uint32_t scale_bits = q4_bits(lyr.attn_scale);
+                const bool causal = (lyr.causal != 0u);
+                const uint32_t tph = (AT_MODEL_ACTIVE_TILES >= hq) ? (AT_MODEL_ACTIVE_TILES / hq) : 1u;
+                uint32_t a_face[16][16];
+                uint32_t b_row[16];
+
+                for (uint32_t h = 0u; h < hq; ++h) {
+                    const uint32_t kvh = h / rep;
+                    for (uint32_t sub = 0u; sub < tph; ++sub) {
+                        const uint32_t sub_q0 = (sub * seq) / tph;
+                        const uint32_t sub_q1 = ((sub + 1u) * seq) / tph;
+                        for (uint32_t qi0 = sub_q0; qi0 < sub_q1; qi0 += 64u) {
+                            const uint32_t qi1 = (qi0 + 64u < sub_q1) ? (qi0 + 64u) : sub_q1;
+                            const uint32_t bq = qi1 - qi0;
+                            const uint32_t nt = (bq + 7u) & ~7u;
+                            std::vector<uint16_t> q_bf16(bq * kt_d * 16u, 0u);
+                            for (uint32_t r = 0u; r < bq; ++r) {
+                                const float *qr = Q + (qi0 + r) * (hq * dh) + h * dh;
+                                for (uint32_t d = 0u; d < dh; ++d) {
+                                    q_bf16[r * kt_d * 16u + d] = at_pack_bf16(qr[d]);
+                                }
+                            }
+                            std::vector<float> o_acc(bq * d_pad, 0.0f);
+                            std::vector<float> m_acc(bq, -1.0e30f);
+                            std::vector<float> l_acc(bq, 0.0f);
+
+                            for (uint32_t kb = 0u; kb < seq; kb += 64u) {
+                                if (causal && kb >= qi1) continue;
+                                const uint32_t k_rem = seq - kb;
+                                const uint32_t n_k_valid = (k_rem < 64u) ? k_rem : 64u;
+                                const uint32_t k_strips = (n_k_valid + 15u) / 16u;
+                                const bool full_unmasked = (kb + 64u <= seq) && (!causal || (kb + 64u <= qi0));
+
+                                // Pack K_blk (k_strips strips of kt_d * 512 B) and V_blk (d_strips strips of 4 * 512 B).
+                                std::vector<uint8_t> k_blk(k_strips * kt_d * 512u, 0u);
+                                for (uint32_t ks = 0u; ks < k_strips; ++ks) {
+                                    const uint32_t n0 = kb + ks * 16u;
+                                    const uint32_t vn = (n0 < seq) ? ((seq - n0 < 16u) ? (seq - n0) : 16u) : 0u;
+                                    for (uint32_t kt = 0u; kt < kt_d; ++kt) {
+                                        const uint32_t k0 = kt * 16u;
+                                        const uint32_t vk = (k0 < dh) ? ((dh - k0 < 16u) ? (dh - k0) : 16u) : 0u;
+                                        auto *df = reinterpret_cast<uint16_t *>(k_blk.data() + (ks * kt_d + kt) * 512u);
+                                        if (vn > 0u && vk > 0u) {
+                                            at_pack_bf16_srca_face_t(K + n0 * (hkv * dh) + kvh * dh + k0, hkv * dh, df, vn, vk);
+                                        }
+                                    }
+                                }
+                                std::vector<uint8_t> v_blk(d_strips * 4u * 512u, 0u);
+                                for (uint32_t ds = 0u; ds < d_strips; ++ds) {
+                                    const uint32_t n0 = ds * 16u;
+                                    const uint32_t vn = (n0 < dh) ? ((dh - n0 < 16u) ? (dh - n0) : 16u) : 0u;
+                                    for (uint32_t kt = 0u; kt < 4u; ++kt) {
+                                        const uint32_t k0 = kb + kt * 16u;
+                                        const uint32_t vk = (k0 < seq) ? ((seq - k0 < 16u) ? (seq - k0) : 16u) : 0u;
+                                        auto *df = reinterpret_cast<uint16_t *>(v_blk.data() + (ds * 4u + kt) * 512u);
+                                        if (vk > 0u && vn > 0u) {
+                                            at_pack_bf16_srca_face_nt(V + k0 * (hkv * dh) + kvh * dh + n0, hkv * dh, df, vk, vn);
+                                        }
+                                    }
+                                }
+
+                                // Q @ K_blk^T (FPU HiFi2 BF16) + scale!
+                                std::vector<uint32_t> s_bits(k_strips * nt * 16u, 0u);
+                                for (uint32_t ks = 0u; ks < k_strips; ++ks) {
+                                    const uint8_t *strip = k_blk.data() + ks * kt_d * 512u;
+                                    for (uint32_t r = 0u; r < bq; ++r) {
+                                        uint32_t dst[16] = {};
+                                        const uint16_t *xr = q_bf16.data() + r * kt_d * 16u;
+                                        for (uint32_t k = 0u; k < kt_d; ++k) {
+                                            unpack_strip_face_srca(strip, kt_d, k, AT_FMT_BF16, a_face);
+                                            for (uint32_t i = 0u; i < 16u; ++i) b_row[i] = uint32_t(xr[k * 16u + i]) << 3;
+                                            for (uint32_t ph = 0u; ph < 2u; ++ph) tt_mvmul_row_phase(a_face, b_row, ph, dst);
+                                        }
+                                        for (uint32_t i = 0u; i < 16u; ++i) {
+                                            s_bits[(ks * nt + r) * 16u + i] = q4_sfpu_mul(dst[i], scale_bits);
+                                        }
+                                    }
+                                }
+
+                                std::vector<float> m_blk(bq, -1.0e30f);
+                                std::vector<float> l_blk(bq, 0.0f);
+                                std::vector<uint16_t> p_xt(4u * nt * 16u, 0u);
+                                if (full_unmasked) {
+                                    // Bit-exact match of TRISC1 32-lane Hardware SFPU scale_rowmax + sub_exp_rowsum!
+                                    for (uint32_t r = 0u; r < bq; ++r) {
+                                        uint32_t mb = at_sfpu_reduce_max_16_host_exact(&s_bits[r * 16u]);
+                                        for (uint32_t ks = 1u; ks < 4u; ++ks) {
+                                            const uint32_t mk = at_sfpu_reduce_max_16_host_exact(&s_bits[(ks * nt + r) * 16u]);
+                                            mb = at_sfpu_max_bits(mk, mb);
+                                        }
+                                        m_blk[r] = q4_float(mb);
+                                        uint32_t lb = 0u;
+                                        for (uint32_t ks = 0u; ks < 4u; ++ks) {
+                                            uint32_t pe[16];
+                                            for (uint32_t i = 0u; i < 16u; ++i) {
+                                                const uint32_t diff = q4_sfpu_mad(s_bits[(ks * nt + r) * 16u + i], 0x3F800000u, mb ^ 0x80000000u);
+                                                pe[i] = at_sfpu_exp_neg_bits_host_exact(diff);
+                                                p_xt[(ks * nt + r) * 16u + i] = at_pack_bf16(q4_float(pe[i]));
+                                            }
+                                            const uint32_t lk = at_sfpu_reduce_sum_16_host_exact(pe);
+                                            lb = (ks == 0u) ? lk : q4_sfpu_mad(lk, 0x3F800000u, lb);
+                                        }
+                                        l_blk[r] = q4_float(lb);
+                                    }
+                                } else {
+                                    std::vector<float> s_f32(k_strips * nt * 16u, 0.0f);
+                                    for (size_t idx = 0; idx < s_bits.size(); ++idx) s_f32[idx] = q4_float(s_bits[idx]);
+                                    at_masked_block_softmax_bf16(s_f32.data(), k_strips, nt, bq, qi0, kb, seq, causal,
+                                                                 m_blk.data(), l_blk.data(), p_xt.data());
+                                }
+
+                                // O_blk = P_blk @ V_blk (FPU HiFi2 BF16) + online FlashAttention merge!
+                                std::vector<float> o_blk(d_strips * nt * 16u, 0.0f);
+                                for (uint32_t ds = 0u; ds < d_strips; ++ds) {
+                                    const uint8_t *strip = v_blk.data() + ds * 4u * 512u;
+                                    for (uint32_t r = 0u; r < bq; ++r) {
+                                        uint32_t dst[16] = {};
+                                        for (uint32_t k = 0u; k < 4u; ++k) {
+                                            unpack_strip_face_srca(strip, 4u, k, AT_FMT_BF16, a_face);
+                                            for (uint32_t i = 0u; i < 16u; ++i) {
+                                                b_row[i] = uint32_t(p_xt[(k * nt + r) * 16u + i]) << 3;
+                                            }
+                                            for (uint32_t ph = 0u; ph < 2u; ++ph) tt_mvmul_row_phase(a_face, b_row, ph, dst);
+                                        }
+                                        for (uint32_t i = 0u; i < 16u; ++i) {
+                                            o_blk[(ds * nt + r) * 16u + i] = q4_float(dst[i]);
+                                        }
+                                    }
+                                }
+
+                                for (uint32_t r = 0u; r < bq; ++r) {
+                                    if (kb == 0u) {
+                                        m_acc[r] = m_blk[r];
+                                        l_acc[r] = l_blk[r];
+                                        for (uint32_t ds = 0u; ds < d_strips; ++ds) {
+                                            for (uint32_t i = 0u; i < 16u; ++i) {
+                                                o_acc[r * d_pad + ds * 16u + i] = o_blk[(ds * nt + r) * 16u + i];
+                                            }
+                                        }
+                                    } else {
+                                        const float m_old = m_acc[r];
+                                        const float m_new = (m_blk[r] > m_old) ? m_blk[r] : m_old;
+                                        const float alpha = q4_exp(q4_sub(m_old, m_new));
+                                        const float beta = q4_exp(q4_sub(m_blk[r], m_new));
+                                        l_acc[r] = q4_fma(l_acc[r], alpha, q4_mul(l_blk[r], beta));
+                                        for (uint32_t ds = 0u; ds < d_strips; ++ds) {
+                                            for (uint32_t i = 0u; i < 16u; ++i) {
+                                                const uint32_t d = ds * 16u + i;
+                                                o_acc[r * d_pad + d] = q4_fma(o_acc[r * d_pad + d], alpha,
+                                                                              q4_mul(o_blk[(ds * nt + r) * 16u + i], beta));
+                                            }
+                                        }
+                                        m_acc[r] = m_new;
+                                    }
+                                }
+                            }
+                            for (uint32_t r = 0u; r < bq; ++r) {
+                                const float inv_l = q4_recip(l_acc[r]);
+                                float *orow = out_v + (qi0 + r) * lyr.n_logical + h * dh;
+                                for (uint32_t d = 0u; d < dh; ++d) {
+                                    orow[d] = q4_mul(o_acc[r * d_pad + d], inv_l);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (uint32_t h = 0u; h < lyr.num_q_heads; ++h) {
+                    at_flash_attn_head(Q, K, V, out_v, lyr.n_logical, h * lyr.head_dim, lyr.m_logical,
+                                       lyr.num_q_heads, lyr.num_kv_heads, lyr.head_dim, h, lyr.attn_scale, lyr.causal != 0u);
+                }
+            }
+        } else if (lyr.op_kind == AT_KOP_BMM) {
+            // Bit-exact Host Proxy for general 3-TRISC Tensix FPU BatchedMatMul!
+            const float *A = l1_f32(lyr.input_l1_addr);
+            const float *B = l1_f32(lyr.src1_l1_addr);
+            float *out_v = l1_f32(lyr.output_l1_addr);
+            const uint32_t m_tot = lyr.m_logical;
+            const uint32_t ha = lyr.num_q_heads;
+            const uint32_t hb = lyr.num_kv_heads;
+            const uint32_t rep = ha / hb;
+            const uint32_t kh = lyr.head_dim;
+            const uint32_t nh = lyr.n_logical / ha;
+            const uint32_t kt_k = ((kh + 63u) / 64u) * 4u;
+            const bool tb = (lyr.bmm_transpose_b != 0u);
+            const uint32_t scale_bits = (lyr.attn_scale != 1.0f) ? q4_bits(lyr.attn_scale) : 0u;
+            uint32_t a_face[16][16];
+            uint32_t b_row[16];
+            for (uint32_t h = 0u; h < ha; ++h) {
+                const uint32_t bh = h / rep;
+                std::vector<uint16_t> a_bf16(m_tot * kt_k * 16u, 0u);
+                for (uint32_t r = 0u; r < m_tot; ++r) {
+                    const float *ar = A + r * (ha * kh) + h * kh;
+                    for (uint32_t k = 0u; k < kh; ++k) a_bf16[r * kt_k * 16u + k] = at_pack_bf16(ar[k]);
+                }
+                for (uint32_t nb = 0u; nb < nh; nb += 64u) {
+                    const uint32_t n_rem = nh - nb;
+                    const uint32_t n_valid = (n_rem < 64u) ? n_rem : 64u;
+                    const uint32_t n_strips = (n_valid + 15u) / 16u;
+                    std::vector<uint8_t> b_blk(n_strips * kt_k * 512u, 0u);
+                    for (uint32_t ns = 0u; ns < n_strips; ++ns) {
+                        const uint32_t n0 = nb + ns * 16u;
+                        const uint32_t vn = (n0 < nh) ? ((nh - n0 < 16u) ? (nh - n0) : 16u) : 0u;
+                        for (uint32_t kt = 0u; kt < kt_k; ++kt) {
+                            const uint32_t k0 = kt * 16u;
+                            const uint32_t vk = (k0 < kh) ? ((kh - k0 < 16u) ? (kh - k0) : 16u) : 0u;
+                            auto *df = reinterpret_cast<uint16_t *>(b_blk.data() + (ns * kt_k + kt) * 512u);
+                            if (vn > 0u && vk > 0u) {
+                                if (tb) {
+                                    at_pack_bf16_srca_face_t(B + n0 * (hb * kh) + bh * kh + k0, hb * kh, df, vn, vk);
+                                } else {
+                                    at_pack_bf16_srca_face_nt(B + k0 * (hb * nh) + bh * nh + n0, hb * nh, df, vk, vn);
+                                }
+                            }
+                        }
+                    }
+                    for (uint32_t ns = 0u; ns < n_strips; ++ns) {
+                        const uint8_t *strip = b_blk.data() + ns * kt_k * 512u;
+                        for (uint32_t r = 0u; r < m_tot; ++r) {
+                            uint32_t dst[16] = {};
+                            const uint16_t *xr = a_bf16.data() + r * kt_k * 16u;
+                            for (uint32_t k = 0u; k < kt_k; ++k) {
+                                unpack_strip_face_srca(strip, kt_k, k, AT_FMT_BF16, a_face);
+                                for (uint32_t i = 0u; i < 16u; ++i) b_row[i] = uint32_t(xr[k * 16u + i]) << 3;
+                                for (uint32_t ph = 0u; ph < 2u; ++ph) tt_mvmul_row_phase(a_face, b_row, ph, dst);
+                            }
+                            for (uint32_t i = 0u; i < 16u; ++i) {
+                                const uint32_t col = nb + ns * 16u + i;
+                                if (col >= nh) continue;
+                                uint32_t v = dst[i];
+                                if (scale_bits != 0u) v = q4_sfpu_mul(v, scale_bits);
+                                out_v[r * lyr.n_logical + h * nh + col] = q4_float(v);
+                            }
+                        }
+                    }
+                }
             }
         } else if (lyr.op_kind == AT_KOP_GATED_ACT) {
             const float *a = l1_f32(lyr.input_l1_addr);
@@ -819,21 +1073,21 @@ int main(int argc, char **argv) {
         const uint32_t nprof = (AT_MODEL_NUM_LAYERS < AT_MAX_PROFILE_LAYERS) ? AT_MODEL_NUM_LAYERS : AT_MAX_PROFILE_LAYERS;
         std::vector<uint32_t> lcyc(nprof, 0u);
         dev.read_l1(0, AT_LAYER_CYCLES_ADDR, lcyc.data(), nprof * 4u);
-        static constexpr const char *kop_names[7] = {
-            "LINEAR_FUSED", "NORM", "ROPE", "FLASH_ATTN", "GATED_ACT", "IM2COL", "CONCAT_C"
+        static constexpr const char *kop_names[8] = {
+            "LINEAR_FUSED", "NORM", "ROPE", "FLASH_ATTN", "GATED_ACT", "IM2COL", "CONCAT_C", "BMM"
         };
-        uint64_t by_kind[7] = {};
-        uint32_t cnt_kind[7] = {};
+        uint64_t by_kind[8] = {};
+        uint32_t cnt_kind[8] = {};
         for (uint32_t l = 0u; l < nprof; ++l) {
             const uint32_t k = AT_MODEL_LAYERS[l].op_kind;
-            if (k < 7u) { by_kind[k] += lcyc[l]; cnt_kind[k] += 1u; }
+            if (k < 8u) { by_kind[k] += lcyc[l]; cnt_kind[k] += 1u; }
             if (nprof <= 20u) {
                 std::printf("  step %2u [%-12s]: %8u cycles (%6.2f us @ 1.35 GHz)\n",
-                            l, k < 7u ? kop_names[k] : "?", lcyc[l], double(lcyc[l]) / 1350.0);
+                            l, k < 8u ? kop_names[k] : "?", lcyc[l], double(lcyc[l]) / 1350.0);
             }
         }
         if (nprof > 20u) {
-            for (uint32_t k = 0u; k < 7u; ++k) {
+            for (uint32_t k = 0u; k < 8u; ++k) {
                 if (cnt_kind[k] > 0u) {
                     std::printf("  kind %-12s (%2u steps): %9llu cycles (%7.2f us @ 1.35 GHz)\n",
                                 kop_names[k], cnt_kind[k],

@@ -18,6 +18,7 @@ SUPPORTED_OPS = frozenset({
     "Linear",
     "MatMul",
     "BatchMatMul",
+    "BatchedMatMul",
     "Conv2d",
     "BatchNorm2d",
     "Im2Col",

@@ -163,6 +163,9 @@ class FusedLayerPlan:
     extra_output_tensors: List[str] = field(default_factory=list)
     extra_output_l1_addrs: List[int] = field(default_factory=list)
     extra_output_n_logical: List[int] = field(default_factory=list)
+    # Phase 1: Tiled 3-TRISC Tensix FPU + 32-lane HW SFPU FlashAttention & general BatchedMatMul.
+    attn_fpu: bool = False
+    bmm_transpose_b: bool = False
 
 
 @dataclass

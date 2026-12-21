@@ -44,9 +44,9 @@ constexpr uint32_t pcie_coord = 19u | (24u << 6);
 constexpr uint32_t reg_window = 200u;
 static_assert(reg_window < 201u && reg_window >= AT_MAX_TILES, "TLB 201 reserved for KMD");
 
-constexpr uint64_t host_bytes = 256ull << 10; // 256 KiB DMA buffer: [0..64) status, [64..128K) output, [128K..256K) input
+constexpr uint64_t host_bytes = AT_HOST_DMA_BYTES; // 2 MiB DMA buffer: [0..64) status, [64..1M) output, [1M..2M) input
 constexpr uint64_t host_out_offset = 64ull;
-constexpr uint64_t host_in_offset = 128ull << 10;
+constexpr uint64_t host_in_offset = AT_HOST_DMA_IN_OFFSET;
 constexpr uint64_t sim_host_physical = 0x900000000000ull;
 constexpr uint32_t sim_poll_clocks = 256u;
 

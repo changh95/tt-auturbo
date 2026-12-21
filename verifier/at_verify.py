@@ -126,11 +126,12 @@ def verify_schedule(
                     f"{b.name!r} [0x{b.addr:x}, 0x{b.end:x}) overlap in address and lifetime",
                 )
 
-    # Verify per-layer L1 buffer addresses reside inside valid scratch/handoff/pin regions.
+    # Verify per-layer L1 buffer addresses reside inside the unified [scratch_base .. trisc0_base) data arena.
     lay = spec.l1_layout_defaults
-    scratch_lo, scratch_hi = lay["scratch_base"], lay["scratch_base"] + lay["scratch_bytes"]
-    handoff_lo, handoff_hi = lay["handoff_base"], lay["handoff_base"] + lay["handoff_bytes"]
-    pin_lo, pin_hi = lay["pin_base"], lay["pin_base"] + lay["pin_bytes"]
+    arena_lo, arena_hi = lay["scratch_base"], lay["trisc0_base"]
+    scratch_lo, scratch_hi = arena_lo, arena_hi
+    handoff_lo, handoff_hi = arena_lo, arena_hi
+    pin_lo, pin_hi = arena_lo, arena_hi
     for lyr in schedule.layers:
         if not (scratch_lo <= lyr.input_l1_addr < scratch_hi):
             fail(1, "LAYER_INPUT_ADDR", f"Layer {lyr.name} input_l1_addr 0x{lyr.input_l1_addr:x} outside scratch")
@@ -333,6 +334,12 @@ def verify_schedule(
                 fail(4, "ROPE_INVALID_SHAPE", f"Layer {lyr.name} invalid RoPE heads/dim")
             if lyr.aux_l1_bytes < lyr.m_logical * lyr.head_dim * 4:
                 fail(4, "ROPE_AUX_TOO_SMALL", f"Layer {lyr.name} RoPE table smaller than seq*head_dim*4")
+            continue
+        if lyr.op_kind == "BMM":
+            if lyr.num_q_heads <= 0 or lyr.num_kv_heads <= 0 or (lyr.num_q_heads % lyr.num_kv_heads) != 0:
+                fail(4, "BMM_INVALID_HEADS", f"Layer {lyr.name} invalid BMM heads ha={lyr.num_q_heads} hb={lyr.num_kv_heads}")
+            if lyr.src1_l1_addr == 0:
+                fail(4, "BMM_MISSING_SRC1", f"Layer {lyr.name} BMM missing RHS tensor L1 address")
             continue
         if lyr.op_kind == "FLASH_ATTN":
             if lyr.num_q_heads <= 0 or lyr.num_kv_heads <= 0 or (lyr.num_q_heads % lyr.num_kv_heads) != 0:

@@ -37,7 +37,9 @@ from optimizer.l1_planner import (
     plan_weights_and_handoff,
 )
 from targets.blackhole_p150.cost_model import (
+    estimate_bmm_layer,
     estimate_flash_attn_layer,
+    estimate_fpu_flash_attn_layer,
     estimate_linear_layer,
     estimate_norm_layer,
     estimate_rope_layer,
@@ -76,6 +78,7 @@ class _RawStep:
     im2col_attrs: Dict[str, int] = field(default_factory=dict)
     concat_c0: int = 0
     concat_c1: int = 0
+    bmm_transpose_b: bool = False
 
 
 def _lower_dag_to_steps(graph: ATGraph) -> List[_RawStep]:
@@ -227,6 +230,25 @@ def _lower_dag_to_steps(graph: ATGraph) -> List[_RawStep]:
                     head_dim=int(n.attrs["head_dim"]),
                     causal=bool(n.attrs.get("causal", False)),
                     attn_scale=float(n.attrs["scale"]),
+                )
+            )
+            continue
+
+        # 4b. General BatchedMatMul (3-TRISC Tensix FPU dynamic [B, H_a, M, K] @ [B, H_b, K, N])
+        if n.op_type == "BatchedMatMul":
+            consumed_ids.add(n.op_id)
+            steps.append(
+                _RawStep(
+                    op_kind="BMM",
+                    source_op_ids=[n.op_id],
+                    input_tensor=n.inputs[0],
+                    src1_tensor=n.inputs[1],
+                    output_tensor=n.outputs[0],
+                    num_q_heads=int(n.attrs["num_heads_a"]),
+                    num_kv_heads=int(n.attrs["num_heads_b"]),
+                    head_dim=int(n.attrs["k"]),
+                    attn_scale=float(n.attrs.get("scale", 1.0)),
+                    bmm_transpose_b=bool(n.attrs.get("transpose_b", False)),
                 )
             )
             continue
@@ -399,16 +421,18 @@ def _mark_xtiled_producer_consumer(steps: List[_RawStep], graph: ATGraph, spec: 
             for k in range(i + 1, max_cidx)
         )
 
+        m_out_st, _ = _tensor_rows_cols(graph.tensors[st.output_tensor].shape)
         if st.op_kind == "NORM":
-            st.norm_to_xtiled = all_lin_input and (not xt_clobbered)
+            st.norm_to_xtiled = all_lin_input and (not xt_clobbered) and (m_out_st <= 64)
         elif st.op_kind == "LINEAR_FUSED":
             m_out, n_log = _tensor_rows_cols(graph.tensors[st.output_tensor].shape)
             n_pad = spec.pad_n(n_log)
             k_pad_next = spec.pad_k(n_log)
-            # Direct strip-to-x_tiled requires exact 16-col strip alignment and matching k_padded.
+            # Direct strip-to-x_tiled requires exact 16-col strip alignment, matching k_padded, and <=64 rows.
             st.out_to_xtiled = (
                 all_lin_input
                 and (not xt_clobbered)
+                and (m_out <= 64)
                 and (n_log > 0)
                 and ((n_log % tile_d) == 0)
                 and (n_pad == k_pad_next)
@@ -534,8 +558,8 @@ def schedule_graph(
             max_m_padded = max(max_m_padded, m_pad)
         else:
             l_fmt = "BF16"
-            l_fid = 1
-            if st.op_kind in ("FLASH_ATTN", "ROPE"):
+            l_fid = 2 if st.op_kind in ("BMM", "FLASH_ATTN") else 1
+            if st.op_kind in ("FLASH_ATTN", "ROPE", "BMM"):
                 max_parallelism = max(max_parallelism, st.num_q_heads * m_log)
 
         step_dims.append((m_log, m_pad, k_log, k_pad, n_log, n_pad, l_fmt, l_fid, extra_n_logs))
@@ -597,7 +621,51 @@ def schedule_graph(
             per_step_shards.append([(t, 0, 0) for t in range(active_tiles)])
             handoff_weight_reqs.append((i, 0, 0, 0, reuse_count))
 
-    # Static L1 allocation via Lifetime Interval Coloring + Knapsack Weight Pinning.
+    # Decide FPU vs Local-SRAM FlashAttention purely from the silicon-calibrated cost model,
+    # and compute exact FPU dynamic scratch requirements for FPU FlashAttention & BatchedMatMul.
+    attn_fpu_flags: List[bool] = [False] * len(steps)
+    fpu_dyn_bytes = 0
+    for i, st in enumerate(steps):
+        m_log, m_pad, k_log, k_pad, n_log, n_pad, l_fmt, l_fid, _extra_ns = step_dims[i]
+        if st.op_kind == "FLASH_ATTN":
+            c_sram = estimate_flash_attn_layer(spec, m_log, st.num_q_heads, st.head_dim, active_tiles)
+            c_fpu = estimate_fpu_flash_attn_layer(
+                spec, m_log, st.num_q_heads, st.num_kv_heads, st.head_dim, active_tiles, st.causal
+            )
+            use_fpu = c_fpu < c_sram
+            attn_fpu_flags[i] = use_fpu
+            if use_fpu:
+                kt_d = max(4, ((st.head_dim + 63) // 64) * 4)
+                d_strips = max(1, (st.head_dim + 15) // 16)
+                tph = max(1, active_tiles // st.num_q_heads) if active_tiles >= st.num_q_heads else 1
+                bq_max = min(64, (m_log + tph - 1) // tph)
+                nt_max = align_up(bq_max, 8)
+                need = (
+                    align_up(st.num_kv_heads * 4 * kt_d * 512, 64)
+                    + align_up(st.num_kv_heads * d_strips * 4 * 512, 64)
+                    + align_up(kt_d * nt_max * 32, 64)
+                    + align_up(4 * nt_max * 32, 64)
+                    + align_up(2 * nt_max * 64, 64)
+                    + align_up(bq_max * d_strips * 16 * 4, 64)
+                    + align_up(2 * bq_max * 4, 64) + 64
+                )
+                fpu_dyn_bytes = max(fpu_dyn_bytes, need)
+                max_m_padded = max(max_m_padded, nt_max)
+                max_k_padded = max(max_k_padded, max(64, kt_d * 16))
+        elif st.op_kind == "BMM":
+            kt_k = max(4, ((st.head_dim + 63) // 64) * 4)
+            tph = max(1, active_tiles // st.num_q_heads) if active_tiles >= st.num_q_heads else 1
+            bm_max = min(64, (m_log + tph - 1) // tph)
+            nt_max = align_up(bm_max, 8)
+            need = (
+                align_up(st.num_kv_heads * 4 * kt_k * 512, 64)
+                + align_up(kt_k * nt_max * 32, 64)
+            )
+            fpu_dyn_bytes = max(fpu_dyn_bytes, need)
+            max_m_padded = max(max_m_padded, nt_max)
+            max_k_padded = max(max_k_padded, max(64, kt_k * 16))
+
+    # Static L1 allocation via Lifetime Interval Coloring + Knapsack Weight Pinning inside unified 1,272 KiB arena.
     base_regions = build_base_persistent_regions(spec)
     scratch = allocate_ssa_scratch(
         spec=spec,
@@ -606,8 +674,11 @@ def schedule_graph(
         max_m_padded=max_m_padded,
         max_strips_per_tile=max_strips_per_tile_global,
         num_steps=len(steps),
+        fpu_dyn_bytes=fpu_dyn_bytes,
     )
-    weight_allocs, weight_regions = plan_weights_and_handoff(spec, handoff_weight_reqs)
+    weight_allocs, weight_regions = plan_weights_and_handoff(
+        spec, handoff_weight_reqs, arena_start=scratch.scratch_end_addr
+    )
 
     layers: List[FusedLayerPlan] = []
     noc_transfers: List[NoCTransfer] = []
@@ -735,8 +806,52 @@ def schedule_graph(
             for t in range(active_tiles):
                 tile_shards.append(TileShard(t, 0, 0, 0, 0, 0, 0, 0, 0, 0))
             if st.op_kind == "FLASH_ATTN":
-                step_cyc = estimate_flash_attn_layer(spec, m_log, st.num_q_heads, st.head_dim, active_tiles)
-                template = "L1_FLASH_ATTN_HEAD_SHARDED"
+                if attn_fpu_flags[i]:
+                    step_cyc = estimate_fpu_flash_attn_layer(
+                        spec, m_log, st.num_q_heads, st.num_kv_heads, st.head_dim, active_tiles, st.causal
+                    )
+                    template = "L1_FLASH_ATTN_FPU_SFPU"
+                    trisc_dispatches.append(
+                        TriscDispatch(
+                            step_idx=i,
+                            kernel_kind="STRIP_MM",
+                            trisc0_trips=4,
+                            trisc1_trips=4,
+                            trisc2_trips=4,
+                            cb_producers={
+                                "cb_src_a_w": "TRISC0",
+                                "cb_src_b_x": "TRISC0",
+                                "cb_dst_acc": "TRISC1",
+                                "cb_out_l1": "TRISC2",
+                            },
+                            bounded_wait=True,
+                        )
+                    )
+                else:
+                    step_cyc = estimate_flash_attn_layer(spec, m_log, st.num_q_heads, st.head_dim, active_tiles)
+                    template = "L1_FLASH_ATTN_HEAD_SHARDED"
+            elif st.op_kind == "BMM":
+                n_per_h = n_log // max(1, st.num_q_heads)
+                step_cyc = estimate_bmm_layer(
+                    spec, m_log, st.head_dim, n_per_h, st.num_q_heads, st.num_kv_heads, active_tiles
+                )
+                template = "L1_BMM_FPU_STRIP"
+                trisc_dispatches.append(
+                    TriscDispatch(
+                        step_idx=i,
+                        kernel_kind="STRIP_MM",
+                        trisc0_trips=4,
+                        trisc1_trips=4,
+                        trisc2_trips=4,
+                        cb_producers={
+                            "cb_src_a_w": "TRISC0",
+                            "cb_src_b_x": "TRISC0",
+                            "cb_dst_acc": "TRISC1",
+                            "cb_out_l1": "TRISC2",
+                        },
+                        bounded_wait=True,
+                    )
+                )
             elif st.op_kind == "ROPE":
                 step_cyc = estimate_rope_layer(spec, m_log, st.num_q_heads, st.head_dim, active_tiles)
                 template = "L1_ROPE_SPLIT_HALF"
@@ -888,6 +1003,8 @@ def schedule_graph(
                 extra_output_tensors=list(st.extra_output_tensors),
                 extra_output_l1_addrs=extra_out_addrs,
                 extra_output_n_logical=extra_ns,
+                attn_fpu=attn_fpu_flags[i],
+                bmm_transpose_b=st.bmm_transpose_b,
             )
         )
 

@@ -428,3 +428,100 @@ static inline void at_concat_c_one_row(const uint32_t *a_u32, const uint32_t *b_
     for (uint32_t i = 0u; i < c0; ++i) out_row[i] = ra[i];
     for (uint32_t i = 0u; i < c1; ++i) out_row[c0 + i] = rb[i];
 }
+
+// Pack one 16x16 BF16 SrcA face from row-major B^T[n, k] (e.g. K[n, k] for Q @ K^T).
+// Output layout matches Blackhole BF16 strip: dst_face[k * 16 + n] = bf16(src[n * row_stride + k]).
+static inline void at_pack_bf16_srca_face_t(const float *src, uint32_t row_stride, uint16_t *dst_face,
+                                            uint32_t valid_n, uint32_t valid_k) {
+    for (uint32_t k = 0u; k < 16u; ++k) {
+        uint16_t *dr = dst_face + k * 16u;
+        if (k < valid_k) {
+            for (uint32_t n = 0u; n < valid_n; ++n) {
+                dr[n] = at_pack_bf16(src[n * row_stride + k]);
+            }
+            for (uint32_t n = valid_n; n < 16u; ++n) {
+                dr[n] = 0u;
+            }
+        } else {
+            for (uint32_t n = 0u; n < 16u; ++n) {
+                dr[n] = 0u;
+            }
+        }
+    }
+}
+
+// Pack one 16x16 BF16 SrcA face from row-major B[k, n] (e.g. V[k, n] for P @ V, zero transpose!).
+// Output layout matches Blackhole BF16 strip: dst_face[k * 16 + n] = bf16(src[k * row_stride + n]).
+static inline void at_pack_bf16_srca_face_nt(const float *src, uint32_t row_stride, uint16_t *dst_face,
+                                             uint32_t valid_k, uint32_t valid_n) {
+    for (uint32_t k = 0u; k < 16u; ++k) {
+        uint16_t *dr = dst_face + k * 16u;
+        if (k < valid_k) {
+            const float *sr = src + k * row_stride;
+            if ((valid_n & 1u) == 0u && ((uintptr_t(dr) & 3u) == 0u)) {
+                auto *d32 = reinterpret_cast<uint32_t *>(dr);
+                for (uint32_t n = 0u; n < valid_n; n += 2u) {
+                    const uint32_t b0 = at_pack_bf16(sr[n]);
+                    const uint32_t b1 = at_pack_bf16(sr[n + 1u]);
+                    d32[n >> 1] = b0 | (b1 << 16);
+                }
+            } else {
+                for (uint32_t n = 0u; n < valid_n; ++n) {
+                    dr[n] = at_pack_bf16(sr[n]);
+                }
+            }
+            for (uint32_t n = valid_n; n < 16u; ++n) {
+                dr[n] = 0u;
+            }
+        } else {
+            for (uint32_t n = 0u; n < 16u; ++n) {
+                dr[n] = 0u;
+            }
+        }
+    }
+}
+
+// Masked / boundary-block 2-pass Softmax -> BF16 P_x_tiled[4][nt][16] (shared bit-exact by BRISC & Host Proxy).
+// Used ONLY on causal diagonal blocks or partial tail blocks (kb + 64 > seq); full unmasked blocks run 100% on TRISC1 HW SFPU!
+AT_STACK_HELPER void at_masked_block_softmax_bf16(const float *S_strips, uint32_t k_strips, uint32_t nt,
+                                                  uint32_t bq, uint32_t qi0, uint32_t kb, uint32_t seq,
+                                                  bool causal, float *m_blk, float *l_blk, uint16_t *p_xt) {
+    float s_row[64];
+    for (uint32_t r = 0u; r < bq; ++r) {
+        const uint32_t qi = qi0 + r;
+        const uint32_t k_limit_abs = causal ? ((qi + 1u < seq) ? (qi + 1u) : seq) : seq;
+        const uint32_t valid_k = (k_limit_abs > kb) ? ((k_limit_abs - kb < 64u) ? (k_limit_abs - kb) : 64u) : 0u;
+        float m = -1.0e30f;
+        for (uint32_t s = 0u; s < k_strips; ++s) {
+            const float *sr = S_strips + (s * nt + r) * 16u;
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                const uint32_t c = s * 16u + i;
+                const float v = (c < valid_k) ? sr[i] : -1.0e30f;
+                s_row[c] = v;
+                if (c < valid_k && v > m) m = v;
+            }
+        }
+        m_blk[r] = m;
+        float l = 0.0f;
+        for (uint32_t s = 0u; s < 4u; ++s) {
+            uint16_t *pr = p_xt + (s * nt + r) * 16u;
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                const uint32_t c = s * 16u + i;
+                if (c < valid_k) {
+                    const float p = q4_exp(q4_sub(s_row[c], m));
+                    l = q4_add(l, p);
+                    pr[i] = at_pack_bf16(p);
+                } else {
+                    pr[i] = 0u;
+                }
+            }
+        }
+        l_blk[r] = l;
+    }
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        for (uint32_t r = bq; r < nt; ++r) {
+            uint16_t *pr = p_xt + (s * nt + r) * 16u;
+            for (uint32_t i = 0u; i < 16u; ++i) pr[i] = 0u;
+        }
+    }
+}

@@ -142,6 +142,8 @@ def export_pytorch_model(
     alias_map: Dict[str, str] = {}
     # Track 4D [1, H, S, dh] view/transpose origins so SDPA reads flat [1, S, H*dh] directly!
     head_view_origin: Dict[str, Tuple[str, int, int]] = {}  # fx_name -> (flat_tensor_name, H, dh)
+    # Track nodes whose last two dimensions were transposed (e.g. K.transpose(-2, -1) for BMM).
+    transposed_last2: Dict[str, str] = {}
     # Track spatial (H, W) of NCHW tensors represented in NHWC flat [1, H*W, C] inside AT-Graph.
     nchw_spatial: Dict[str, Tuple[int, int, int]] = {}  # tensor_name -> (H, W, C)
     op_counter = 0
@@ -208,6 +210,15 @@ def export_pytorch_model(
             if "transpose" in tname or "permute" in tname:
                 src_node = fx_node.args[0]
                 src_name = src_node.name if isinstance(src_node, torch.fx.Node) else str(src_node)
+                in_shape = _tensor_shape(src_node) if isinstance(src_node, torch.fx.Node) else []
+                ndim = len(in_shape)
+                is_last2 = False
+                if "transpose" in tname and len(fx_node.args) >= 3 and ndim >= 2:
+                    d0 = int(fx_node.args[1]) % ndim
+                    d1 = int(fx_node.args[2]) % ndim
+                    is_last2 = ({d0, d1} == {ndim - 2, ndim - 1})
+                if is_last2:
+                    transposed_last2[fx_node.name] = src_name
                 if src_name in head_view_origin:
                     head_view_origin[fx_node.name] = head_view_origin[src_name]
                 else:
@@ -311,6 +322,43 @@ def export_pytorch_model(
                         "head_dim": dh,
                         "causal": is_causal,
                         "scale": float(scale),
+                    },
+                ))
+
+            elif tname in ("matmul", "bmm") or tname.startswith("matmul.") or tname.startswith("bmm."):
+                a_node, b_node = fx_node.args[0], fx_node.args[1]
+                tb = b_node.name in transposed_last2
+                if a_node.name in head_view_origin and b_node.name in head_view_origin:
+                    a_flat, ha, k_dim = head_view_origin[a_node.name]
+                    b_flat, hb, b_last = head_view_origin[b_node.name]
+                    m_dim = out_shape[2]
+                    n_dim = out_shape[3]
+                    flat_out_shape = [1, m_dim, ha * n_dim]
+                    tensors[out_name] = TensorDesc(name=out_name, shape=flat_out_shape, dtype="FP32")
+                    head_view_origin[out_name] = (out_name, ha, n_dim)
+                else:
+                    a_flat = resolve(a_node)
+                    b_flat = resolve(b_node)
+                    a_sh = _tensor_shape(a_node)
+                    ha = 1
+                    hb = 1
+                    m_dim = a_sh[-2]
+                    k_dim = a_sh[-1]
+                    n_dim = out_shape[-1]
+                    tensors[out_name] = TensorDesc(name=out_name, shape=[1, m_dim, n_dim], dtype="FP32")
+                nodes.append(OpNode(
+                    op_id=f"op_{op_counter:03d}_bmm",
+                    op_type="BatchedMatMul",
+                    inputs=[a_flat, b_flat],
+                    outputs=[out_name],
+                    attrs={
+                        "num_heads_a": int(ha),
+                        "num_heads_b": int(hb),
+                        "m": int(m_dim),
+                        "k": int(k_dim),
+                        "n": int(n_dim),
+                        "transpose_b": bool(tb),
+                        "scale": 1.0,
                     },
                 ))
 

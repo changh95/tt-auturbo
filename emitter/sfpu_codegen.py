@@ -15,6 +15,7 @@ assembly or C++ kernels — just compose the DAG in AT-Graph and compile.
 
 from __future__ import annotations
 
+import math
 import struct
 from dataclasses import dataclass
 from typing import List, Tuple
@@ -440,14 +441,23 @@ def compile_sfpu_kernels(kernels: List[Tuple[str, SfpuExpr]]) -> Tuple[str, str]
 
 
 def default_sfpu_kernel_library() -> Tuple[str, str]:
-    """Generate the standard orthogonal SFPU activation + dual-DST gated library for TRISC1."""
+    """Generate the standard orthogonal SFPU activation, gated, and reduction/softmax library for TRISC1."""
     sfpu_base, host_base = compile_sfpu_kernels([
         ("at_sfpu_gelu_tanh", gelu_tanh(var("x"))),
         ("at_sfpu_silu", silu(var("x"))),
         ("at_sfpu_relu", relu(var("x"))),
         ("at_sfpu_hard_swish", hard_swish(var("x"))),
     ])
-    sfpu_gated = """
+    ln2 = math.log(2.0)
+    h_neg86 = _f32_hex(-86.0)
+    h_inv_ln2 = _f32_hex(1.0 / ln2)
+    h_c5 = _f32_hex((ln2 ** 5) / 120.0)
+    h_c4 = _f32_hex((ln2 ** 4) / 24.0)
+    h_c3 = _f32_hex((ln2 ** 3) / 6.0)
+    h_c2 = _f32_hex((ln2 ** 2) / 2.0)
+    h_c1 = _f32_hex(ln2)
+
+    sfpu_extra = f"""
 # Dual-DST in-place 32-lane Hardware SFPU SwiGLU & GeGLU (gate in g_row, up in u_row -> g_row).
 @sfpu(offsets=('g_row', 'u_row'))
 def at_sfpu_swiglu(g_row, u_row):
@@ -458,18 +468,147 @@ def at_sfpu_swiglu(g_row, u_row):
 def at_sfpu_geglu(g_row, u_row):
     sfpstore(sfpmul(at_sfpu_gelu_tanh_half(sfpload(g_row)), sfpload(u_row)), g_row)
     sfpstore(sfpmul(at_sfpu_gelu_tanh_half(sfpload(g_row + 2)), sfpload(u_row + 2)), g_row + 2)
+
+# Orthogonal 32-lane Hardware SFPU Reductions (Row-Max, Row-Sum) & Exact exp(x<=0) for FPU FlashAttn/Softmax/Norm.
+@sfpu_helper()
+def at_sfpu_reduce_subvec_max(x):
+    x = sfpmax(x, sfpshft2(x, mode="rotate"))
+    t2 = sfpshft2(sfpshft2(x, mode="rotate"), mode="rotate")
+    x = sfpmax(x, t2)
+    t4 = sfpshft2(sfpshft2(sfpshft2(sfpshft2(x, mode="rotate"), mode="rotate"), mode="rotate"), mode="rotate")
+    x = sfpmax(x, t4)
+    return x
+
+@sfpu_helper()
+def at_sfpu_reduce_subvec_sum(x):
+    x = sfpadd(x, sfpshft2(x, mode="rotate"))
+    t2 = sfpshft2(sfpshft2(x, mode="rotate"), mode="rotate")
+    x = sfpadd(x, t2)
+    t4 = sfpshft2(sfpshft2(sfpshft2(sfpshft2(x, mode="rotate"), mode="rotate"), mode="rotate"), mode="rotate")
+    x = sfpadd(x, t4)
+    return x
+
+@sfpu_helper()
+def at_sfpu_exp_neg_half(x):
+    xc = sfpmax(x, sfploadi({h_neg86}))
+    t = sfpmul(xc, sfploadi({h_inv_ln2}))
+    z = sfpadd(t, sfploadi(0x4B400000))
+    nf = sfpadd(z, sfploadi(0x4B400000), negate_b=True)
+    r = sfpadd(t, nf, negate_b=True)
+    eb = sfpiadd(z, 127)
+    s2 = sfpsetexp(sfploadi(0x3F800000), eb)
+    p = sfpmad(r, sfploadi({h_c5}), sfploadi({h_c4}))
+    p = sfpmad(p, r, sfploadi({h_c3}))
+    p = sfpmad(p, r, sfploadi({h_c2}))
+    p = sfpmad(p, r, sfploadi({h_c1}))
+    p = sfpmad(p, r, sfploadi(0x3F800000))
+    return sfpmul(p, s2)
+
+@sfpu(offsets=('row',), bits=('scale_bits',))
+def at_sfpu_scale_inplace(row, scale_bits):
+    s = sfploadi(scale_bits)
+    sfpstore(sfpmul(sfpload(row), s), row)
+    sfpstore(sfpmul(sfpload(row + 2), s), row + 2)
+
+@sfpu(offsets=('row', 'acc_row'), bits=('scale_bits',))
+def at_sfpu_scale_rowmax_init(row, acc_row, scale_bits):
+    s = sfploadi(scale_bits)
+    e = sfpmul(sfpload(row), s)
+    o = sfpmul(sfpload(row + 2), s)
+    sfpstore(e, row)
+    sfpstore(o, row + 2)
+    m = at_sfpu_reduce_subvec_max(sfpmax(e, o))
+    sfpstore(m, acc_row)
+
+@sfpu(offsets=('row', 'acc_row'), bits=('scale_bits',))
+def at_sfpu_scale_rowmax_acc(row, acc_row, scale_bits):
+    s = sfploadi(scale_bits)
+    e = sfpmul(sfpload(row), s)
+    o = sfpmul(sfpload(row + 2), s)
+    sfpstore(e, row)
+    sfpstore(o, row + 2)
+    m = at_sfpu_reduce_subvec_max(sfpmax(e, o))
+    prev = sfpload(acc_row)
+    sfpstore(sfpmax(m, prev), acc_row)
+
+@sfpu(offsets=('row', 'max_row', 'sum_row'))
+def at_sfpu_sub_exp_rowsum_init(row, max_row, sum_row):
+    m = sfpload(max_row)
+    pe = at_sfpu_exp_neg_half(sfpadd(sfpload(row), m, negate_b=True))
+    po = at_sfpu_exp_neg_half(sfpadd(sfpload(row + 2), m, negate_b=True))
+    sfpstore(pe, row)
+    sfpstore(po, row + 2)
+    ls = at_sfpu_reduce_subvec_sum(sfpadd(pe, po))
+    sfpstore(ls, sum_row)
+
+@sfpu(offsets=('row', 'max_row', 'sum_row'))
+def at_sfpu_sub_exp_rowsum_acc(row, max_row, sum_row):
+    m = sfpload(max_row)
+    pe = at_sfpu_exp_neg_half(sfpadd(sfpload(row), m, negate_b=True))
+    po = at_sfpu_exp_neg_half(sfpadd(sfpload(row + 2), m, negate_b=True))
+    sfpstore(pe, row)
+    sfpstore(po, row + 2)
+    ls = at_sfpu_reduce_subvec_sum(sfpadd(pe, po))
+    prev = sfpload(sum_row)
+    sfpstore(sfpadd(ls, prev), sum_row)
 """
-    host_gated = """
-static inline float at_sfpu_swiglu_host_exact(float gf, float uf) {
+    host_extra = f"""
+static inline float at_sfpu_swiglu_host_exact(float gf, float uf) {{
     const uint32_t g = q4_bits(at_sfpu_silu_host_exact(gf));
     const uint32_t u = q4_bits(uf);
     return q4_float(q4_sfpu_mul(g, u));
-}
+}}
 
-static inline float at_sfpu_geglu_host_exact(float gf, float uf) {
+static inline float at_sfpu_geglu_host_exact(float gf, float uf) {{
     const uint32_t g = q4_bits(at_sfpu_gelu_tanh_host_exact(gf));
     const uint32_t u = q4_bits(uf);
     return q4_float(q4_sfpu_mul(g, u));
-}
+}}
+
+static inline int32_t at_sfpu_sign_mag_order(uint32_t u) {{
+    return (u & 0x80000000u) ? -int32_t(u & 0x7FFFFFFFu) : int32_t(u & 0x7FFFFFFFu);
+}}
+
+static inline uint32_t at_sfpu_max_bits(uint32_t a, uint32_t b) {{
+    const int32_t oa = at_sfpu_sign_mag_order(a);
+    const int32_t ob = at_sfpu_sign_mag_order(b);
+    if (oa > ob) return a;
+    if (ob > oa) return b;
+    return ((a & 0x80000000u) == 0u) ? a : b;
+}}
+
+static inline uint32_t at_sfpu_exp_neg_bits_host_exact(uint32_t x) {{
+    const uint32_t xc = at_sfpu_max_bits(x, {h_neg86}u);
+    const uint32_t t = q4_sfpu_mul(xc, {h_inv_ln2}u);
+    const uint32_t z = q4_sfpu_mad(t, 0x3F800000u, 0x4B400000u);
+    const uint32_t nf = q4_sfpu_mad(z, 0x3F800000u, 0x4B400000u ^ 0x80000000u);
+    const uint32_t r = q4_sfpu_mad(t, 0x3F800000u, nf ^ 0x80000000u);
+    const uint32_t eb = z + 127u;
+    const uint32_t s2 = (0x3F800000u & 0x807FFFFFu) | ((eb & 0xFFu) << 23);
+    uint32_t p = q4_sfpu_mad(r, {h_c5}u, {h_c4}u);
+    p = q4_sfpu_mad(p, r, {h_c3}u);
+    p = q4_sfpu_mad(p, r, {h_c2}u);
+    p = q4_sfpu_mad(p, r, {h_c1}u);
+    p = q4_sfpu_mad(p, r, 0x3F800000u);
+    return q4_sfpu_mul(p, s2);
+}}
+
+static inline uint32_t at_sfpu_reduce_max_16_host_exact(const uint32_t row16[16]) {{
+    uint32_t v[8], t[8];
+    for (uint32_t j = 0u; j < 8u; ++j) v[j] = at_sfpu_max_bits(row16[2u * j], row16[2u * j + 1u]);
+    for (uint32_t j = 0u; j < 8u; ++j) t[j] = at_sfpu_max_bits(v[j], v[(j + 7u) & 7u]);
+    for (uint32_t j = 0u; j < 8u; ++j) v[j] = at_sfpu_max_bits(t[j], t[(j + 6u) & 7u]);
+    for (uint32_t j = 0u; j < 8u; ++j) t[j] = at_sfpu_max_bits(v[j], v[(j + 4u) & 7u]);
+    return t[0];
+}}
+
+static inline uint32_t at_sfpu_reduce_sum_16_host_exact(const uint32_t row16[16]) {{
+    uint32_t v[8], t[8];
+    for (uint32_t j = 0u; j < 8u; ++j) v[j] = q4_sfpu_mad(row16[2u * j], 0x3F800000u, row16[2u * j + 1u]);
+    for (uint32_t j = 0u; j < 8u; ++j) t[j] = q4_sfpu_mad(v[j], 0x3F800000u, v[(j + 7u) & 7u]);
+    for (uint32_t j = 0u; j < 8u; ++j) v[j] = q4_sfpu_mad(t[j], 0x3F800000u, t[(j + 6u) & 7u]);
+    for (uint32_t j = 0u; j < 8u; ++j) t[j] = q4_sfpu_mad(v[j], 0x3F800000u, v[(j + 4u) & 7u]);
+    return t[0];
+}}
 """
-    return sfpu_base + sfpu_gated, host_base + host_gated
+    return sfpu_base + sfpu_extra, host_base + host_extra

@@ -381,6 +381,28 @@ def eval_at_graph_fp32(
                 p = p / p.sum(axis=-1, keepdims=True)
                 out[h] = p @ vr[kvh]
             env[node.outputs[0]] = out.transpose(1, 0, 2).reshape(orig_shape).astype(np.float32)
+        elif op == "BatchedMatMul":
+            a = env[node.inputs[0]]
+            b = env[node.inputs[1]]
+            ha = int(node.attrs["num_heads_a"])
+            hb = int(node.attrs["num_heads_b"])
+            m = int(node.attrs["m"])
+            k = int(node.attrs["k"])
+            n = int(node.attrs["n"])
+            tb = bool(node.attrs.get("transpose_b", False))
+            scale = float(node.attrs.get("scale", 1.0))
+            ar = a.reshape(m, ha, k).transpose(1, 0, 2)
+            if tb:
+                br = b.reshape(n, hb, k).transpose(1, 0, 2)
+            else:
+                br = b.reshape(k, hb, n).transpose(1, 0, 2)
+            rep = ha // hb
+            out = np.zeros((ha, m, n), dtype=np.float32)
+            for h in range(ha):
+                bh = h // rep
+                mat = (ar[h] @ br[bh].T) if tb else (ar[h] @ br[bh])
+                out[h] = mat * scale
+            env[node.outputs[0]] = out.transpose(1, 0, 2).reshape(1, m, ha * n).astype(np.float32)
         elif op == "Im2Col":
             x = env[node.inputs[0]]  # [1, h_in*w_in, c_in]
             h_in, w_in, c_in = int(node.attrs["h_in"]), int(node.attrs["w_in"]), int(node.attrs["c_in"])

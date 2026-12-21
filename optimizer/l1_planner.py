@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Static per-tile L1 SRAM Memory Planner:
+"""Static per-tile L1 SRAM Memory Planner (Unified 1,272 KiB Data Arena):
   - Fixed persistent firmware/control/TRISC regions (TargetSpec-driven)
   - True SSA DAG Lifetime Interval Coloring for arbitrary multi-branch activations
-  - Persistent handoff allocator for biases and precomputed RoPE (cos, sin) tables
-  - Knapsack L1-Pinned Hot Weight Packer with >=2 KiB aligned DRAM spillover
+    plus optional FPU dynamic scratch (for Tiled FPU FlashAttention & BatchedMatMul)
+  - Seamless unified static partitioning of [scratch_base .. trisc0_base):
+      [scratch & SSA activations] -> [persistent handoff (bias/RoPE)] -> [Knapsack L1-pinned weights]
+    with >=2 KiB aligned DRAM spillover when weights exceed remaining L1 capacity.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from ir.at_schedule import L1Region
 from targets.target_spec import TargetSpec
@@ -27,6 +29,9 @@ class SsaScratchPlan:
     strip_out_bytes: int
     compact_bf16_addr: int
     compact_bf16_bytes: int
+    fpu_dyn_addr: int
+    fpu_dyn_bytes: int
+    scratch_end_addr: int
     tensor_addrs: Dict[str, int]
     tensor_bytes: Dict[str, int]
     regions: List[L1Region]
@@ -78,52 +83,58 @@ def allocate_ssa_scratch(
     max_m_padded: int,
     max_strips_per_tile: int,
     num_steps: int,
+    fpu_dyn_bytes: int = 0,
 ) -> SsaScratchPlan:
-    """Lifetime Interval Coloring allocator for arbitrary multi-branch SSA DAG tensors.
-
-    Args:
-        tensor_lifetimes: list of (tensor_name, byte_size, birth_step, last_use_step).
-            Note: graph input has birth_step=0; graph output has last_use_step=num_steps-1.
-    """
+    """Lifetime Interval Coloring allocator inside unified L1 data arena [scratch_base .. trisc0_base)."""
     lay = spec.l1_layout_defaults
     align = spec.memory.l1_align_bytes
     cursor = lay["scratch_base"]
-    limit = lay["scratch_base"] + lay["scratch_bytes"]
+    # Unified L1 data arena runs up to trisc0_base (1,272 KiB on Blackhole p150).
+    limit = lay["trisc0_base"]
 
-    # Reserve dedicated STRIP_MM hardware unpack/pack buffers first.
-    g8 = max(1, max_m_padded // spec.compute.min_m_group_rows)
+    # Reserve dedicated STRIP_MM hardware unpack/pack buffers (capped at Blackhole SrcB 64-row tile chunk!).
+    m_chunk = min(64, max_m_padded)
+    g8 = max(1, m_chunk // spec.compute.min_m_group_rows)
     k_tiles = max(4, max_k_padded // spec.compute.tile_dim)
     xt_sz = align_up(k_tiles * g8 * 256, align)
     xt_addr = align_up(cursor, align)
     cursor = xt_addr + xt_sz
 
-    so_sz = align_up(max(1, max_strips_per_tile) * max_m_padded * spec.compute.tile_dim * 4, align)
+    so_sz = align_up(max(4, max_strips_per_tile) * m_chunk * spec.compute.tile_dim * 4, align)
     so_addr = align_up(cursor, align)
     cursor = so_addr + so_sz
 
-    # Compact BF16 broadcast staging buffer (sized dynamically for max M * K * 2, verified by AT-Verify!).
-    cb_sz = align_up(max_m_padded * max_k_padded * 2, align)
+    # Compact BF16 staging buffer (per 64-row chunk).
+    cb_sz = align_up(m_chunk * max_k_padded * 2, align)
     cb_addr = align_up(cursor, align)
     cursor = cb_addr + cb_sz
 
-    if cursor > limit:
-        raise MemoryError(f"Scratch overflow reserving x_tiled/strip_out/compact_bf16: 0x{cursor:x} > 0x{limit:x}")
-
-    arena_lo = align_up(cursor, align)
     regions: List[L1Region] = [
         L1Region("scratch_x_tiled", xt_addr, xt_sz, 0, max(0, num_steps - 1), "scratch", "TRISC0"),
         L1Region("scratch_strip_out", so_addr, so_sz, 0, max(0, num_steps - 1), "scratch", "TRISC2"),
         L1Region("scratch_compact_bf16", cb_addr, cb_sz, 0, max(0, num_steps - 1), "scratch", "BRISC"),
     ]
 
-    # Greedy first-fit interval coloring in topological birth order.
+    # Optional FPU dynamic scratch region for Tiled FPU FlashAttention / BatchedMatMul.
+    fd_addr = 0
+    fd_sz = 0
+    if fpu_dyn_bytes > 0:
+        fd_sz = align_up(fpu_dyn_bytes, align)
+        fd_addr = align_up(cursor, align)
+        cursor = fd_addr + fd_sz
+        regions.append(L1Region("scratch_fpu_dyn", fd_addr, fd_sz, 0, max(0, num_steps - 1), "scratch", "SHARED"))
+
+    if cursor > limit:
+        raise MemoryError(f"Unified L1 arena overflow reserving scratch buffers: 0x{cursor:x} > 0x{limit:x}")
+
+    arena_lo = align_up(cursor, align)
     placed: List[Tuple[int, int, int, int]] = []  # (addr, end, birth, last_use)
     tensor_addrs: Dict[str, int] = {}
     tensor_bytes: Dict[str, int] = {}
+    high_water = arena_lo
 
     for tname, raw_bytes, birth, last_use in tensor_lifetimes:
         sz = align_up(max(raw_bytes, align), align)
-        # Collect occupied [addr, end) spans of all tensors whose lifetime overlaps [birth, last_use].
         conflicting = sorted(
             (p_lo, p_hi)
             for (p_lo, p_hi, p_b, p_e) in placed
@@ -137,10 +148,11 @@ def allocate_ssa_scratch(
                 cand = align_up(c_hi, align)
         if cand + sz > limit:
             raise MemoryError(
-                f"Scratch L1 overflow allocating SSA tensor {tname!r} ({sz} B, life=[{birth},{last_use}]) "
+                f"Unified L1 arena overflow allocating SSA tensor {tname!r} ({sz} B, life=[{birth},{last_use}]) "
                 f"at 0x{cand:x} > 0x{limit:x}"
             )
         placed.append((cand, cand + sz, birth, last_use))
+        high_water = max(high_water, cand + sz)
         tensor_addrs[tname] = cand
         tensor_bytes[tname] = sz
         regions.append(L1Region(f"ssa_{tname}", cand, sz, birth, last_use, "scratch", "SHARED"))
@@ -152,6 +164,9 @@ def allocate_ssa_scratch(
         strip_out_bytes=so_sz,
         compact_bf16_addr=cb_addr,
         compact_bf16_bytes=cb_sz,
+        fpu_dyn_addr=fd_addr,
+        fpu_dyn_bytes=fd_sz,
+        scratch_end_addr=align_up(high_water, align),
         tensor_addrs=tensor_addrs,
         tensor_bytes=tensor_bytes,
         regions=regions,
@@ -161,22 +176,19 @@ def allocate_ssa_scratch(
 def plan_weights_and_handoff(
     spec: TargetSpec,
     step_reqs: List[Tuple[int, int, int, int, int]],
+    arena_start: Optional[int] = None,
 ) -> Tuple[List[WeightAllocation], List[L1Region]]:
     """Persistent L1 placement for biases, RoPE aux tables, and Knapsack-pinned weights.
 
-    Args:
-        step_reqs: list of (step_idx, max_per_tile_weight_bytes, bias_bytes, aux_bytes, reuse_count).
+    Packs seamlessly above `arena_start` inside the unified [scratch_base .. trisc0_base) L1 arena.
     """
     lay = spec.l1_layout_defaults
     align = spec.memory.l1_align_bytes
     dram_min = spec.memory.dram_min_req_bytes
     dram_align = spec.memory.dram_align_bytes
 
-    handoff_cursor = lay["handoff_base"]
-    handoff_limit = lay["handoff_base"] + lay["handoff_bytes"]
-
-    pin_cursor = lay["pin_base"]
-    pin_limit = lay["pin_base"] + lay["pin_bytes"]
+    arena_limit = lay["trisc0_base"]
+    cursor = align_up(arena_start if arena_start is not None else lay["handoff_base"], align)
 
     regions: List[L1Region] = []
     bias_addrs: Dict[int, Tuple[int, int]] = {}
@@ -184,26 +196,29 @@ def plan_weights_and_handoff(
 
     for step_idx, _w_b, b_bytes, a_bytes, _reuse in step_reqs:
         if b_bytes > 0:
-            addr = align_up(handoff_cursor, align)
+            addr = align_up(cursor, align)
             sz = align_up(b_bytes, align)
-            if addr + sz > handoff_limit:
-                raise MemoryError(f"Handoff L1 overflow placing step {step_idx} bias ({sz} B)")
-            handoff_cursor = addr + sz
+            if addr + sz > arena_limit:
+                raise MemoryError(f"Unified L1 arena overflow placing step {step_idx} bias ({sz} B)")
+            cursor = addr + sz
             bias_addrs[step_idx] = (addr, sz)
             regions.append(L1Region(f"bias_s{step_idx}", addr, sz, -1, -1, "handoff", "BRISC"))
         else:
             bias_addrs[step_idx] = (0, 0)
 
         if a_bytes > 0:
-            addr = align_up(handoff_cursor, align)
+            addr = align_up(cursor, align)
             sz = align_up(a_bytes, align)
-            if addr + sz > handoff_limit:
-                raise MemoryError(f"Handoff L1 overflow placing step {step_idx} aux table ({sz} B)")
-            handoff_cursor = addr + sz
+            if addr + sz > arena_limit:
+                raise MemoryError(f"Unified L1 arena overflow placing step {step_idx} aux table ({sz} B)")
+            cursor = addr + sz
             aux_addrs[step_idx] = (addr, sz)
             regions.append(L1Region(f"aux_s{step_idx}", addr, sz, -1, -1, "handoff", "BRISC"))
         else:
             aux_addrs[step_idx] = (0, 0)
+
+    pin_cursor = align_up(cursor, align)
+    pin_limit = arena_limit
 
     # Sort weight-bearing steps by reuse benefit (higher reuse first, then smaller weight).
     priority_order = sorted(
