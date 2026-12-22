@@ -26,7 +26,6 @@ We compared `tt-auturbo` with `tt-nn` Traced on one Tenstorrent Blackhole p150b 
 | **BEVFormer** (`Small`) | 3.16M | 1,044.0 / 1,296.6 us | 1,358.0 / 1,367.5 us | 0.95x | **731 Hz** | 0.99999 |
 | **METEOR 2** | 12.27M | 641.8 / 837.6 us | **565.5** / **572.0 us** | **1.46x** | **1,748 Hz** | 0.99997 |
 | **Pi-0.5** (`18L` Expert) | 311.53M | 6,278.1 / 6,435.8 us | **4,638.2** / **4,642.9 us** | **1.39x** | **215 Hz** | 0.99992 |
-| **Wall-OSS-0.5** (`24L`) | 357.90M | 7,537.7 / 7,804.1 us | **4,826.1** / **4,831.9 us** | **1.61x** | **207 Hz** | 0.99997 |
 | **GR00T-N1.7** (`16L` DiT) | 453.13M | 7,196.6 / 7,354.0 us | **5,810.8** / **5,815.4 us** | **1.26x** | **172 Hz** | 0.99987 |
 
 See [docs/benchmarks.md](docs/benchmarks.md) for model definitions, device numbers, and reproduction steps.

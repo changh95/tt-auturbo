@@ -16,7 +16,7 @@ This guide covers local setup, everyday development commands, programmatic APIs,
 | `emitter/` | 32-lane hardware SFPU DAG compiler and Blackhole lockstep emitter | `emitter/sfpu_codegen.py`, `emitter/emit_p150.py` |
 | `runtime/` | Bare-metal 5-core RISC-V firmware (`BRISC`/`NCRISC`/`TRISC0..2`) and C++20 host runtime | `runtime/brisc_auturbo.cpp`, `ncrisc_auturbo.cpp`, `trisc_auturbo.cpp`, `auturbo_device.cpp` |
 | `tools/` | Gate 0 static ELF checkers (SFPU interlocks, NoC read guards, stack, TP) | `tools/sfpu.py`, `check_reads.py`, `check_stack.py`, `check_tp.py` |
-| `benchmarks/` | Reproducible 6-model benchmark suite (`tt-auturbo` vs `tt-nn` Traced) | `benchmarks/models.py`, `bench_auturbo.py`, `bench_ttnn.py` |
+| `benchmarks/` | Reproducible 5-model benchmark suite (`tt-auturbo` vs `tt-nn` Traced) | `benchmarks/models.py`, `bench_auturbo.py`, `bench_ttnn.py` |
 | `tests/` | Unit, planted-bug mutation, and end-to-end `ttsim-race` test suite | `tests/test_*.py` |
 
 ---
@@ -53,8 +53,8 @@ Paths to the SFPI RISC-V compiler (`riscv-tt-elf-g++`) and `ttsim-race` (`libtts
 | Run Rust verification kernel unit tests | `cargo test --manifest-path verifier/at_verify_rs/Cargo.toml` |
 | Re-run Verus (43 Z3 proofs) + Kani (12 CBMC harnesses) | `python verifier/rust_verify.py --prove` |
 | Manually verify a saved schedule JSON (`~6 ms`) | `verifier/at_verify_rs/target/release/at-verify-rs --spec targets/blackhole_p150/spec.json --schedule build/m/m.atschedule.json --graph build/m/m.atgraph.json` |
-| Compile all 6 benchmark models (CPU only) | `python benchmarks/bench_auturbo.py --mode compile --out build/bench6` |
-| Run Gate 2 `ttsim-race` on vision/BEV benchmarks | `python benchmarks/bench_auturbo.py --models yolox bevformer meteor2 --mode sim --out build/bench6` |
+| Compile all 5 benchmark models (CPU only) | `python benchmarks/bench_auturbo.py --mode compile --out build/bench5` |
+| Run Gate 2 `ttsim-race` on vision/BEV benchmarks | `python benchmarks/bench_auturbo.py --models yolox bevformer meteor2 --mode sim --out build/bench5` |
 
 ---
 

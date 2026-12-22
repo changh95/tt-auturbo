@@ -1,16 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Canonical PyTorch benchmark models for autonomous driving and robotics VLAs.
 
-Provides deterministic, batch=1 PyTorch ``nn.Module`` definitions for six
+Provides deterministic, batch=1 PyTorch ``nn.Module`` definitions for five
 representative edge-AI workloads evaluated head-to-head on Tenstorrent
 Blackhole p150b (``tt-auturbo`` vs ``tt-nn`` Traced):
 
-  1. ``yolox``       — Autoware YOLOX-S CSP-Darknet (Stages 2–5 + Decoupled Head)
-  2. ``bevformer``   — Autoware BEVFormer-Small (6-layer BEV Transformer + 3D Head)
-  3. ``meteor2``     — TIER IV METEOR v2 Multi-Task Driving Network (ResNet34-FPN + 4 Heads)
-  4. ``pi05``        — Physical Intelligence Pi-0.5 (18-layer Gemma-300M Action Expert, 311.5M)
-  5. ``wall_oss_05`` — X-Square Robot Wall-OSS-0.5 (24-layer Qwen2.5-0.5B VLA Backbone, 357.8M)
-  6. ``groot_n17``   — NVIDIA Isaac GR00T-N1.7 (16-layer DiT Action Expert, 453.1M)
+  1. ``yolox``     — Autoware YOLOX-S CSP-Darknet (Stages 2–5 + Decoupled Head)
+  2. ``bevformer`` — Autoware BEVFormer-Small (6-layer BEV Transformer + 3D Head)
+  3. ``meteor2``   — TIER IV METEOR v2 Multi-Task Driving Network (ResNet34-FPN + 4 Heads)
+  4. ``pi05``      — Physical Intelligence Pi-0.5 (18-layer Gemma-300M Action Expert, 311.5M)
+  5. ``groot_n17`` — NVIDIA Isaac GR00T-N1.7 (16-layer DiT Action Expert, 453.1M)
 """
 
 from __future__ import annotations
@@ -268,7 +267,7 @@ class _VlaTransformerBlock(nn.Module):
 
 
 class VlaBackboneModel(nn.Module):
-    """Generic VLA Transformer backbone (Pi-0.5 Action Expert, Wall-OSS-0.5, GR00T-N1.7 DiT)."""
+    """Generic VLA Transformer backbone (Pi-0.5 Action Expert, GR00T-N1.7 DiT)."""
 
     def __init__(
         self,
@@ -390,30 +389,6 @@ def build_pi05() -> Tuple[nn.Module, torch.Tensor]:
     return model, x
 
 
-def build_wall_oss_05() -> Tuple[nn.Module, torch.Tensor]:
-    """Construct X-Square Robot Wall-OSS-0.5 full 24-layer Qwen2.5-0.5B VLA backbone (357.8M params)."""
-    model = _init_deterministic(
-        VlaBackboneModel(
-            num_layers=24,
-            dim=896,
-            num_q_heads=14,
-            num_kv_heads=2,
-            head_dim=64,
-            ffn_dim=4864,
-            in_dim=896,
-            out_dim=32,
-            glu_act="silu",
-            rope_theta=1000000.0,
-            causal=True,
-            eps=1e-6,
-        ),
-        seed=2026,
-    )
-    torch.manual_seed(202605)
-    x = torch.randn(1, 16, 896, dtype=torch.float32) * 0.5
-    return model, x
-
-
 def build_groot_n17() -> Tuple[nn.Module, torch.Tensor]:
     """Construct NVIDIA Isaac GR00T-N1.7 full 16-layer DiT Action Expert (453.1M params)."""
     model = _init_deterministic(
@@ -479,16 +454,6 @@ BENCHMARKS: Dict[str, BenchmarkSpec] = {
         default_iters=30,
         factory=build_pi05,
     ),
-    "wall_oss_05": BenchmarkSpec(
-        name="wall_oss_05",
-        display_name="Wall-OSS-0.5",
-        domain="Robotics VLA",
-        description="Full 24-layer Qwen2.5-0.5B VLA Backbone (d=896, GQA 14:2×64, SwiGLU 4864, seq=16)",
-        weight_format="BFP8",
-        fidelity=2,
-        default_iters=30,
-        factory=build_wall_oss_05,
-    ),
     "groot_n17": BenchmarkSpec(
         name="groot_n17",
         display_name="GR00T-N1.7 (DiT Expert)",
@@ -501,7 +466,7 @@ BENCHMARKS: Dict[str, BenchmarkSpec] = {
     ),
 }
 
-BENCHMARK_ORDER: List[str] = ["yolox", "bevformer", "meteor2", "pi05", "wall_oss_05", "groot_n17"]
+BENCHMARK_ORDER: List[str] = ["yolox", "bevformer", "meteor2", "pi05", "groot_n17"]
 
 
 def count_params(model: nn.Module) -> int:
