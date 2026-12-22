@@ -49,10 +49,12 @@ Paths to the SFPI RISC-V compiler (`riscv-tt-elf-g++`) and `ttsim-race` (`libtts
 | Task | Command |
 |---|---|
 | List registered targets | `python auturbo.py targets` |
-| Run full Python test suite (226 tests incl. 11 `ttsim-race` E2E builds) | `pytest tests/` |
-| Run fast unit + 82 mutation tests only (~5 s) | `pytest tests/ --ignore=tests/test_e2e_ttsim.py --ignore=tests/test_m4_turbo_ttsim.py` |
-| Run Rust verification kernel unit tests (19 tests) | `cargo test --manifest-path verifier/at_verify_rs/Cargo.toml` |
-| Re-run Verus (285 Z3 proofs) + Kani (35 CBMC harnesses) | `python verifier/rust_verify.py --prove` |
+| Run full Python test suite (260+ tests incl. 17 `ttsim-race` & real-model compile builds) | `pytest tests/` |
+| Run fast unit + 99 mutation tests only (~6 s) | `pytest tests/ --ignore=tests/test_e2e_ttsim.py --ignore=tests/test_m4_turbo_ttsim.py --ignore=tests/test_tier3_stream_ttsim.py --ignore=tests/test_real_models_compile.py` |
+| Run Rust verification kernel unit tests (21 tests) | `cargo test --manifest-path verifier/at_verify_rs/Cargo.toml` |
+| Re-run Verus (345 Z3 proofs) + Kani (39 CBMC harnesses) | `python verifier/rust_verify.py --prove` |
+| Audit all 5 real production models (`meta`-traced, `< 500 MiB` RSS) | `python tools/real_model_audit.py --suite real5` |
+| Benchmark real full-resolution `YOLOX-S 640×640` & `METEOR 2 648×1152` | `python benchmarks/bench_real_models.py --stack auturbo --mode device` |
 | Manually verify a saved schedule JSON (`~6 ms`) | `verifier/at_verify_rs/target/release/at-verify-rs --spec targets/blackhole_p150/spec.json --schedule build/m/m.atschedule.json --graph build/m/m.atgraph.json` |
 | Compile all 5 benchmark models (CPU only) | `python benchmarks/bench_auturbo.py --mode compile --out build/bench5` |
 | Run Gate 2 `ttsim-race` on vision/BEV benchmarks | `python benchmarks/bench_auturbo.py --models yolox bevformer meteor2 --mode sim --out build/bench5` |

@@ -313,15 +313,58 @@ def _apply_folding_preserving_grouped_conv(
     return graph, params
 
 
+def _conv_valid_axis_slices(
+    in_len: int,
+    out_len: int,
+    stride: int,
+    pad: int,
+    dilation: int,
+    k_idx: int,
+) -> Optional[Tuple[int, int, int, int]]:
+    """Return contiguous ``(out_start, out_end, in_start, in_end)`` slices for kernel tap ``k_idx``."""
+    offset = k_idx * dilation - pad
+    oy0 = max(0, (-offset + stride - 1) // stride)
+    oy1 = min(out_len, (in_len - 1 - offset) // stride + 1)
+    if oy0 >= oy1:
+        return None
+    iy0 = oy0 * stride + offset
+    iy1 = (oy1 - 1) * stride + offset + 1
+    return oy0, oy1, iy0, iy1
+
+
+def _eval_im2col_fast(x: np.ndarray, attrs: Dict[str, Any]) -> np.ndarray:
+    """Vectorized NumPy reference evaluator for NHWC Im2Col with optional dilation."""
+    h_in, w_in, c_in = int(attrs["h_in"]), int(attrs["w_in"]), int(attrs["c_in"])
+    h_out, w_out = int(attrs["h_out"]), int(attrs["w_out"])
+    kh, kw = int(attrs["kh"]), int(attrs["kw"])
+    sh, sw = int(attrs["stride_h"]), int(attrs["stride_w"])
+    ph, pw = int(attrs["pad_h"]), int(attrs["pad_w"])
+    dh, dw = int(attrs.get("dilation_h", 1)), int(attrs.get("dilation_w", 1))
+    x_img = x.reshape(h_in, w_in, c_in)
+    cols = np.zeros((h_out, w_out, kh, kw, c_in), dtype=np.float32)
+    for ky in range(kh):
+        ys = _conv_valid_axis_slices(h_in, h_out, sh, ph, dh, ky)
+        if ys is None:
+            continue
+        oy0, oy1, iy0, iy1 = ys
+        for kx in range(kw):
+            xs = _conv_valid_axis_slices(w_in, w_out, sw, pw, dw, kx)
+            if xs is None:
+                continue
+            ox0, ox1, ix0, ix1 = xs
+            cols[oy0:oy1, ox0:ox1, ky, kx, :] = x_img[iy0:iy1:sh, ix0:ix1:sw, :]
+    return cols.reshape(1, h_out * w_out, kh * kw * c_in)
+
+
 def _eval_pool2d(x: np.ndarray, attrs: Dict[str, Any]) -> np.ndarray:
     h_in, w_in = int(attrs["h_in"]), int(attrs["w_in"])
     h_out, w_out = int(attrs["h_out"]), int(attrs["w_out"])
     c = x.shape[-1]
     x_img = x.reshape(h_in, w_in, c)
     mode = str(attrs["pool_mode"])
-    out = np.empty((h_out, w_out, c), dtype=np.float32)
 
     if attrs.get("adaptive", False):
+        out = np.empty((h_out, w_out, c), dtype=np.float32)
         for oy in range(h_out):
             iy0 = (oy * h_in) // h_out
             iy1 = ((oy + 1) * h_in + h_out - 1) // h_out
@@ -338,37 +381,51 @@ def _eval_pool2d(x: np.ndarray, attrs: Dict[str, Any]) -> np.ndarray:
     dh, dw = int(attrs.get("dilation", [1, 1])[0]), int(attrs.get("dilation", [1, 1])[1])
     count_include_pad = bool(attrs.get("count_include_pad", True))
 
-    for oy in range(h_out):
-        for ox in range(w_out):
-            iy_list = [oy * sh - ph + ky * dh for ky in range(kh)]
-            ix_list = [ox * sw - pw + kx * dw for kx in range(kw)]
-            if mode == "max":
-                acc = np.full((c,), -np.inf, dtype=np.float32)
-                for iy in iy_list:
-                    if 0 <= iy < h_in:
-                        for ix in ix_list:
-                            if 0 <= ix < w_in:
-                                acc = np.maximum(acc, x_img[iy, ix, :])
-                out[oy, ox, :] = acc
-            else:
-                acc = np.zeros((c,), dtype=np.float64)
-                valid = 0
-                for iy in iy_list:
-                    if 0 <= iy < h_in:
-                        for ix in ix_list:
-                            if 0 <= ix < w_in:
-                                acc += x_img[iy, ix, :]
-                                valid += 1
-                if count_include_pad:
-                    hstart = oy * sh - ph
-                    wstart = ox * sw - pw
-                    hend = min(hstart + kh, h_in + ph)
-                    wend = min(wstart + kw, w_in + pw)
-                    pool_size = (hend - hstart) * (wend - wstart)
-                    denom = max(1, pool_size)
-                else:
-                    denom = max(1, valid)
-                out[oy, ox, :] = (acc / float(denom)).astype(np.float32)
+    if mode == "max":
+        out = np.full((h_out, w_out, c), -np.inf, dtype=np.float32)
+        for ky in range(kh):
+            ys = _conv_valid_axis_slices(h_in, h_out, sh, ph, dh, ky)
+            if ys is None:
+                continue
+            oy0, oy1, iy0, iy1 = ys
+            for kx in range(kw):
+                xs = _conv_valid_axis_slices(w_in, w_out, sw, pw, dw, kx)
+                if xs is None:
+                    continue
+                ox0, ox1, ix0, ix1 = xs
+                np.maximum(
+                    out[oy0:oy1, ox0:ox1, :],
+                    x_img[iy0:iy1:sh, ix0:ix1:sw, :],
+                    out=out[oy0:oy1, ox0:ox1, :],
+                )
+        return out.reshape(1, h_out * w_out, c)
+
+    acc = np.zeros((h_out, w_out, c), dtype=np.float64)
+    valid = np.zeros((h_out, w_out), dtype=np.int64)
+    for ky in range(kh):
+        ys = _conv_valid_axis_slices(h_in, h_out, sh, ph, dh, ky)
+        if ys is None:
+            continue
+        oy0, oy1, iy0, iy1 = ys
+        for kx in range(kw):
+            xs = _conv_valid_axis_slices(w_in, w_out, sw, pw, dw, kx)
+            if xs is None:
+                continue
+            ox0, ox1, ix0, ix1 = xs
+            acc[oy0:oy1, ox0:ox1, :] += x_img[iy0:iy1:sh, ix0:ix1:sw, :]
+            valid[oy0:oy1, ox0:ox1] += 1
+
+    if count_include_pad:
+        oy_a = np.arange(h_out, dtype=np.int64)
+        ox_a = np.arange(w_out, dtype=np.int64)
+        hstart = oy_a * sh - ph
+        wstart = ox_a * sw - pw
+        hend = np.minimum(hstart + kh, h_in + ph)
+        wend = np.minimum(wstart + kw, w_in + pw)
+        denom = np.maximum(1, (hend - hstart)[:, None] * (wend - wstart)[None, :]).astype(np.float64)
+    else:
+        denom = np.maximum(1, valid).astype(np.float64)
+    out = (acc / denom[:, :, None]).astype(np.float32)
     return out.reshape(1, h_out * w_out, c)
 
 
@@ -493,7 +550,7 @@ def _eval_conv2d_general(
     bias: Optional[np.ndarray],
     attrs: Dict[str, Any],
 ) -> np.ndarray:
-    """Reference FP32 evaluator for DepthwiseConv2d and general grouped/dilated Conv2d."""
+    """Vectorized reference FP32 evaluator for DepthwiseConv2d and general grouped/dilated Conv2d."""
     h_in, w_in = int(attrs["h_in"]), int(attrs["w_in"])
     h_out, w_out = int(attrs["h_out"]), int(attrs["w_out"])
     sh, sw = int(attrs["stride"][0]), int(attrs["stride"][1])
@@ -508,26 +565,26 @@ def _eval_conv2d_general(
     w_f64 = weight.astype(np.float64)
     out = np.zeros((h_out, w_out, c_out), dtype=np.float64)
 
-    for oy in range(h_out):
-        for ox in range(w_out):
-            for ky in range(kh):
-                iy = oy * sh + ky * dh - ph
-                if iy < 0 or iy >= h_in:
-                    continue
-                for kx in range(kw):
-                    ix = ox * sw + kx * dw - pw
-                    if ix < 0 or ix >= w_in:
-                        continue
-                    px = x_img[iy, ix, :]
-                    if groups == c_in == c_out:
-                        out[oy, ox, :] += px * w_f64[:, 0, ky, kx]
-                    else:
-                        for g in range(groups):
-                            ci0 = g * c_in_g
-                            co0 = g * c_out_g
-                            out[oy, ox, co0 : co0 + c_out_g] += (
-                                w_f64[co0 : co0 + c_out_g, :, ky, kx] @ px[ci0 : ci0 + c_in_g]
-                            )
+    for ky in range(kh):
+        ys = _conv_valid_axis_slices(h_in, h_out, sh, ph, dh, ky)
+        if ys is None:
+            continue
+        oy0, oy1, iy0, iy1 = ys
+        for kx in range(kw):
+            xs = _conv_valid_axis_slices(w_in, w_out, sw, pw, dw, kx)
+            if xs is None:
+                continue
+            ox0, ox1, ix0, ix1 = xs
+            patch = x_img[iy0:iy1:sh, ix0:ix1:sw, :]
+            if groups == c_in == c_out:
+                out[oy0:oy1, ox0:ox1, :] += patch * w_f64[:, 0, ky, kx][None, None, :]
+            else:
+                for g in range(groups):
+                    ci0 = g * c_in_g
+                    co0 = g * c_out_g
+                    out[oy0:oy1, ox0:ox1, co0 : co0 + c_out_g] += (
+                        patch[:, :, ci0 : ci0 + c_in_g] @ w_f64[co0 : co0 + c_out_g, :, ky, kx].T
+                    )
     if bias is not None:
         out += bias.astype(np.float64)[None, None, :]
     return np.ascontiguousarray(out, dtype=np.float32).reshape(1, h_out * w_out, c_out)
@@ -589,7 +646,7 @@ def eval_at_graph_fp32_extended(
     input_values: Dict[str, np.ndarray],
 ) -> Dict[str, np.ndarray]:
     """Reference FP32 evaluator covering all v0.1 and M3 (v0.4) primitive ops."""
-    if all(n.op_type in _V1_EVAL_OPS for n in graph.nodes):
+    if all(n.op_type in _V1_EVAL_OPS and n.op_type != "Im2Col" for n in graph.nodes):
         return eval_at_graph_fp32(graph, params, input_values)
 
     env: Dict[str, np.ndarray] = {}
@@ -600,9 +657,17 @@ def eval_at_graph_fp32_extended(
         else:
             env[k] = np.array(arr, dtype=np.float32, copy=True)
 
-    for node in graph.nodes:
+    last_use_idx: Dict[str, int] = {}
+    for ni, node in enumerate(graph.nodes):
+        for inp in node.inputs:
+            last_use_idx[inp] = ni
+    keep_outputs = set(graph.outputs)
+
+    for ni, node in enumerate(graph.nodes):
         op = node.op_type
-        if op in _V1_EVAL_OPS:
+        if op == "Im2Col":
+            env[node.outputs[0]] = _eval_im2col_fast(env[node.inputs[0]], node.attrs)
+        elif op in _V1_EVAL_OPS:
             sub_tensors = {t: graph.tensors[t] for t in set(node.inputs) | set(node.outputs)}
             sub_graph = ATGraph(
                 model_name=graph.model_name,
@@ -672,9 +737,77 @@ def eval_at_graph_fp32_extended(
             if "weight" in node.params:
                 y = y * params[node.params["weight"]]
             env[node.outputs[0]] = y.reshape(orig).astype(np.float32)
+        elif op == "Softmax":
+            x = env[node.inputs[0]].astype(np.float64)
+            axis = int(node.attrs.get("axis", -1))
+            x_max = np.max(x, axis=axis, keepdims=True)
+            ex = np.exp(x - x_max)
+            env[node.outputs[0]] = np.ascontiguousarray(
+                ex / np.sum(ex, axis=axis, keepdims=True), dtype=np.float32
+            )
+        elif op == "ReduceSum":
+            x = env[node.inputs[0]].astype(np.float64)
+            axes = node.attrs.get("axes")
+            keepdim = bool(node.attrs.get("keepdim", False))
+            if axes is None:
+                y = np.sum(x, keepdims=keepdim)
+            else:
+                y = np.sum(x, axis=tuple(int(a) for a in axes), keepdims=keepdim)
+            target_sh = tuple(graph.tensors[node.outputs[0]].shape)
+            if tuple(np.asarray(y).shape) != target_sh:
+                y = np.asarray(y).reshape(target_sh)
+            env[node.outputs[0]] = np.ascontiguousarray(y, dtype=np.float32)
+        elif op == "ReduceMax":
+            x = env[node.inputs[0]].astype(np.float64)
+            axes = node.attrs.get("axes")
+            keepdim = bool(node.attrs.get("keepdim", False))
+            if axes is None:
+                y = np.max(x, keepdims=keepdim)
+            else:
+                y = np.max(x, axis=tuple(int(a) for a in axes), keepdims=keepdim)
+            target_sh = tuple(graph.tensors[node.outputs[0]].shape)
+            if tuple(np.asarray(y).shape) != target_sh:
+                y = np.asarray(y).reshape(target_sh)
+            env[node.outputs[0]] = np.ascontiguousarray(y, dtype=np.float32)
         else:
             raise NotImplementedError(f"eval_at_graph_fp32_extended does not implement {op!r}")
+
+        for inp in node.inputs:
+            if inp not in keep_outputs and last_use_idx.get(inp, -1) == ni:
+                env.pop(inp, None)
     return {o: env[o] for o in graph.outputs}
+
+
+def _is_chw_to_hwc_transpose(fx_node: torch.fx.Node) -> bool:
+    """Return True when ``fx_node`` transposes a 3D [1, C, H*W] tensor to [1, H*W, C]."""
+    if fx_node.op != "call_function":
+        return False
+    un = getattr(fx_node.target, "__name__", str(fx_node.target))
+    if "transpose" in un and len(fx_node.args) >= 3:
+        d0 = int(fx_node.args[1]) % 3
+        d1 = int(fx_node.args[2]) % 3
+        return {d0, d1} == {1, 2}
+    if "permute" in un and len(fx_node.args) >= 2:
+        dims = [int(d) % 3 for d in fx_node.args[1]]
+        return dims == [0, 2, 1]
+    return False
+
+
+def _is_chw_flat_consumed_as_hwc(fx_node: torch.fx.Node) -> bool:
+    """Return True when every user of a [1, C, H*W] node transposes to [1, H*W, C] (directly or via cat(dim=2))."""
+    if not fx_node.users:
+        return False
+    for u in fx_node.users:
+        if _is_chw_to_hwc_transpose(u):
+            continue
+        if u.op == "call_function":
+            un = getattr(u.target, "__name__", str(u.target))
+            if un in ("cat.default", "cat"):
+                cat_dim = int(u.args[1]) if len(u.args) > 1 else 0
+                if (cat_dim % 3) == 2 and u.users and all(_is_chw_to_hwc_transpose(uu) for uu in u.users):
+                    continue
+        return False
+    return True
 
 
 def export_pytorch_model(
@@ -683,6 +816,7 @@ def export_pytorch_model(
     model_name: str,
     apply_folding: bool = True,
     verify_tol: float = 1e-4,
+    verify_fp32: bool = True,
 ) -> Tuple[ATGraph, Dict[str, np.ndarray]]:
     """Export a PyTorch module with batch=1 static shapes into (ATGraph, FP32 params)."""
     example_args: Tuple[torch.Tensor, ...] = (
@@ -735,6 +869,7 @@ def export_pytorch_model(
     head_view_origin: Dict[str, Tuple[str, int, int]] = {}
     transposed_last2: Dict[str, str] = {}
     nchw_spatial: Dict[str, Tuple[int, int, int]] = {}
+    nchw_flat_chw: Dict[str, str] = {}
     split_origins: Dict[str, Tuple[str, int, List[Tuple[int, int]], List[int]]] = {}
     op_counter = 0
 
@@ -881,10 +1016,76 @@ def export_pytorch_model(
                     alias_map[fx_node.name] = resolve(src_node)
                 continue
 
+            if "flatten" in tname:
+                src_node = fx_node.args[0]
+                src_t = resolve(src_node)
+                in_shape = _tensor_shape(src_node)
+                out_shape = _tensor_shape(fx_node)
+                if src_t in nchw_spatial and len(in_shape) == 4:
+                    h_s, w_s, c_s = nchw_spatial[src_t]
+                    if len(out_shape) == 3 and out_shape == [1, c_s, h_s * w_s]:
+                        if _is_chw_flat_consumed_as_hwc(fx_node):
+                            nchw_flat_chw[fx_node.name] = src_t
+                        else:
+                            op_counter += 1
+                            tensors[fx_node.name] = TensorDesc(
+                                name=fx_node.name, shape=out_shape, dtype=_tensor_dtype_str(fx_node)
+                            )
+                            nodes.append(
+                                OpNode(
+                                    op_id=f"op_{op_counter:03d}_transpose",
+                                    op_type="Transpose",
+                                    inputs=[src_t],
+                                    outputs=[fx_node.name],
+                                    attrs={"perm": [0, 2, 1]},
+                                )
+                            )
+                        continue
+                if src_t in tensors and tensors[src_t].shape == out_shape:
+                    alias_map[fx_node.name] = src_t
+                else:
+                    op_counter += 1
+                    tensors[fx_node.name] = TensorDesc(
+                        name=fx_node.name, shape=out_shape, dtype=_tensor_dtype_str(fx_node)
+                    )
+                    nodes.append(
+                        OpNode(
+                            op_id=f"op_{op_counter:03d}_reshape",
+                            op_type="Reshape",
+                            inputs=[src_t],
+                            outputs=[fx_node.name],
+                            attrs={"shape": list(out_shape)},
+                        )
+                    )
+                continue
+
+            if tname in ("unsqueeze.default", "unsqueeze", "squeeze.default", "squeeze.dim", "squeeze.dims", "squeeze"):
+                src_node = fx_node.args[0]
+                src_t = resolve(src_node)
+                out_shape = _tensor_shape(fx_node)
+                if src_t in tensors and tensors[src_t].shape == out_shape:
+                    alias_map[fx_node.name] = src_t
+                else:
+                    op_counter += 1
+                    tensors[fx_node.name] = TensorDesc(
+                        name=fx_node.name, shape=out_shape, dtype=_tensor_dtype_str(fx_node)
+                    )
+                    nodes.append(
+                        OpNode(
+                            op_id=f"op_{op_counter:03d}_reshape",
+                            op_type="Reshape",
+                            inputs=[src_t],
+                            outputs=[fx_node.name],
+                            attrs={"shape": list(out_shape)},
+                        )
+                    )
+                continue
+
             # Transparently track [1, S, H*dh] <-> [1, S, H, dh] <-> [1, H, S, dh] attention layout views.
             if any(k in tname for k in ("view", "reshape", "contiguous")):
                 src_node = fx_node.args[0]
                 src_name = src_node.name if isinstance(src_node, torch.fx.Node) else str(src_node)
+                in_shape = _tensor_shape(src_node) if isinstance(src_node, torch.fx.Node) else []
                 out_shape = _tensor_shape(fx_node)
                 if src_name in head_view_origin:
                     flat_src, hh, dh = head_view_origin[src_name]
@@ -894,7 +1095,15 @@ def export_pytorch_model(
                         head_view_origin[fx_node.name] = (flat_src, hh, dh)
                 else:
                     flat_src = resolve(src_node)
-                    if len(out_shape) == 4 and fx_node.name not in non_nchw_4d_nodes:
+                    if (
+                        flat_src in nchw_spatial
+                        and len(in_shape) == 4
+                        and len(out_shape) == 3
+                        and out_shape == [1, nchw_spatial[flat_src][2], nchw_spatial[flat_src][0] * nchw_spatial[flat_src][1]]
+                        and _is_chw_flat_consumed_as_hwc(fx_node)
+                    ):
+                        nchw_flat_chw[fx_node.name] = flat_src
+                    elif len(out_shape) == 4 and fx_node.name not in non_nchw_4d_nodes:
                         head_view_origin[fx_node.name] = (flat_src, out_shape[2], out_shape[3])
                     else:
                         alias_map[fx_node.name] = flat_src
@@ -912,7 +1121,9 @@ def export_pytorch_model(
                     is_last2 = ({d0, d1} == {ndim - 2, ndim - 1})
                 if is_last2:
                     transposed_last2[fx_node.name] = src_name
-                if src_name in head_view_origin:
+                if src_name in nchw_flat_chw and _is_chw_to_hwc_transpose(fx_node):
+                    alias_map[fx_node.name] = nchw_flat_chw[src_name]
+                elif src_name in head_view_origin:
                     head_view_origin[fx_node.name] = head_view_origin[src_name]
                 else:
                     alias_map[fx_node.name] = resolve(src_node)
@@ -929,6 +1140,9 @@ def export_pytorch_model(
                 raw_end = fx_node.args[3] if len(fx_node.args) > 3 else None
                 raw_step = fx_node.args[4] if len(fx_node.args) > 4 else 1
                 s0, e0, p0 = _normalize_slice_bounds(raw_start, raw_end, raw_step, in_shape[norm_dim])
+                if s0 == 0 and e0 == in_shape[norm_dim] and p0 == 1:
+                    alias_map[fx_node.name] = src_t
+                    continue
                 emit_slice_node(
                     fx_node.name,
                     src_t,
@@ -1170,6 +1384,8 @@ def export_pytorch_model(
                     conv_attrs: Dict[str, Any] = {
                         "stride": stride,
                         "padding": padding,
+                        "dilation": dilation,
+                        "kernel_size": [kh, kw],
                         "h_in": h_in,
                         "w_in": w_in,
                         "h_out": h_out,
@@ -1177,11 +1393,6 @@ def export_pytorch_model(
                     }
                     if groups > 1:
                         conv_attrs["groups"] = groups
-                        conv_attrs["dilation"] = dilation
-                        conv_attrs["kernel_size"] = [kh, kw]
-                    elif dilation != [1, 1]:
-                        conv_attrs["dilation"] = dilation
-                        conv_attrs["kernel_size"] = [kh, kw]
                     nodes.append(OpNode(
                         op_id=f"op_{op_counter:03d}_conv2d",
                         op_type="Conv2d",
@@ -1426,14 +1637,34 @@ def export_pytorch_model(
                 ))
 
             elif tname in ("cat.default", "cat"):
-                in_list = [resolve(a) for a in fx_node.args[0]]
+                raw_cat_args = list(fx_node.args[0])
                 dim = int(fx_node.args[1]) if len(fx_node.args) > 1 else 0
-                if len(out_shape) == 4 and dim == 1:
-                    axis = -1
+                is_chw_flat_cat = (
+                    len(out_shape) == 3
+                    and (dim % 3) == 2
+                    and bool(raw_cat_args)
+                    and all(isinstance(a, torch.fx.Node) and a.name in nchw_flat_chw for a in raw_cat_args)
+                    and bool(fx_node.users)
+                    and all(_is_chw_to_hwc_transpose(u) for u in fx_node.users)
+                )
+                if is_chw_flat_cat:
+                    in_list = [nchw_flat_chw[a.name] for a in raw_cat_args]
+                    axis = 1
+                    eff_out_shape = [out_shape[0], out_shape[2], out_shape[1]]
                 else:
-                    axis = dim
-                if len(in_list) <= 2:
-                    reg_tensor(out_name, out_shape)
+                    in_list = [resolve(a) for a in raw_cat_args]
+                    axis = -1 if (len(out_shape) == 4 and dim == 1) else dim
+                    eff_out_shape = out_shape
+
+                if len(in_list) == 1:
+                    if is_chw_flat_cat:
+                        nchw_flat_chw[out_name] = in_list[0]
+                    else:
+                        alias_map[out_name] = in_list[0]
+                elif len(in_list) == 2:
+                    reg_tensor(out_name, eff_out_shape)
+                    if is_chw_flat_cat:
+                        nchw_flat_chw[out_name] = out_name
                     nodes.append(OpNode(
                         op_id=f"op_{op_counter:03d}_concat",
                         op_type="Concat",
@@ -1442,28 +1673,103 @@ def export_pytorch_model(
                         attrs={"axis": axis},
                     ))
                 else:
-                    cur = in_list[0]
-                    cur_shape = list(tensors[cur].shape)
-                    for ci, nxt in enumerate(in_list[1:], 1):
-                        nxt_shape = list(tensors[nxt].shape)
-                        new_shape = list(cur_shape)
-                        new_shape[-1] = cur_shape[-1] + nxt_shape[-1]
-                        is_last = (ci == len(in_list) - 1)
-                        t_out = out_name if is_last else f"{out_name}_c{ci}"
-                        if is_last:
-                            reg_tensor(t_out, out_shape)
+                    # Balanced binary tree of 2-input Concat nodes so CONCAT_C handles any N branches.
+                    level = list(in_list)
+                    tree_idx = 0
+                    while len(level) > 2:
+                        nxt_level: List[str] = []
+                        li = 0
+                        while li < len(level):
+                            if li + 1 < len(level):
+                                a_t, b_t = level[li], level[li + 1]
+                                a_sh = list(tensors[a_t].shape)
+                                b_sh = list(tensors[b_t].shape)
+                                norm_ax = axis % len(a_sh)
+                                new_sh = list(a_sh)
+                                new_sh[norm_ax] = a_sh[norm_ax] + b_sh[norm_ax]
+                                tree_idx += 1
+                                t_mid = f"{out_name}_c{tree_idx}"
+                                tensors[t_mid] = TensorDesc(
+                                    name=t_mid, shape=new_sh, dtype=tensors[a_t].dtype
+                                )
+                                if len(eff_out_shape) == 4 and dim == 1 and a_t in nchw_spatial:
+                                    h_s, w_s, _ = nchw_spatial[a_t]
+                                    nchw_spatial[t_mid] = (h_s, w_s, new_sh[-1])
+                                op_counter += 1
+                                nodes.append(OpNode(
+                                    op_id=f"op_{op_counter:03d}_concat",
+                                    op_type="Concat",
+                                    inputs=[a_t, b_t],
+                                    outputs=[t_mid],
+                                    attrs={"axis": axis},
+                                ))
+                                nxt_level.append(t_mid)
+                                li += 2
+                            else:
+                                nxt_level.append(level[li])
+                                li += 1
+                        level = nxt_level
+                    reg_tensor(out_name, eff_out_shape)
+                    if is_chw_flat_cat:
+                        nchw_flat_chw[out_name] = out_name
+                    op_counter += 1
+                    nodes.append(OpNode(
+                        op_id=f"op_{op_counter:03d}_concat",
+                        op_type="Concat",
+                        inputs=level,
+                        outputs=[out_name],
+                        attrs={"axis": axis},
+                    ))
+
+            elif tname in ("softmax.int", "_softmax.default", "softmax"):
+                src_node = fx_node.args[0]
+                src_t = resolve(src_node)
+                in_shape = _tensor_shape(src_node)
+                raw_dim = int(fx_node.args[1]) if len(fx_node.args) > 1 else -1
+                if src_t in nchw_spatial and len(in_shape) == 4:
+                    norm_d = raw_dim % 4
+                    axis = -1 if norm_d == 1 else norm_d
+                else:
+                    norm_d = raw_dim % len(in_shape)
+                    axis = -1 if norm_d == len(in_shape) - 1 else norm_d
+                reg_tensor(out_name, out_shape)
+                nodes.append(OpNode(
+                    op_id=f"op_{op_counter:03d}_softmax",
+                    op_type="Softmax",
+                    inputs=[src_t],
+                    outputs=[out_name],
+                    attrs={"axis": axis},
+                ))
+
+            elif tname in ("sum.dim_IntList", "sum.default", "sum"):
+                src_node = fx_node.args[0]
+                src_t = resolve(src_node)
+                in_shape = _tensor_shape(src_node)
+                raw_dims = fx_node.args[1] if len(fx_node.args) > 1 else None
+                keepdim = bool(fx_node.args[2]) if len(fx_node.args) > 2 else bool(fx_node.kwargs.get("keepdim", False))
+                axes: Optional[List[int]] = None
+                if raw_dims is not None:
+                    dim_list = [int(d) % len(in_shape) for d in (raw_dims if isinstance(raw_dims, (list, tuple)) else [raw_dims])]
+                    if src_t in nchw_spatial and len(in_shape) == 4:
+                        if dim_list == [1]:
+                            axes = [-1]
+                        elif sorted(dim_list) == [2, 3]:
+                            axes = [1]
                         else:
-                            tensors[t_out] = TensorDesc(name=t_out, shape=new_shape, dtype="FP32")
-                        op_counter += 1
-                        nodes.append(OpNode(
-                            op_id=f"op_{op_counter:03d}_concat",
-                            op_type="Concat",
-                            inputs=[cur, nxt],
-                            outputs=[t_out],
-                            attrs={"axis": axis},
-                        ))
-                        cur = t_out
-                        cur_shape = new_shape
+                            axes = dim_list
+                    else:
+                        axes = dim_list
+                reg_tensor(out_name, out_shape, force_raw_4d=(len(out_shape) == 4 and not (src_t in nchw_spatial and axes == [-1])))
+                sum_attrs: Dict[str, Any] = {"keepdim": keepdim}
+                if axes is not None:
+                    sum_attrs["axes"] = axes
+                nodes.append(OpNode(
+                    op_id=f"op_{op_counter:03d}_reduce_sum",
+                    op_type="ReduceSum",
+                    inputs=[src_t],
+                    outputs=[out_name],
+                    attrs=sum_attrs,
+                ))
 
             elif "gelu" in tname:
                 reg_tensor(out_name, out_shape)
@@ -1522,7 +1828,7 @@ def export_pytorch_model(
                     outputs=[out_name],
                 ))
 
-            elif tname in ("abs.default", "abs"):
+            elif tname in ("abs.default", "abs_.default", "abs"):
                 reg_tensor(out_name, out_shape)
                 nodes.append(OpNode(
                     op_id=f"op_{op_counter:03d}_abs",
@@ -1531,7 +1837,7 @@ def export_pytorch_model(
                     outputs=[out_name],
                 ))
 
-            elif tname in ("neg.default", "neg"):
+            elif tname in ("neg.default", "neg_.default", "neg"):
                 reg_tensor(out_name, out_shape)
                 nodes.append(OpNode(
                     op_id=f"op_{op_counter:03d}_neg",
@@ -1552,7 +1858,7 @@ def export_pytorch_model(
                     attrs={"min": float(lo), "max": float(hi)},
                 ))
 
-            elif tname in ("add.Tensor", "add.Scalar", "add"):
+            elif tname in ("add.Tensor", "add.Scalar", "add_.Tensor", "add_.Scalar", "add"):
                 a0, a1 = fx_node.args[0], fx_node.args[1]
                 reg_tensor(out_name, out_shape)
                 if isinstance(a1, (int, float)):
@@ -1579,7 +1885,7 @@ def export_pytorch_model(
                         outputs=[out_name],
                     ))
 
-            elif tname in ("sub.Tensor", "sub.Scalar", "sub"):
+            elif tname in ("sub.Tensor", "sub.Scalar", "sub_.Tensor", "sub_.Scalar", "sub"):
                 a0, a1 = fx_node.args[0], fx_node.args[1]
                 reg_tensor(out_name, out_shape)
                 if isinstance(a1, (int, float)):
@@ -1598,7 +1904,7 @@ def export_pytorch_model(
                         outputs=[out_name],
                     ))
 
-            elif tname in ("mul.Tensor", "mul.Scalar", "mul"):
+            elif tname in ("mul.Tensor", "mul.Scalar", "mul_.Tensor", "mul_.Scalar", "mul"):
                 a0, a1 = fx_node.args[0], fx_node.args[1]
                 reg_tensor(out_name, out_shape)
                 if isinstance(a1, (int, float)):
@@ -1652,6 +1958,14 @@ def export_pytorch_model(
     if apply_folding:
         graph, params = _apply_folding_preserving_grouped_conv(graph, params)
 
+    spatial_hw_meta = {
+        tname: [int(h_s), int(w_s)]
+        for tname, (h_s, w_s, _c_s) in nchw_spatial.items()
+        if tname in graph.tensors
+    }
+    if spatial_hw_meta:
+        graph.metadata["tensor_spatial_hw"] = spatial_hw_meta
+
     input_np_map: Dict[str, np.ndarray] = {}
     for idx, (inp_name, ex_t) in enumerate(zip(graph.inputs, example_args)):
         inp_np = _torch_to_numpy_preserve_int(ex_t)
@@ -1674,23 +1988,24 @@ def export_pytorch_model(
                 graph.metadata["output_nchw_shape"] = list(ref_o.shape)
         ref_cmps.append(ref_cmp)
 
-    got_map = eval_at_graph_fp32_extended(graph, params, input_np_map)
-    max_diff = 0.0
-    min_pcc = 1.0
-    for out_name, ref_cmp in zip(graph.outputs, ref_cmps):
-        got = got_map[out_name]
-        diff = float(np.max(np.abs(got - ref_cmp)))
-        max_diff = max(max_diff, diff)
-        if got.size > 1 and float(np.std(got)) > 0.0 and float(np.std(ref_cmp)) > 0.0:
-            pcc = float(np.corrcoef(got.ravel(), ref_cmp.ravel())[0, 1])
-            min_pcc = min(min_pcc, pcc)
+    if verify_fp32:
+        got_map = eval_at_graph_fp32_extended(graph, params, input_np_map)
+        max_diff = 0.0
+        min_pcc = 1.0
+        for out_name, ref_cmp in zip(graph.outputs, ref_cmps):
+            got = got_map[out_name]
+            diff = float(np.max(np.abs(got - ref_cmp)))
+            max_diff = max(max_diff, diff)
+            if got.size > 1 and float(np.std(got)) > 0.0 and float(np.std(ref_cmp)) > 0.0:
+                pcc = float(np.corrcoef(got.ravel(), ref_cmp.ravel())[0, 1])
+                min_pcc = min(min_pcc, pcc)
 
-    graph.metadata["fp32_fold_max_abs_diff"] = max_diff
-    graph.metadata["fp32_fold_pcc"] = min_pcc
-    if max_diff > verify_tol:
-        raise RuntimeError(
-            f"AT-Graph FP32 verification failed: max_abs_diff={max_diff:.6e} > {verify_tol:.6e}"
-        )
+        graph.metadata["fp32_fold_max_abs_diff"] = max_diff
+        graph.metadata["fp32_fold_pcc"] = min_pcc
+        if max_diff > verify_tol:
+            raise RuntimeError(
+                f"AT-Graph FP32 verification failed: max_abs_diff={max_diff:.6e} > {verify_tol:.6e}"
+            )
     return graph, params
 
 

@@ -122,6 +122,8 @@
 #define AT_TRISC_CMD_STRIP_MM  5u
 #define AT_TRISC_CMD_PACK_X    6u
 #define AT_TRISC_CMD_PACK_ROW  7u
+#define AT_TRISC_CMD_PACK_BF16_STRIDED    8u
+#define AT_TRISC_CMD_SCATTER_BF16_STRIDED 9u
 
 // NCRISC asynchronous DRAM prefetcher mailbox protocol (32 B at end of AT_NCRISC_ADDR).
 #define AT_NCRISC_MAILBOX_ADDR (AT_NCRISC_ADDR + AT_NCRISC_BYTES - 32u)
@@ -168,6 +170,8 @@
 #define AT_KOP_ADARMS_NORM     12u
 #define AT_KOP_DRAM_SPILL      13u
 #define AT_KOP_DRAM_LOAD       14u
+#define AT_KOP_CONV2D_STREAM   15u
+#define AT_KOP_FOCUS_S2D       16u
 
 // 3-TRISC STRIP_MM execution modes.
 #define AT_STRIP_MODE_STD      0u
@@ -182,6 +186,9 @@
 #define AT_GATED_RELU          5u
 #define AT_GATED_SILU          6u
 #define AT_GATED_GELU          7u
+#define AT_GATED_SIGMOID       8u
+#define AT_GATED_SOFTMAX       9u
+#define AT_GATED_CONCAT_M      10u
 
 struct AuturboConfig {
     uint32_t tile_idx;

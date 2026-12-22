@@ -86,18 +86,108 @@ void copy_to_wc(volatile uint8_t *dst, const void *src, size_t size) {
         *dst++ = *s++;
         --size;
     }
-    while (size >= 32) {
+    if (size >= 32u && ((uintptr_t(dst)) & 63u) != 0u) {
         const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(s));
         _mm256_stream_si256(reinterpret_cast<__m256i *>(const_cast<uint8_t *>(dst)), v);
         dst += 32;
         s += 32;
-        size -= 32;
+        size -= 32u;
+    }
+    while (size >= 64u) {
+        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(s));
+        const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(s + 32));
+        auto *d = const_cast<uint8_t *>(dst);
+        _mm256_stream_si256(reinterpret_cast<__m256i *>(d), v0);
+        _mm256_stream_si256(reinterpret_cast<__m256i *>(d + 32), v1);
+        dst += 64;
+        s += 64;
+        size -= 64u;
+    }
+    while (size >= 32u) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(s));
+        _mm256_stream_si256(reinterpret_cast<__m256i *>(const_cast<uint8_t *>(dst)), v);
+        dst += 32;
+        s += 32;
+        size -= 32u;
     }
 #endif
     while (size--) {
         *dst++ = *s++;
     }
     fence_after_mmio_write();
+}
+
+void copy_from_wc(void *dst, const volatile uint8_t *src, size_t size) {
+    auto *d = static_cast<uint8_t *>(dst);
+    fence_before_mmio_read();
+#if defined(__AVX2__)
+    while (size && ((uintptr_t(src)) & 31u)) {
+        if (size >= 4u && ((uintptr_t(src)) & 3u) == 0u) {
+            const uint32_t v = *reinterpret_cast<const volatile uint32_t *>(src);
+            std::memcpy(d, &v, 4u);
+            src += 4;
+            d += 4;
+            size -= 4u;
+        } else {
+            *d++ = *src++;
+            --size;
+        }
+    }
+    if (size >= 32u && ((uintptr_t(src)) & 63u) != 0u) {
+        const __m256i v = _mm256_stream_load_si256(
+            reinterpret_cast<const __m256i *>(const_cast<const uint8_t *>(src)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(d), v);
+        src += 32;
+        d += 32;
+        size -= 32u;
+    }
+    while (size >= 128u) {
+        const auto *s = const_cast<const uint8_t *>(src);
+        const __m256i v0 = _mm256_stream_load_si256(reinterpret_cast<const __m256i *>(s));
+        const __m256i v1 = _mm256_stream_load_si256(reinterpret_cast<const __m256i *>(s + 32));
+        const __m256i v2 = _mm256_stream_load_si256(reinterpret_cast<const __m256i *>(s + 64));
+        const __m256i v3 = _mm256_stream_load_si256(reinterpret_cast<const __m256i *>(s + 96));
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(d), v0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(d + 32), v1);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(d + 64), v2);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(d + 96), v3);
+        src += 128;
+        d += 128;
+        size -= 128u;
+    }
+    while (size >= 64u) {
+        const auto *s = const_cast<const uint8_t *>(src);
+        const __m256i v0 = _mm256_stream_load_si256(reinterpret_cast<const __m256i *>(s));
+        const __m256i v1 = _mm256_stream_load_si256(reinterpret_cast<const __m256i *>(s + 32));
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(d), v0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(d + 32), v1);
+        src += 64;
+        d += 64;
+        size -= 64u;
+    }
+    while (size >= 32u) {
+        const __m256i v = _mm256_stream_load_si256(
+            reinterpret_cast<const __m256i *>(const_cast<const uint8_t *>(src)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(d), v);
+        src += 32;
+        d += 32;
+        size -= 32u;
+    }
+#endif
+    while (size >= 4u && ((uintptr_t(src)) & 3u) == 0u) {
+        const uint32_t v = *reinterpret_cast<const volatile uint32_t *>(src);
+        std::memcpy(d, &v, 4u);
+        src += 4;
+        d += 4;
+        size -= 4u;
+    }
+    while (size--) {
+        *d++ = *src++;
+    }
+#if defined(__AVX2__)
+    _mm_lfence();
+#endif
+    fence_after_mmio_read();
 }
 
 struct Bus {
@@ -154,7 +244,12 @@ struct SiliconBus final : Bus {
     }
     void do_rd(uint64_t paddr, void *dst, uint32_t bytes) override {
         bool wc = false;
-        const volatile auto *s = reinterpret_cast<const volatile uint32_t *>(at(paddr, bytes, &wc));
+        const volatile uint8_t *p = at(paddr, bytes, &wc);
+        if (wc) {
+            copy_from_wc(dst, p, bytes);
+            return;
+        }
+        const volatile auto *s = reinterpret_cast<const volatile uint32_t *>(p);
         fence_before_mmio_read();
         auto *d = static_cast<uint32_t *>(dst);
         for (uint32_t i = 0; i < bytes / 4u; ++i) d[i] = s[i];
@@ -804,6 +899,60 @@ AuturboStatus Device::run_model(double timeout_s) {
     AuturboCmd cmd{};
     cmd.op = AT_OP_RUN_MODEL;
     return run_cmd(cmd, timeout_s);
+}
+
+AuturboStatus Device::run_model_dram(uint32_t loop_count, double timeout_s) {
+    Impl &d = *impl_;
+    const uint32_t loops = (loop_count > 0u) ? loop_count : 1u;
+    if (!dma_enabled()) {
+        AuturboCmd cmd{};
+        cmd.op = AT_OP_RUN_MODEL;
+        cmd.arg0 = 0u;
+        cmd.arg1 = loops;
+        return run_cmd(cmd, timeout_s);
+    }
+
+    auto *host_st = reinterpret_cast<volatile AuturboStatus *>(d.host);
+    host_st->done_seq = 0u;
+    std::atomic_thread_fence(std::memory_order_release);
+
+    AuturboCmd cmd{};
+    cmd.op = AT_OP_RUN_MODEL;
+    cmd.arg0 = 0u;
+    cmd.arg1 = loops;
+    cmd.seq = ++cmd_seq_;
+    d.write_l1(0, AT_CMD_ADDR + 4u, reinterpret_cast<const uint8_t *>(&cmd) + 4u, 12u);
+    d.write_l1(0, AT_CMD_ADDR, &cmd.seq, 4u);
+
+    const double deadline = now_seconds() + timeout_s;
+    const uint64_t c0 = d.bus->clocks;
+    uint32_t poll_iter = 0u;
+    for (;;) {
+        if (host_st->done_seq == cmd.seq) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            AuturboStatus st{};
+            std::memcpy(&st, d.host, sizeof(AuturboStatus));
+            if (st.error_word) {
+                print_first_failures();
+                fail("run_model_dram DMA status error");
+            }
+            return st;
+        }
+        if (d.bus->simulated()) {
+            d.bus->clock(sim_poll_clocks);
+            if ((++poll_iter & 63u) == 0u) {
+                const uint32_t err = d.read_l1_u32(0, AT_ERROR_ADDR);
+                if (err) { print_first_failures(); fail("run_model_dram sim error"); }
+                if (d.bus->clocks - c0 > sim_clock_budget()) { print_first_failures(); fail("run_model_dram sim timeout"); }
+            }
+        } else {
+            if ((++poll_iter & 0xFFFFu) == 0u) {
+                const uint32_t err = d.read_l1_u32(0, AT_ERROR_ADDR);
+                if (err) { print_first_failures(); fail("run_model_dram silicon error"); }
+                if (now_seconds() > deadline) { print_first_failures(); fail("run_model_dram silicon timeout"); }
+            }
+        }
+    }
 }
 
 AuturboStatus Device::run_model_io(uint32_t in_l1_addr, const void *in_buf, size_t in_bytes,

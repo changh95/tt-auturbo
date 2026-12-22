@@ -44,6 +44,7 @@ pub const PACK_FMT_BFP2: u8 = 15;
 pub const BH_OVERLAY_SLOT_MAX_BYTES: u64 = 49_152;
 pub const BH_BFP2_FACE_BYTES: u64 = 80;
 pub const BH_HADAMARD_BLOCK_DIM: u64 = 16;
+pub const BH_DRAM_CHANNELS: u64 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TargetSpecCore {
@@ -369,6 +370,25 @@ pub struct Bfp2SparseSpec {
     pub hadamard_block_dim: u64,
     pub strip_bytes: u64,
     pub k_tiles: u64,
+}
+
+/// Blackhole v0.5 (M5) Tier-3 GDDR6 8-channel row-striped activation tensor specification.
+///
+/// Models row-striped DRAM activation tensors across 8 GDDR6 channels:
+/// - `num_stripes = ceil(h_rows / rows_per_stripe)`
+/// - Stripe `s` maps to channel `s % 8` at byte range `[dram_base + (s / 8) * row_stride, +row_stride)`
+/// - Tile `t in [0, active_tiles)` owns stripes `[t * num_stripes / active_tiles, (t + 1) * num_stripes / active_tiles)`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tier3RowStripeSpec {
+    pub h_rows: u64,
+    pub row_bytes: u64,
+    pub rows_per_stripe: u64,
+    pub row_stride: u64,
+    pub dram_base: u64,
+    pub weight_dram_end: u64,
+    pub dram_min_req: u64,
+    pub dram_align: u64,
+    pub active_tiles: u64,
 }
 
 /// True iff half-open ranges [a0, a1) and [b0, b1) overlap.
@@ -1576,6 +1596,162 @@ pub fn verify_core_schedule_v4(
     true
 }
 
+/// Overflow-free `ceil(a / b)` for positive integers `a >= 1, b >= 1`.
+#[inline]
+pub const fn ceil_div_pos(a: u64, b: u64) -> u64 {
+    ((a - 1) / b) + 1
+}
+
+/// Total number of Tier-3 row stripes `ceil(h_rows / rows_per_stripe)` (`h_rows >= 1, rows_per_stripe >= 1`).
+#[inline]
+pub const fn tier3_num_stripes(s: &Tier3RowStripeSpec) -> u64 {
+    ceil_div_pos(s.h_rows, s.rows_per_stripe)
+}
+
+/// Per-channel stripe count `ceil(num_stripes / 8)` across 8 GDDR6 channels.
+#[inline]
+pub const fn tier3_per_ch_stripes(s: &Tier3RowStripeSpec) -> u64 {
+    ceil_div_pos(tier3_num_stripes(s), BH_DRAM_CHANNELS)
+}
+
+/// Level 1/4 (M5): Validates Tier-3 GDDR6 8-channel row-striped activation tensor safety.
+#[inline]
+pub const fn check_tier3_row_stripe_safe(s: &Tier3RowStripeSpec) -> bool {
+    if s.h_rows == 0 || s.row_bytes < 2 || s.rows_per_stripe == 0 || s.active_tiles == 0 {
+        return false;
+    }
+    if s.dram_min_req == 0 || s.dram_align == 0 {
+        return false;
+    }
+    if s.row_stride < s.dram_min_req
+        || (s.row_stride % s.dram_align) != 0
+        || (s.dram_base % s.dram_align) != 0
+    {
+        return false;
+    }
+    let stripe_payload = match s.rows_per_stripe.checked_mul(s.row_bytes) {
+        Some(v) => v,
+        None => return false,
+    };
+    if stripe_payload > s.row_stride {
+        return false;
+    }
+    if s.dram_base < s.weight_dram_end {
+        return false;
+    }
+    let num_stripes = ceil_div_pos(s.h_rows, s.rows_per_stripe);
+    let per_ch_stripes = ceil_div_pos(num_stripes, BH_DRAM_CHANNELS);
+    let ch_span = match per_ch_stripes.checked_mul(s.row_stride) {
+        Some(v) => v,
+        None => return false,
+    };
+    if s.dram_base.checked_add(ch_span).is_none() {
+        return false;
+    }
+    if s.active_tiles.checked_mul(num_stripes).is_none() {
+        return false;
+    }
+    true
+}
+
+/// Level 1/4 (M5): TargetSpec-bound Tier-3 row-stripe validation enforcing hardware
+/// SYS-1419 (`dram_min_req`), `dram_align` divisibility, and `usable_tiles` bounds.
+#[inline]
+pub const fn check_tier3_row_stripe_for_spec(
+    spec: &TargetSpecCore,
+    s: &Tier3RowStripeSpec,
+) -> bool {
+    if !check_tier3_row_stripe_safe(s) {
+        return false;
+    }
+    if spec.dram_min_req == 0
+        || s.dram_min_req < spec.dram_min_req
+        || spec.dram_align == 0
+        || (s.dram_align % spec.dram_align) != 0
+    {
+        return false;
+    }
+    if s.active_tiles > spec.usable_tiles {
+        return false;
+    }
+    true
+}
+
+pub fn check_tier3_row_stripes_safe(
+    spec: &TargetSpecCore,
+    stripes: &[Tier3RowStripeSpec],
+) -> bool {
+    let mut i = 0;
+    while i < stripes.len() {
+        if !check_tier3_row_stripe_for_spec(spec, &stripes[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// End-to-end v0.5 (M5) core verification combining all v0.1 + v0.2 + v0.3 + v0.4 + v0.5 invariants.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_core_schedule_v5(
+    spec: &TargetSpecCore,
+    frame: &L1Frame,
+    batch_size: u64,
+    active_tiles: u64,
+    regions: &[Region],
+    stage_caps: &[StageCap],
+    static_loops: &[StaticLoopSpec],
+    noc_ops: &[NocOp],
+    trisc_steps: &[TriscStep],
+    trisc_steps_v2: &[TriscStepV2],
+    overlays: &[OverlayOp],
+    overlays_v2: &[OverlayOpV2],
+    tier3_activations: &[Tier3ActivationSpec],
+    tier3_row_stripes: &[Tier3RowStripeSpec],
+    barrier_seqs: &[u64],
+    subgrid_barriers: &[SubgridBarrier],
+    dag_num_nodes: u32,
+    dag_ranks: &[u64],
+    dag_edges: &[CollectiveEdge],
+    summa_plans: &[Summa2DSpec],
+    spatial_halos: &[SpatialHaloSpec],
+    bfp2_sparse_specs: &[Bfp2SparseSpec],
+    sparse_block_plans: &[(u64, u64, &[u64])],
+    shard_plans: &[(u64, &[ShardSpan])],
+) -> bool {
+    if !verify_core_schedule_v4(
+        spec,
+        frame,
+        batch_size,
+        active_tiles,
+        regions,
+        stage_caps,
+        static_loops,
+        noc_ops,
+        trisc_steps,
+        trisc_steps_v2,
+        overlays,
+        overlays_v2,
+        tier3_activations,
+        barrier_seqs,
+        subgrid_barriers,
+        dag_num_nodes,
+        dag_ranks,
+        dag_edges,
+        summa_plans,
+        spatial_halos,
+        bfp2_sparse_specs,
+        sparse_block_plans,
+        shard_plans,
+    ) {
+        return false;
+    }
+    if !check_tier3_row_stripes_safe(spec, tier3_row_stripes) {
+        return false;
+    }
+    true
+}
+
 // =============================================================================
 // Kani Bounded Model Checking Proof Harnesses (CBMC + SAT/SMT)
 // Run via: cargo kani
@@ -2673,6 +2849,187 @@ pub mod kani_proofs {
             assert!(sparse_idxs[0] < sparse_idxs[1] && sparse_idxs[1] < bfp2[0].total_blocks);
         }
     }
+
+    fn any_tier3_row_stripe_spec() -> Tier3RowStripeSpec {
+        // Bounded widths keep CBMC division/multiplication sub-second; full unbounded u64/int
+        // soundness is proved in Verus `verus_proofs.rs`.
+        Tier3RowStripeSpec {
+            h_rows: (kani::any::<u8>() & 0x7F) as u64,
+            row_bytes: kani::any::<u16>() as u64,
+            rows_per_stripe: (kani::any::<u8>() & 0x1F) as u64,
+            row_stride: kani::any::<u16>() as u64,
+            dram_base: kani::any::<u32>() as u64,
+            weight_dram_end: kani::any::<u32>() as u64,
+            dram_min_req: 2048,
+            dram_align: 64,
+            active_tiles: (kani::any::<u8>() & 0x7F) as u64,
+        }
+    }
+
+    #[kani::proof]
+    pub fn proof_tier3_row_stripe_injective_and_sys1419() {
+        let spec = TargetSpecCore::blackhole_p150();
+        let s = any_tier3_row_stripe_spec();
+        if check_tier3_row_stripe_for_spec(&spec, &s) {
+            let num_stripes = tier3_num_stripes(&s);
+            let s1 = (kani::any::<u8>() & 0x7F) as u64;
+            let s2 = (kani::any::<u8>() & 0x7F) as u64;
+            kani::assume(s1 < num_stripes && s2 < num_stripes && s1 != s2);
+            let a1 = s.dram_base + (s1 / BH_DRAM_CHANNELS) * s.row_stride;
+            let a2 = s.dram_base + (s2 / BH_DRAM_CHANNELS) * s.row_stride;
+            assert!(
+                (s1 % BH_DRAM_CHANNELS) != (s2 % BH_DRAM_CHANNELS)
+                    || ranges_disjoint(a1, a1 + s.row_stride, a2, a2 + s.row_stride)
+            );
+            assert!(a1 >= s.weight_dram_end);
+            assert!(a2 >= s.weight_dram_end);
+            assert!(s.row_stride >= 2048);
+            assert_eq!(s.row_stride % 64, 0);
+            assert_eq!(a1 % 64, 0);
+            assert_eq!(a2 % 64, 0);
+            assert!(s.rows_per_stripe * s.row_bytes <= s.row_stride);
+        }
+    }
+
+    #[kani::proof]
+    pub fn proof_tier3_row_stripe_tile_partition_exact() {
+        let s = Tier3RowStripeSpec {
+            h_rows: (kani::any::<u8>() & 0x3F) as u64,
+            row_bytes: kani::any::<u16>() as u64,
+            rows_per_stripe: (kani::any::<u8>() & 0x0F) as u64,
+            row_stride: kani::any::<u16>() as u64,
+            dram_base: kani::any::<u32>() as u64,
+            weight_dram_end: kani::any::<u32>() as u64,
+            dram_min_req: 2048,
+            dram_align: 64,
+            active_tiles: (kani::any::<u8>() & 0x0F) as u64,
+        };
+        if check_tier3_row_stripe_safe(&s) {
+            let total = tier3_num_stripes(&s);
+            let p = s.active_tiles;
+            assert_eq!((0 * total) / p, 0);
+            assert_eq!((p * total) / p, total);
+
+            let t1 = (kani::any::<u8>() & 0x0F) as u64;
+            let t2 = (kani::any::<u8>() & 0x0F) as u64;
+            kani::assume(t1 < t2 && t2 < p);
+            let s1_t1 = ((t1 + 1) * total) / p;
+            let s0_t2 = (t2 * total) / p;
+            assert!(s1_t1 <= s0_t2);
+
+            let st = (kani::any::<u8>() & 0x3F) as u64;
+            kani::assume(st < total);
+            let owner = ((st + 1) * p - 1) / total;
+            assert!(owner < p);
+            assert!((owner * total) / p <= st);
+            assert!(st < ((owner + 1) * total) / p);
+        }
+    }
+
+    #[kani::proof]
+    pub fn proof_tier3_row_stripe_rejects_bad_layout() {
+        let spec = TargetSpecCore::blackhole_p150();
+        let s = any_tier3_row_stripe_spec();
+        let bad_dims = s.h_rows == 0 || s.row_bytes < 2 || s.rows_per_stripe == 0 || s.active_tiles == 0 || s.active_tiles > 120;
+        let bad_sys1419 = s.row_stride < 2048 || (s.row_stride % 64) != 0 || (s.dram_base % 64) != 0;
+        let bad_row_ovf = s.rows_per_stripe.checked_mul(s.row_bytes).map_or(true, |v| v > s.row_stride);
+        let bad_wt_overlap = s.dram_base < s.weight_dram_end;
+        kani::assume(bad_dims || bad_sys1419 || bad_row_ovf || bad_wt_overlap);
+        assert!(!check_tier3_row_stripe_for_spec(&spec, &s));
+    }
+
+    #[kani::proof]
+    pub fn proof_verify_core_schedule_v5_end_to_end() {
+        let spec = TargetSpecCore::blackhole_p150();
+        let frame = any_l1_frame();
+        let batch_size: u64 = kani::any();
+        let active_tiles: u64 = kani::any();
+        let regs = [any_region(), any_region()];
+        let caps = [any_stage_cap()];
+        let loops = [StaticLoopSpec {
+            trip_count: (kani::any::<u8>() & 0x0F) as u64,
+            base_offset: (kani::any::<u16>() as u64) * 16,
+            step_stride: ((kani::any::<u8>() & 0x3F) as u64) * 16,
+            step_bytes: ((kani::any::<u8>() & 0x3F) as u64) * 16,
+            slot_capacity: kani::any::<u32>() as u64,
+            barrier_seq_start: kani::any::<u32>() as u64,
+            barrier_seq_delta: (kani::any::<u8>() & 0x0F) as u64,
+            ping_pong: kani::any(),
+            l1_align_bytes: 16,
+        }];
+        let nocs = [any_noc_op()];
+        let triscs = [any_trisc_step()];
+        let triscs_v2 = [any_trisc_step_v2()];
+        let ovs = [any_overlay_op()];
+        let ovs_v2 = [any_overlay_op_v2()];
+        let tier3 = [any_tier3_activation_spec()];
+        let row_stripes = [any_tier3_row_stripe_spec()];
+        let bars: [u64; 2] = kani::any();
+        let subgrids = [any_subgrid_barrier(), any_subgrid_barrier()];
+        let dag_ranks: [u64; 3] = kani::any();
+        let dag_edges = [any_collective_edge()];
+        let summa = [Summa2DSpec {
+            p_rows: (kani::any::<u8>() & 0x0F) as u64,
+            p_cols: (kani::any::<u8>() & 0x0F) as u64,
+            active_tiles: kani::any::<u8>() as u64,
+            m_blocks: kani::any::<u16>() as u64,
+            n_blocks: kani::any::<u16>() as u64,
+            k_blocks: kani::any::<u16>() as u64,
+            a_mcast_noc: kani::any(),
+            w_mcast_noc: kani::any(),
+            l1_buf_bytes: kani::any::<u32>() as u64,
+            l1_budget: kani::any::<u32>() as u64,
+        }];
+        let halos = [SpatialHaloSpec {
+            h_in: (kani::any::<u8>() & 0x7F) as u64,
+            grid_rows: (kani::any::<u8>() & 0x0F) as u64,
+            halo_top: (kani::any::<u8>() & 0x0F) as u64,
+            halo_bottom: (kani::any::<u8>() & 0x0F) as u64,
+            row_bytes: ((kani::any::<u8>() & 0x3F) as u64) * 16,
+            l1_budget: kani::any::<u32>() as u64,
+        }];
+        let bfp2 = [any_bfp2_sparse_spec()];
+        let sparse_idxs: [u64; 2] = kani::any();
+        let sparse_plans = [(bfp2[0].total_blocks, bfp2[0].active_blocks, sparse_idxs.as_slice())];
+        let spans = [any_shard_span(), any_shard_span()];
+        let expected: u64 = kani::any();
+        let plans = [(expected, spans.as_slice())];
+
+        if verify_core_schedule_v5(
+            &spec,
+            &frame,
+            batch_size,
+            active_tiles,
+            &regs,
+            &caps,
+            &loops,
+            &nocs,
+            &triscs,
+            &triscs_v2,
+            &ovs,
+            &ovs_v2,
+            &tier3,
+            &row_stripes,
+            &bars,
+            &subgrids,
+            3,
+            &dag_ranks,
+            &dag_edges,
+            &summa,
+            &halos,
+            &bfp2,
+            &sparse_plans,
+            &plans,
+        ) {
+            assert_eq!(batch_size, 1);
+            assert!(active_tiles >= 1 && active_tiles <= 120);
+            assert!(row_stripes[0].dram_base >= row_stripes[0].weight_dram_end);
+            assert!(row_stripes[0].row_stride >= 2048);
+            assert_eq!(row_stripes[0].row_stride % 64, 0);
+            assert_eq!(row_stripes[0].dram_base % 64, 0);
+            assert!(row_stripes[0].rows_per_stripe * row_stripes[0].row_bytes <= row_stripes[0].row_stride);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3300,6 +3657,138 @@ mod tests {
         assert!(!verify_core_schedule_v4(
             &spec, &frame, 1, 4, &regs, &caps, &loops, &nocs, &triscs, &triscs_v2, &ovs, &bad_ov,
             &tier3, &bars, &subgrids, 3, &dag_ranks, &dag_edges, &summa, &halos, &bfp2, &sparse_plans, &plans,
+        ));
+    }
+
+    #[test]
+    fn validates_tier3_row_stripe_safe_and_rejects_mutations() {
+        let spec = TargetSpecCore::blackhole_p150();
+        let ok = Tier3RowStripeSpec {
+            h_rows: 320,
+            row_bytes: 320 * 32 * 2, // 20,480 B per spatial row (BF16)
+            rows_per_stripe: 1,
+            row_stride: 20_480,
+            dram_base: 0x0100_0000,
+            weight_dram_end: 0x0080_0000,
+            dram_min_req: 2048,
+            dram_align: 64,
+            active_tiles: 120,
+        };
+        assert!(check_tier3_row_stripe_safe(&ok));
+        assert!(check_tier3_row_stripe_for_spec(&spec, &ok));
+        assert_eq!(tier3_num_stripes(&ok), 320);
+        assert_eq!(tier3_per_ch_stripes(&ok), 40);
+
+        // Multi-row stripe packing small rows up to >= 2 KiB SYS-1419.
+        let ok_packed = Tier3RowStripeSpec {
+            h_rows: 20,
+            row_bytes: 256,
+            rows_per_stripe: 8,
+            row_stride: 2048,
+            dram_base: 0x0010_0000,
+            weight_dram_end: 0x0010_0000,
+            dram_min_req: 2048,
+            dram_align: 64,
+            active_tiles: 16,
+        };
+        assert!(check_tier3_row_stripe_for_spec(&spec, &ok_packed));
+        assert_eq!(tier3_num_stripes(&ok_packed), 3);
+        assert_eq!(tier3_per_ch_stripes(&ok_packed), 1);
+
+        // Mutations: weight DRAM overlap, sub-2KiB stride, row overflow, unaligned base/stride, bad dims.
+        assert!(!check_tier3_row_stripe_for_spec(&spec, &Tier3RowStripeSpec { dram_base: 0x007F_FFC0, ..ok }));
+        assert!(!check_tier3_row_stripe_for_spec(&spec, &Tier3RowStripeSpec { row_stride: 1024, row_bytes: 512, ..ok }));
+        assert!(!check_tier3_row_stripe_for_spec(&spec, &Tier3RowStripeSpec { rows_per_stripe: 2, ..ok }));
+        assert!(!check_tier3_row_stripe_for_spec(&spec, &Tier3RowStripeSpec { dram_base: 0x0100_0020, ..ok }));
+        assert!(!check_tier3_row_stripe_for_spec(&spec, &Tier3RowStripeSpec { row_stride: 20_500, ..ok }));
+        assert!(!check_tier3_row_stripe_for_spec(&spec, &Tier3RowStripeSpec { h_rows: 0, ..ok }));
+        assert!(!check_tier3_row_stripe_for_spec(&spec, &Tier3RowStripeSpec { row_bytes: 1, ..ok }));
+        assert!(!check_tier3_row_stripe_for_spec(&spec, &Tier3RowStripeSpec { rows_per_stripe: 0, ..ok }));
+        assert!(!check_tier3_row_stripe_for_spec(&spec, &Tier3RowStripeSpec { active_tiles: 0, ..ok }));
+        assert!(!check_tier3_row_stripe_for_spec(&spec, &Tier3RowStripeSpec { active_tiles: 121, ..ok }));
+        assert!(!check_tier3_row_stripe_for_spec(&spec, &Tier3RowStripeSpec { dram_base: u64::MAX - 63, ..ok }));
+    }
+
+    #[test]
+    fn validates_verify_core_schedule_v5_end_to_end() {
+        let spec = TargetSpecCore::blackhole_p150();
+        let frame = L1Frame::blackhole_p150();
+        let regs = [
+            Region { addr: 0x03_0000, size: 4096, life_start: 0, life_end: 2, persistent: false, is_firmware: false },
+            Region { addr: 0x04_0000, size: 4096, life_start: 0, life_end: 2, persistent: false, is_firmware: false },
+        ];
+        let caps = [
+            StageCap { stage_idx: 0, slot_id: 0, cap: CAP_WO, slice_offset: 0, slice_len: 2048, slot_capacity: 4096 },
+        ];
+        let loops = [StaticLoopSpec {
+            trip_count: 10, base_offset: 0, step_stride: 0, step_bytes: 1024, slot_capacity: 2048,
+            barrier_seq_start: 1, barrier_seq_delta: 2, ping_pong: true, l1_align_bytes: 16,
+        }];
+        let nocs = [NocOp {
+            direction: NOC_DIR_READ, noc_id: 0, is_dram_src: true, is_dram_dst: false, size_bytes: 4096,
+            guard_kind: GUARD_GLOBAL_LANDED_NOC0, linked_mcast: false, acked_mcast: true, bounded_wait: true, used_after: true,
+        }];
+        let triscs = [TriscStep { t0_trips: 4, t1_trips: 4, t2_trips: 4, single_cb_producer: true, bounded_wait: true }];
+        let triscs_v2 = [TriscStepV2 {
+            t0_trips: 4, t1_trips: 4, t2_trips: 4, replay_len: 16, substrip_k_tiles: 128, nt_rows: 32,
+            dual_dst: true, dst_rows_half0: 128, dst_rows_half1: 128, out_format: PACK_FMT_BF16,
+            single_cb_producer: true, bounded_wait: true,
+        }];
+        let ovs = [OverlayOp { slot_addr: 0x01_0000, size_bytes: 4096, icache_invalidated: true }];
+        let ovs_v2 = [
+            OverlayOpV2 {
+                slot_idx: 0, prev_executing_slot: 255, slot0_addr: 0x03_0000, slot1_addr: 0x03_C000,
+                slot_bytes: 49_152, load_bytes: 32_768, emits_icache_invalidate: true, l1_end: 0x18_0000,
+            },
+        ];
+        let tier3 = [Tier3ActivationSpec {
+            arena_base: 0x03_0000, arena_end: 0x16_E000,
+            z1_base: 0x03_0000, z1_end: 0x08_0000,
+            z2_base: 0x08_0000, z2_end: 0x0A_0000,
+            z3_base: 0x0A_0000, z3_end: 0x15_E000,
+            z4_base: 0x15_E000, z4_end: 0x16_E000,
+            spill_noc_id: 1, load_noc_id: 0, load_guard_kind: GUARD_GLOBAL_LANDED_NOC0,
+            dram_bytes: 8192, dram_offset: 0, dram_min_req: 2048, dram_align: 64, l1_align: 16,
+        }];
+        let row_stripes = [Tier3RowStripeSpec {
+            h_rows: 320, row_bytes: 4096, rows_per_stripe: 1, row_stride: 4096,
+            dram_base: 0x0020_0000, weight_dram_end: 0x0010_0000, dram_min_req: 2048, dram_align: 64, active_tiles: 4,
+        }];
+        let bars = [1, 2];
+        let subgrids = [
+            SubgridBarrier { seq_id: 1, mask: TileMask::from_tile(0).union(TileMask::from_tile(1)), bounded_wait: true },
+            SubgridBarrier { seq_id: 1, mask: TileMask::from_tile(2).union(TileMask::from_tile(3)), bounded_wait: true },
+        ];
+        let dag_ranks = [0, 1, 2];
+        let dag_edges = [
+            CollectiveEdge { src: 0, dst: 1, noc_id: 0 },
+            CollectiveEdge { src: 1, dst: 2, noc_id: 1 },
+        ];
+        let summa = [Summa2DSpec {
+            p_rows: 2, p_cols: 2, active_tiles: 4, m_blocks: 2, n_blocks: 2, k_blocks: 4,
+            a_mcast_noc: 0, w_mcast_noc: 1, l1_buf_bytes: 4096, l1_budget: 8192,
+        }];
+        let halos = [SpatialHaloSpec {
+            h_in: 16, grid_rows: 4, halo_top: 1, halo_bottom: 1, row_bytes: 256, l1_budget: 4096,
+        }];
+        let bfp2 = [Bfp2SparseSpec {
+            weight_fmt: PACK_FMT_BFP2, total_blocks: 8, active_blocks: 3, hadamard_block_dim: 16,
+            strip_bytes: 16 * 80, k_tiles: 16,
+        }];
+        let sparse_idxs = [0u64, 4, 7];
+        let sparse_plans = [(8u64, 3u64, sparse_idxs.as_slice())];
+        let spans = [ShardSpan { strip_start: 0, strip_count: 4 }];
+        let plans = [(4, spans.as_slice())];
+
+        assert!(verify_core_schedule_v5(
+            &spec, &frame, 1, 4, &regs, &caps, &loops, &nocs, &triscs, &triscs_v2, &ovs, &ovs_v2,
+            &tier3, &row_stripes, &bars, &subgrids, 3, &dag_ranks, &dag_edges, &summa, &halos, &bfp2, &sparse_plans, &plans,
+        ));
+
+        let bad_rs = [Tier3RowStripeSpec { dram_base: 0x0008_0000, ..row_stripes[0] }];
+        assert!(!verify_core_schedule_v5(
+            &spec, &frame, 1, 4, &regs, &caps, &loops, &nocs, &triscs, &triscs_v2, &ovs, &ovs_v2,
+            &tier3, &bad_rs, &bars, &subgrids, 3, &dag_ranks, &dag_edges, &summa, &halos, &bfp2, &sparse_plans, &plans,
         ));
     }
 }

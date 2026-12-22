@@ -7,14 +7,14 @@
 use at_verify_rs::kernel::{
     self, Bfp2SparseSpec, CollectiveEdge, L1Frame, NocOp, OverlayOp, OverlayOpV2, Region,
     ShardSpan, SpatialHaloSpec, StageCap, StaticLoopSpec, SubgridBarrier, Summa2DSpec,
-    TargetSpecCore, Tier3ActivationSpec, TileMask, TriscStep, TriscStepV2, AT_MAX_TILES,
-    BH_BFP2_FACE_BYTES, BH_BFP_K_TILE_MULT, BH_BFP_MAX_SUBSTRIP_K_TILES, BH_DST_HALF_MAX_ROWS,
-    BH_HADAMARD_BLOCK_DIM, BH_OVERLAY_SLOT_MAX_BYTES, BH_REPLAY_BUF_MAX, BH_SETADCXX_MAX_ROWS,
-    BH_SETADCXX_ROW_MULT, CAP_APPEND_SLICE, CAP_NONE, CAP_PING_PONG, CAP_RO, CAP_WO,
-    COLLECTIVE_CH_CREDIT, COLLECTIVE_CH_NOC0, COLLECTIVE_CH_NOC1, GUARD_GLOBAL_LANDED,
-    GUARD_GLOBAL_LANDED_NOC0, GUARD_GLOBAL_LANDED_NOC1, GUARD_NONE, GUARD_OUTSTANDING_ID,
-    GUARD_WR_ACK, NOC_DIR_MCAST, NOC_DIR_READ, NOC_DIR_WRITE, PACK_FMT_BF16, PACK_FMT_BFP2,
-    PACK_FMT_BFP4, PACK_FMT_BFP8, PACK_FMT_FP32,
+    TargetSpecCore, Tier3ActivationSpec, Tier3RowStripeSpec, TileMask, TriscStep, TriscStepV2,
+    AT_MAX_TILES, BH_BFP2_FACE_BYTES, BH_BFP_K_TILE_MULT, BH_BFP_MAX_SUBSTRIP_K_TILES,
+    BH_DRAM_CHANNELS, BH_DST_HALF_MAX_ROWS, BH_HADAMARD_BLOCK_DIM, BH_OVERLAY_SLOT_MAX_BYTES,
+    BH_REPLAY_BUF_MAX, BH_SETADCXX_MAX_ROWS, BH_SETADCXX_ROW_MULT, CAP_APPEND_SLICE, CAP_NONE,
+    CAP_PING_PONG, CAP_RO, CAP_WO, COLLECTIVE_CH_CREDIT, COLLECTIVE_CH_NOC0, COLLECTIVE_CH_NOC1,
+    GUARD_GLOBAL_LANDED, GUARD_GLOBAL_LANDED_NOC0, GUARD_GLOBAL_LANDED_NOC1, GUARD_NONE,
+    GUARD_OUTSTANDING_ID, GUARD_WR_ACK, NOC_DIR_MCAST, NOC_DIR_READ, NOC_DIR_WRITE, PACK_FMT_BF16,
+    PACK_FMT_BFP2, PACK_FMT_BFP4, PACK_FMT_BFP8, PACK_FMT_FP32,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -323,6 +323,30 @@ struct Bfp2SparseJson {
     block_indices: Option<Vec<serde_json::Value>>,
 }
 
+#[derive(Debug, Deserialize, Clone)]
+struct Tier3RowStripeJson {
+    #[serde(default)]
+    tensor_name: String,
+    #[serde(default)]
+    h_rows: serde_json::Value,
+    #[serde(default)]
+    row_bytes: serde_json::Value,
+    #[serde(default)]
+    rows_per_stripe: serde_json::Value,
+    #[serde(default)]
+    row_stride: serde_json::Value,
+    #[serde(default)]
+    dram_base: serde_json::Value,
+    #[serde(default)]
+    weight_dram_end: Option<serde_json::Value>,
+    #[serde(default)]
+    dram_min_req: Option<serde_json::Value>,
+    #[serde(default)]
+    dram_align: Option<serde_json::Value>,
+    #[serde(default)]
+    active_tiles: Option<serde_json::Value>,
+}
+
 fn default_one_val() -> serde_json::Value {
     serde_json::Value::from(1u64)
 }
@@ -380,6 +404,10 @@ struct ScheduleJson {
     overlays_v2: Vec<OverlayOpV2Json>,
     #[serde(default)]
     tier3_activations: Vec<Tier3ActivationJson>,
+    #[serde(default)]
+    tier3_row_stripes: Vec<Tier3RowStripeJson>,
+    #[serde(default)]
+    weight_dram_end: Option<serde_json::Value>,
     #[serde(default)]
     bfp2_sparse_specs: Vec<Bfp2SparseJson>,
     #[serde(default)]
@@ -445,6 +473,10 @@ struct LayerJson {
     #[serde(default)]
     head_dim: i64,
     #[serde(default)]
+    im2col_h_in: i64,
+    #[serde(default)]
+    im2col_w_in: i64,
+    #[serde(default)]
     im2col_h_out: i64,
     #[serde(default)]
     im2col_w_out: i64,
@@ -459,15 +491,83 @@ struct LayerJson {
     #[serde(default)]
     im2col_sw: i64,
     #[serde(default)]
+    conv_dh: Option<i64>,
+    #[serde(default)]
+    conv_dw: Option<i64>,
+    #[serde(default)]
+    im2col_dh: Option<i64>,
+    #[serde(default)]
+    im2col_dw: Option<i64>,
+    #[serde(default)]
     concat_c0: i64,
     #[serde(default)]
     concat_c1: i64,
     #[serde(default)]
     extra_output_l1_addrs: Vec<i64>,
+    #[serde(default)]
+    placement: String,
     #[serde(default = "default_one")]
     m_groups: i64,
     #[serde(default = "default_one")]
     n_groups: i64,
+    #[serde(default)]
+    in_in_dram: bool,
+    #[serde(default)]
+    out_in_dram: bool,
+    #[serde(default)]
+    src1_in_dram: bool,
+    #[serde(default)]
+    res_in_dram: bool,
+    #[serde(default, alias = "in_dram_addr", alias = "input_dram_base", alias = "input_dram_addr")]
+    in_dram_base: Option<i64>,
+    #[serde(default, alias = "in_dram_row_stride", alias = "in_dram_stride")]
+    in_row_stride: Option<i64>,
+    #[serde(default, alias = "in_dram_rows_per_stripe", alias = "in_dram_rps")]
+    in_rows_per_stripe: Option<i64>,
+    #[serde(default, alias = "out_dram_addr", alias = "output_dram_base", alias = "output_dram_addr")]
+    out_dram_base: Option<i64>,
+    #[serde(default, alias = "out_dram_row_stride", alias = "out_dram_stride")]
+    out_row_stride: Option<i64>,
+    #[serde(default, alias = "out_dram_rows_per_stripe", alias = "out_dram_rps")]
+    out_rows_per_stripe: Option<i64>,
+    #[serde(default, alias = "src1_dram_addr")]
+    src1_dram_base: Option<i64>,
+    #[serde(default, alias = "src1_dram_row_stride", alias = "src1_dram_stride")]
+    src1_row_stride: Option<i64>,
+    #[serde(default, alias = "src1_dram_rows_per_stripe", alias = "src1_dram_rps")]
+    src1_rows_per_stripe: Option<i64>,
+    #[serde(default, alias = "res_dram_addr", alias = "residual_dram_base", alias = "residual_dram_addr")]
+    res_dram_base: Option<i64>,
+    #[serde(default, alias = "res_dram_row_stride", alias = "res_dram_stride")]
+    res_row_stride: Option<i64>,
+    #[serde(default, alias = "res_dram_rows_per_stripe", alias = "res_dram_rps")]
+    res_rows_per_stripe: Option<i64>,
+    #[serde(default)]
+    dram_base: Option<i64>,
+    #[serde(default)]
+    row_stride: Option<i64>,
+    #[serde(default)]
+    rows_per_stripe: Option<i64>,
+    #[serde(default)]
+    bias_in_k: bool,
+    #[serde(default)]
+    post_res_act: bool,
+}
+
+fn resolve_port_dram_base(port_opt: Option<i64>, layer_opt: Option<i64>, l1_addr: i64) -> i64 {
+    if let Some(v) = port_opt {
+        v
+    } else if l1_addr != 0 {
+        l1_addr
+    } else if let Some(v) = layer_opt {
+        v
+    } else {
+        0
+    }
+}
+
+fn resolve_port_i64(port_opt: Option<i64>, layer_opt: Option<i64>) -> i64 {
+    port_opt.or(layer_opt).unwrap_or(0)
 }
 
 fn default_kop() -> String {
@@ -1359,21 +1459,213 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
         });
     }
 
+    // Derive effective weight_dram_end across all non-pinned weight shards + optional explicit summary/top-level field.
+    let mut effective_weight_dram_end: u64 = 0;
+    for lyr in &sched.layers {
+        if !lyr.l1_pinned {
+            for sh in &lyr.shards {
+                if sh.strip_count > 0 && sh.dram_bytes > 0 && sh.dram_offset >= 0 {
+                    let end = (sh.dram_offset as u64).saturating_add(sh.dram_bytes as u64);
+                    if end > effective_weight_dram_end {
+                        effective_weight_dram_end = end;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ref wv) = sched.weight_dram_end {
+        if let Ok(w) = parse_json_u64(wv, 0) {
+            if w > effective_weight_dram_end {
+                effective_weight_dram_end = w;
+            }
+        }
+    }
+    if let Some(wv) = sched.summary.get("weight_dram_end") {
+        if let Ok(w) = parse_json_u64(wv, 0) {
+            if w > effective_weight_dram_end {
+                effective_weight_dram_end = w;
+            }
+        }
+    }
+
+    // Optional M5 (v0.5) Tier-3 GDDR6 8-channel row-striped activation layouts
+    // (top-level or summary.tier3_row_stripes).
+    let mut raw_row_stripes: Vec<Tier3RowStripeJson> = sched.tier3_row_stripes.clone();
+    if let Some(arr) = sched.summary.get("tier3_row_stripes").and_then(|v| v.as_array()) {
+        for item in arr {
+            match serde_json::from_value::<Tier3RowStripeJson>(item.clone()) {
+                Ok(parsed) => raw_row_stripes.push(parsed),
+                Err(e) => {
+                    fail!(1, "TIER3_ROW_STRIPE_MALFORMED", format!("Malformed summary.tier3_row_stripes entry: {}", e));
+                }
+            }
+        }
+    }
+    let mut core_tier3_row_stripes: Vec<Tier3RowStripeSpec> = Vec::with_capacity(raw_row_stripes.len());
+    let sched_active_l1: u64 = sched.active_tiles.max(0) as u64;
+    for (idx, rs) in raw_row_stripes.iter().enumerate() {
+        let label = if rs.tensor_name.is_empty() {
+            format!("row_stripe_{}", idx)
+        } else {
+            rs.tensor_name.clone()
+        };
+        let hr_res = parse_json_u64(&rs.h_rows, 0);
+        let rb_res = parse_json_u64(&rs.row_bytes, 0);
+        let rps_res = parse_json_u64(&rs.rows_per_stripe, 0);
+        let str_res = parse_json_u64(&rs.row_stride, 0);
+        let base_res = parse_json_u64(&rs.dram_base, 0);
+        let wend_res = match &rs.weight_dram_end {
+            Some(v) => parse_json_u64(v, effective_weight_dram_end),
+            None => Ok(effective_weight_dram_end),
+        };
+        let dmin_res = match &rs.dram_min_req {
+            Some(v) => parse_json_u64(v, spec.memory.dram_min_req_bytes),
+            None => Ok(spec.memory.dram_min_req_bytes),
+        };
+        let dalign_res = match &rs.dram_align {
+            Some(v) => parse_json_u64(v, spec.memory.dram_align_bytes),
+            None => Ok(spec.memory.dram_align_bytes),
+        };
+        let act_res = match &rs.active_tiles {
+            Some(v) => parse_json_u64(v, sched_active_l1),
+            None => Ok(sched_active_l1),
+        };
+
+        let mut rs_bad = false;
+        if hr_res.is_err()
+            || rb_res.is_err()
+            || rps_res.is_err()
+            || str_res.is_err()
+            || base_res.is_err()
+            || wend_res.is_err()
+            || dmin_res.is_err()
+            || dalign_res.is_err()
+            || act_res.is_err()
+        {
+            rs_bad = true;
+            fail!(1, "TIER3_ROW_STRIPE_MALFORMED", format!("Tier3RowStripeSpec {} has negative or out-of-range fields", label));
+        }
+
+        let sp = Tier3RowStripeSpec {
+            h_rows: hr_res.unwrap_or(0),
+            row_bytes: rb_res.unwrap_or(0),
+            rows_per_stripe: rps_res.unwrap_or(0),
+            row_stride: str_res.unwrap_or(0),
+            dram_base: base_res.unwrap_or(0),
+            weight_dram_end: wend_res.unwrap_or(0),
+            dram_min_req: dmin_res.unwrap_or(0),
+            dram_align: dalign_res.unwrap_or(0),
+            active_tiles: act_res.unwrap_or(0),
+        };
+
+        if sp.h_rows == 0
+            || sp.row_bytes < 2
+            || sp.rows_per_stripe == 0
+            || sp.active_tiles == 0
+            || sp.active_tiles > sched_active_l1
+            || sp.active_tiles > core_spec.usable_tiles
+        {
+            rs_bad = true;
+            fail!(
+                1,
+                "TIER3_ROW_STRIPE_INVALID_DIMS",
+                format!(
+                    "Tier3RowStripeSpec {} invalid dims (h_rows={}, row_bytes={}, rows_per_stripe={}, active_tiles={})",
+                    label, sp.h_rows, sp.row_bytes, sp.rows_per_stripe, sp.active_tiles
+                ),
+            );
+        }
+        let align_bad = sp.dram_min_req == 0
+            || sp.dram_min_req < core_spec.dram_min_req
+            || sp.dram_align == 0
+            || core_spec.dram_align == 0
+            || (sp.dram_align % core_spec.dram_align) != 0
+            || sp.row_stride < sp.dram_min_req
+            || (sp.row_stride % sp.dram_align) != 0
+            || (sp.dram_base % sp.dram_align) != 0;
+        if align_bad {
+            fail!(
+                1,
+                "TIER3_ROW_STRIPE_SYS1419_OR_ALIGN",
+                format!(
+                    "Tier3RowStripeSpec {} violates SYS-1419 >= {} B or {}-byte alignment (row_stride={}, dram_base=0x{:x})",
+                    label, sp.dram_min_req, sp.dram_align, sp.row_stride, sp.dram_base
+                ),
+            );
+        }
+        if sp.rows_per_stripe.checked_mul(sp.row_bytes).map_or(true, |p| p > sp.row_stride) {
+            fail!(
+                1,
+                "TIER3_ROW_STRIPE_ROW_OVERFLOW",
+                format!(
+                    "Tier3RowStripeSpec {} rows_per_stripe ({}) * row_bytes ({}) exceeds row_stride ({})",
+                    label, sp.rows_per_stripe, sp.row_bytes, sp.row_stride
+                ),
+            );
+        }
+        if sp.dram_base < sp.weight_dram_end {
+            fail!(
+                1,
+                "TIER3_ROW_STRIPE_WEIGHT_OVERLAP",
+                format!(
+                    "Tier3RowStripeSpec {} dram_base 0x{:x} overlaps weight DRAM [0, 0x{:x})",
+                    label, sp.dram_base, sp.weight_dram_end
+                ),
+            );
+        }
+        if sp.h_rows >= 1 && sp.rows_per_stripe >= 1 {
+            let num_stripes = kernel::ceil_div_pos(sp.h_rows, sp.rows_per_stripe);
+            let per_ch = kernel::ceil_div_pos(num_stripes, BH_DRAM_CHANNELS);
+            let span_ovf = per_ch
+                .checked_mul(sp.row_stride)
+                .and_then(|c| sp.dram_base.checked_add(c))
+                .is_none()
+                || sp.active_tiles.checked_mul(num_stripes).is_none();
+            if span_ovf {
+                fail!(
+                    1,
+                    "TIER3_ROW_STRIPE_ADDR_OVERFLOW",
+                    format!("Tier3RowStripeSpec {} DRAM address span or tile stripe product overflows u64", label),
+                );
+            }
+        }
+        core_tier3_row_stripes.push(Tier3RowStripeSpec {
+            h_rows: if rs_bad { 0 } else { sp.h_rows },
+            ..sp
+        });
+    }
+
     let arena_lo = *spec.l1_layout_defaults.get("scratch_base").unwrap_or(&0x03_0000) as i64;
     let arena_hi = *spec.l1_layout_defaults.get("trisc0_base").unwrap_or(&0x16_E000) as i64;
     for lyr in &sched.layers {
-        if !(arena_lo <= lyr.input_l1_addr && lyr.input_l1_addr < arena_hi) {
+        if !lyr.in_in_dram && !(arena_lo <= lyr.input_l1_addr && lyr.input_l1_addr < arena_hi) {
             fail!(1, "LAYER_INPUT_ADDR", format!("Layer {} input_l1_addr 0x{:x} outside arena", lyr.name, lyr.input_l1_addr));
         }
-        if !(arena_lo <= lyr.output_l1_addr && lyr.output_l1_addr < arena_hi) {
+        if !lyr.out_in_dram && !(arena_lo <= lyr.output_l1_addr && lyr.output_l1_addr < arena_hi) {
             fail!(1, "LAYER_OUTPUT_ADDR", format!("Layer {} output_l1_addr 0x{:x} outside arena", lyr.name, lyr.output_l1_addr));
         }
-        if lyr.input_l1_addr == lyr.output_l1_addr {
+        if !lyr.in_in_dram && !lyr.out_in_dram && lyr.input_l1_addr == lyr.output_l1_addr {
             fail!(1, "LAYER_INPLACE_CLOBBER", format!("Layer {} input and output share L1 addr 0x{:x}", lyr.name, lyr.input_l1_addr));
+        }
+        if lyr.in_in_dram && lyr.out_in_dram {
+            let shared_fallback = lyr.in_dram_base.is_none()
+                && lyr.out_dram_base.is_none()
+                && lyr.input_l1_addr == 0
+                && lyr.output_l1_addr == 0
+                && lyr.dram_base.is_some();
+            if !shared_fallback {
+                let in_b = resolve_port_dram_base(lyr.in_dram_base, lyr.dram_base, lyr.input_l1_addr);
+                let out_b = resolve_port_dram_base(lyr.out_dram_base, lyr.dram_base, lyr.output_l1_addr);
+                if in_b == out_b {
+                    fail!(1, "LAYER_INPLACE_CLOBBER", format!("Layer {} DRAM input and output share dram_base 0x{:x}", lyr.name, in_b));
+                }
+            }
         }
         if !lyr.extra_output_l1_addrs.is_empty() {
             let mut seen_outs: HashSet<i64> = HashSet::new();
-            seen_outs.insert(lyr.output_l1_addr);
+            if !lyr.out_in_dram {
+                seen_outs.insert(lyr.output_l1_addr);
+            }
             for &ea in &lyr.extra_output_l1_addrs {
                 if !seen_outs.insert(ea) {
                     fail!(1, "LAYER_MULTI_OUT_ALIAS", format!("Layer {} horizontal fanout outputs alias in L1", lyr.name));
@@ -1381,20 +1673,34 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
                 if !(arena_lo <= ea && ea < arena_hi) {
                     fail!(1, "LAYER_EXTRA_OUT_ADDR", format!("Layer {} extra_output_l1_addr 0x{:x} outside arena", lyr.name, ea));
                 }
-                if ea == lyr.input_l1_addr {
+                if !lyr.in_in_dram && ea == lyr.input_l1_addr {
                     fail!(1, "LAYER_INPLACE_CLOBBER", format!("Layer {} input aliases extra output 0x{:x}", lyr.name, ea));
                 }
             }
         }
-        if lyr.residual_l1_addr != 0 {
-            if lyr.residual_l1_addr == lyr.output_l1_addr {
+        if !lyr.res_in_dram && lyr.residual_l1_addr != 0 {
+            if !lyr.out_in_dram && lyr.residual_l1_addr == lyr.output_l1_addr {
                 fail!(1, "LAYER_RESIDUAL_CLOBBER", format!("Layer {} residual overlaps output 0x{:x}", lyr.name, lyr.output_l1_addr));
             }
             if !(arena_lo <= lyr.residual_l1_addr && lyr.residual_l1_addr < arena_hi) {
                 fail!(1, "LAYER_RESIDUAL_ADDR", format!("Layer {} residual_l1_addr outside arena", lyr.name));
             }
         }
-        if lyr.src1_l1_addr != 0 && !(arena_lo <= lyr.src1_l1_addr && lyr.src1_l1_addr < arena_hi) {
+        if lyr.res_in_dram && lyr.out_in_dram {
+            let shared_fallback = lyr.res_dram_base.is_none()
+                && lyr.out_dram_base.is_none()
+                && lyr.residual_l1_addr == 0
+                && lyr.output_l1_addr == 0
+                && lyr.dram_base.is_some();
+            if !shared_fallback {
+                let res_b = resolve_port_dram_base(lyr.res_dram_base, lyr.dram_base, lyr.residual_l1_addr);
+                let out_b = resolve_port_dram_base(lyr.out_dram_base, lyr.dram_base, lyr.output_l1_addr);
+                if res_b == out_b {
+                    fail!(1, "LAYER_RESIDUAL_CLOBBER", format!("Layer {} DRAM residual overlaps output 0x{:x}", lyr.name, out_b));
+                }
+            }
+        }
+        if !lyr.src1_in_dram && lyr.src1_l1_addr != 0 && !(arena_lo <= lyr.src1_l1_addr && lyr.src1_l1_addr < arena_hi) {
             fail!(1, "LAYER_SRC1_ADDR", format!("Layer {} src1_l1_addr outside arena", lyr.name));
         }
         if lyr.src2_l1_addr != 0 && !(arena_lo <= lyr.src2_l1_addr && lyr.src2_l1_addr < arena_hi) {
@@ -2076,9 +2382,64 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
     let tile_d = spec.compute.tile_dim as i64;
     let k_mult = (spec.compute.tile_dim * spec.compute.k_tile_multiple) as i64;
     let min_m = spec.compute.min_m_group_rows as i64;
+    let hw_dmin_i64 = spec.memory.dram_min_req_bytes as i64;
+    let hw_dalign_i64 = spec.memory.dram_align_bytes as i64;
     let mut core_shard_plans_owned: Vec<(u64, Vec<ShardSpan>)> = Vec::new();
 
     for lyr in &sched.layers {
+        // Tier-3 DRAM row-stripe SYS-1419 & alignment checks on ANY op with DRAM activation ports.
+        let dram_ports: [(&str, bool, Option<i64>, Option<i64>, Option<i64>, i64); 4] = [
+            ("in", lyr.in_in_dram, lyr.in_dram_base, lyr.in_row_stride, lyr.in_rows_per_stripe, lyr.input_l1_addr),
+            ("out", lyr.out_in_dram, lyr.out_dram_base, lyr.out_row_stride, lyr.out_rows_per_stripe, lyr.output_l1_addr),
+            ("src1", lyr.src1_in_dram, lyr.src1_dram_base, lyr.src1_row_stride, lyr.src1_rows_per_stripe, lyr.src1_l1_addr),
+            ("res", lyr.res_in_dram, lyr.res_dram_base, lyr.res_row_stride, lyr.res_rows_per_stripe, lyr.residual_l1_addr),
+        ];
+        for (port_name, enabled, p_base, p_stride, p_rps, l1_addr) in dram_ports {
+            if !enabled {
+                continue;
+            }
+            let d_base = resolve_port_dram_base(p_base, lyr.dram_base, l1_addr);
+            let d_stride = resolve_port_i64(p_stride, lyr.row_stride);
+            let d_rps = resolve_port_i64(p_rps, lyr.rows_per_stripe);
+            if d_rps < 1 {
+                fail!(
+                    4,
+                    "TIER3_LAYER_ROWS_PER_STRIPE_INVALID",
+                    format!("Layer {} ({}) {}_rows_per_stripe={} must be >= 1", lyr.name, lyr.op_kind, port_name, d_rps),
+                );
+            }
+            if hw_dalign_i64 <= 0 || d_stride < hw_dmin_i64 || (d_stride % hw_dalign_i64) != 0 {
+                fail!(
+                    4,
+                    "TIER3_LAYER_ROW_STRIDE_INVALID",
+                    format!(
+                        "Layer {} ({}) {}_row_stride={} must be >= {} B (SYS-1419) and {}-byte aligned",
+                        lyr.name, lyr.op_kind, port_name, d_stride, hw_dmin_i64, hw_dalign_i64
+                    ),
+                );
+            }
+            if d_base < 0 || hw_dalign_i64 <= 0 || (d_base % hw_dalign_i64) != 0 {
+                fail!(
+                    4,
+                    "TIER3_LAYER_DRAM_BASE_UNALIGNED",
+                    format!(
+                        "Layer {} ({}) {}_dram_base={} must be non-negative and {}-byte aligned",
+                        lyr.name, lyr.op_kind, port_name, d_base, hw_dalign_i64
+                    ),
+                );
+            }
+            if effective_weight_dram_end > 0 && d_base >= 0 && (d_base as u64) < effective_weight_dram_end {
+                fail!(
+                    4,
+                    "TIER3_LAYER_WEIGHT_DRAM_OVERLAP",
+                    format!(
+                        "Layer {} ({}) {}_dram_base 0x{:x} overlaps weight DRAM [0, 0x{:x})",
+                        lyr.name, lyr.op_kind, port_name, d_base, effective_weight_dram_end
+                    ),
+                );
+            }
+        }
+
         match lyr.op_kind.as_str() {
             "ROPE" => {
                 if lyr.num_q_heads <= 0 || lyr.head_dim <= 0 || lyr.head_dim % 2 != 0 {
@@ -2107,9 +2468,50 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
                 }
                 continue;
             }
+            "FOCUS_S2D" => {
+                if lyr.im2col_h_in <= 0
+                    || lyr.im2col_w_in <= 0
+                    || (lyr.im2col_h_in % 2) != 0
+                    || (lyr.im2col_w_in % 2) != 0
+                    || lyr.im2col_c_in <= 0
+                {
+                    fail!(
+                        4,
+                        "FOCUS_S2D_INVALID_INPUT_SHAPE",
+                        format!(
+                            "Layer {} FOCUS_S2D requires positive even H_in/W_in and positive C_in (got H={} W={} C={})",
+                            lyr.name, lyr.im2col_h_in, lyr.im2col_w_in, lyr.im2col_c_in
+                        ),
+                    );
+                } else if lyr.im2col_h_out != lyr.im2col_h_in / 2 || lyr.im2col_w_out != lyr.im2col_w_in / 2 {
+                    fail!(
+                        4,
+                        "FOCUS_S2D_INVALID_OUTPUT_SPATIAL",
+                        format!(
+                            "Layer {} FOCUS_S2D output spatial ({}, {}) != ({}, {})",
+                            lyr.name, lyr.im2col_h_out, lyr.im2col_w_out, lyr.im2col_h_in / 2, lyr.im2col_w_in / 2
+                        ),
+                    );
+                }
+                if lyr.n_logical != 4 * lyr.im2col_c_in {
+                    fail!(
+                        4,
+                        "FOCUS_S2D_OUT_CHANNELS",
+                        format!("Layer {} FOCUS_S2D n_logical={} != 4*c_in ({})", lyr.name, lyr.n_logical, 4 * lyr.im2col_c_in),
+                    );
+                }
+                if lyr.m_logical != lyr.im2col_h_out * lyr.im2col_w_out {
+                    fail!(
+                        4,
+                        "FOCUS_S2D_OUT_ROWS",
+                        format!("Layer {} FOCUS_S2D m_logical={} != h_out*w_out", lyr.name, lyr.m_logical),
+                    );
+                }
+                continue;
+            }
             "NORM" | "GATED_ACT" | "IM2COL" | "CONCAT_C" | "POOL2D" | "RESIZE"
             | "GRID_SAMPLE" | "GATHER" | "ADARMS_NORM" | "DRAM_SPILL" | "DRAM_LOAD" => {
-                if lyr.op_kind == "GATED_ACT" && lyr.src1_l1_addr == 0 {
+                if lyr.op_kind == "GATED_ACT" && !lyr.src1_in_dram && lyr.src1_l1_addr == 0 {
                     fail!(4, "GATED_MISSING_SRC1", format!("Layer {} GATED_ACT missing src1", lyr.name));
                 }
                 if lyr.op_kind == "IM2COL" {
@@ -2124,7 +2526,7 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
                     }
                 }
                 if lyr.op_kind == "CONCAT_C" {
-                    if lyr.src1_l1_addr == 0 || lyr.concat_c0 + lyr.concat_c1 != lyr.n_logical {
+                    if (!lyr.src1_in_dram && lyr.src1_l1_addr == 0) || lyr.concat_c0 + lyr.concat_c1 != lyr.n_logical {
                         fail!(4, "CONCAT_INVALID_CHANNELS", format!("Layer {} invalid ConcatC channels", lyr.name));
                     }
                 }
@@ -2151,7 +2553,7 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
                     }
                 }
                 if lyr.op_kind == "GRID_SAMPLE" {
-                    if lyr.src1_l1_addr == 0 {
+                    if !lyr.src1_in_dram && lyr.src1_l1_addr == 0 {
                         fail!(4, "GRID_SAMPLE_MISSING_GRID", format!("Layer {} GridSample missing grid L1 addr", lyr.name));
                     }
                     if lyr.m_logical != lyr.im2col_h_out * lyr.im2col_w_out {
@@ -2159,7 +2561,7 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
                     }
                 }
                 if lyr.op_kind == "GATHER" {
-                    if lyr.src1_l1_addr == 0 && lyr.aux_l1_bytes <= 0 {
+                    if !lyr.src1_in_dram && lyr.src1_l1_addr == 0 && lyr.aux_l1_bytes <= 0 {
                         fail!(4, "GATHER_MISSING_SOURCE", format!("Layer {} Gather missing table/index source", lyr.name));
                     }
                 }
@@ -2170,16 +2572,82 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
                 }
                 continue;
             }
+            "CONV2D_STREAM" => {
+                let dh = lyr.conv_dh.or(lyr.im2col_dh).unwrap_or(1);
+                let dw = lyr.conv_dw.or(lyr.im2col_dw).unwrap_or(1);
+                if lyr.im2col_kh <= 0
+                    || lyr.im2col_kw <= 0
+                    || lyr.im2col_sh <= 0
+                    || lyr.im2col_sw <= 0
+                    || dh <= 0
+                    || dw <= 0
+                {
+                    fail!(
+                        4,
+                        "CONV2D_STREAM_INVALID_PARAMS",
+                        format!(
+                            "Layer {} CONV2D_STREAM invalid kernel/stride/dilation (kh={} kw={} sh={} sw={} dh={} dw={})",
+                            lyr.name, lyr.im2col_kh, lyr.im2col_kw, lyr.im2col_sh, lyr.im2col_sw, dh, dw
+                        ),
+                    );
+                }
+                if lyr.im2col_h_out <= 0
+                    || lyr.im2col_w_out <= 0
+                    || lyr.m_logical != lyr.im2col_h_out * lyr.im2col_w_out
+                {
+                    fail!(
+                        4,
+                        "CONV2D_STREAM_OUT_ROWS",
+                        format!("Layer {} CONV2D_STREAM m_logical={} != h_out*w_out", lyr.name, lyr.m_logical),
+                    );
+                }
+                if lyr.placement == "HEIGHT_SHARDED" && (lyr.m_groups != sched.active_tiles || lyr.n_groups != 1) {
+                    fail!(
+                        4,
+                        "CONV2D_STREAM_INVALID_HEIGHT_SHARD",
+                        format!(
+                            "Layer {} CONV2D_STREAM HEIGHT_SHARDED requires m_groups={} == active_tiles={} and n_groups={} == 1",
+                            lyr.name, lyr.m_groups, sched.active_tiles, lyr.n_groups
+                        ),
+                    );
+                }
+                if lyr.post_res_act && !lyr.res_in_dram && lyr.residual_l1_addr == 0 {
+                    fail!(
+                        4,
+                        "CONV2D_STREAM_POST_RES_NO_RESIDUAL",
+                        format!("Layer {} CONV2D_STREAM sets post_res_act=true without a residual input", lyr.name),
+                    );
+                }
+            }
             _ => {}
         }
 
-        if lyr.k_padded < lyr.k_logical || lyr.k_padded % k_mult != 0 {
-            fail!(4, "TILE_K_PADDING_INVALID", format!("Layer {} k_padded={} invalid", lyr.name, lyr.k_padded));
+        let is_conv_stream = lyr.op_kind == "CONV2D_STREAM";
+        let min_k_req = lyr.k_logical.saturating_add(if lyr.bias_in_k { 1 } else { 0 });
+        if (is_conv_stream && lyr.k_logical <= 0) || lyr.k_padded < min_k_req || lyr.k_padded % k_mult != 0 {
+            fail!(
+                4,
+                "TILE_K_PADDING_INVALID",
+                format!(
+                    "Layer {} k_padded={} invalid for k_logical={} (bias_in_k={})",
+                    lyr.name, lyr.k_padded, lyr.k_logical, lyr.bias_in_k
+                ),
+            );
         }
-        if lyr.n_padded < lyr.n_logical || lyr.n_padded % tile_d != 0 {
+        if lyr.bias_in_k && lyr.bias_l1_bytes != 0 {
+            fail!(
+                4,
+                "BIAS_IN_K_L1_CONFLICT",
+                format!(
+                    "Layer {} sets bias_in_k=true with non-zero bias_l1_bytes={}",
+                    lyr.name, lyr.bias_l1_bytes
+                ),
+            );
+        }
+        if (is_conv_stream && lyr.n_logical <= 0) || lyr.n_padded < lyr.n_logical || lyr.n_padded % tile_d != 0 {
             fail!(4, "TILE_N_PADDING_INVALID", format!("Layer {} n_padded={} invalid", lyr.name, lyr.n_padded));
         }
-        if lyr.m_padded < lyr.m_logical || lyr.m_padded % min_m != 0 {
+        if !is_conv_stream && (lyr.m_padded < lyr.m_logical || lyr.m_padded % min_m != 0) {
             fail!(4, "TILE_M_PADDING_INVALID", format!("Layer {} m_padded={} invalid", lyr.name, lyr.m_padded));
         }
         if !spec.compute.supported_formats.contains(&lyr.weight_format) {
@@ -2621,7 +3089,7 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
         passed.push("L4_TENSOR_SEMANTIC_EQUIVALENCE".to_string());
     }
 
-    // Double-check against the Kani+Verus-proved v0.4 core decision kernel.
+    // Double-check against the Kani+Verus-proved v0.5 core decision kernel.
     let core_shard_refs: Vec<(u64, &[ShardSpan])> = core_shard_plans_owned
         .iter()
         .map(|(exp, vec)| (*exp, vec.as_slice()))
@@ -2630,7 +3098,7 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
         .iter()
         .map(|(tot, act, vec)| (*tot, *act, vec.as_slice()))
         .collect();
-    let core_ok = kernel::verify_core_schedule_v4(
+    let core_ok = kernel::verify_core_schedule_v5(
         &core_spec,
         &core_frame,
         sched.batch_size.max(0) as u64,
@@ -2644,6 +3112,7 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
         &core_overlays,
         &core_overlays_v2,
         &core_tier3_activations,
+        &core_tier3_row_stripes,
         &core_barriers,
         &core_subgrid_barriers,
         core_dag_num_nodes,

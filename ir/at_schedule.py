@@ -194,6 +194,25 @@ class FusedLayerPlan:
     row_local_allgather: bool = False
     dist_layout: str = "REPLICATED"
     collective_kind: str = "NONE"
+    in_in_dram: bool = False
+    in_dram_base: int = 0
+    in_dram_row_stride: int = 0
+    in_dram_rows_per_stripe: int = 1
+    out_in_dram: bool = False
+    out_dram_base: int = 0
+    out_dram_row_stride: int = 0
+    out_dram_rows_per_stripe: int = 1
+    src1_in_dram: bool = False
+    src1_dram_base: int = 0
+    src1_dram_row_stride: int = 0
+    src1_dram_rows_per_stripe: int = 1
+    res_in_dram: bool = False
+    res_dram_base: int = 0
+    res_dram_row_stride: int = 0
+    res_dram_rows_per_stripe: int = 1
+    conv_dh: int = 1
+    conv_dw: int = 1
+    post_res_act: bool = False
 
 
 @dataclass
@@ -217,6 +236,15 @@ class ATSchedule:
     summary: Dict[str, Any] = field(default_factory=dict)
     dram_tile_channels: List[int] = field(default_factory=list)
     dram_tile_slots: List[int] = field(default_factory=list)
+    input_in_dram: bool = False
+    input_dram_base: int = 0
+    input_dram_row_stride: int = 0
+    input_dram_rows_per_stripe: int = 1
+    output_in_dram: bool = False
+    output_dram_base: int = 0
+    output_dram_row_stride: int = 0
+    output_dram_rows_per_stripe: int = 1
+    dram_act_total_bytes: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize the schedule to a JSON-compatible dictionary."""
@@ -229,6 +257,25 @@ class ATSchedule:
         for lyr in d["layers"]:
             ld = dict(lyr)
             ld["shards"] = [TileShard(**s) for s in lyr["shards"]]
+            ld["in_in_dram"] = bool(ld.get("in_in_dram", False))
+            ld["in_dram_base"] = int(ld.get("in_dram_base", 0))
+            ld["in_dram_row_stride"] = int(ld.get("in_dram_row_stride", 0))
+            ld["in_dram_rows_per_stripe"] = int(ld.get("in_dram_rows_per_stripe", 1))
+            ld["out_in_dram"] = bool(ld.get("out_in_dram", False))
+            ld["out_dram_base"] = int(ld.get("out_dram_base", 0))
+            ld["out_dram_row_stride"] = int(ld.get("out_dram_row_stride", 0))
+            ld["out_dram_rows_per_stripe"] = int(ld.get("out_dram_rows_per_stripe", 1))
+            ld["src1_in_dram"] = bool(ld.get("src1_in_dram", False))
+            ld["src1_dram_base"] = int(ld.get("src1_dram_base", 0))
+            ld["src1_dram_row_stride"] = int(ld.get("src1_dram_row_stride", 0))
+            ld["src1_dram_rows_per_stripe"] = int(ld.get("src1_dram_rows_per_stripe", 1))
+            ld["res_in_dram"] = bool(ld.get("res_in_dram", False))
+            ld["res_dram_base"] = int(ld.get("res_dram_base", 0))
+            ld["res_dram_row_stride"] = int(ld.get("res_dram_row_stride", 0))
+            ld["res_dram_rows_per_stripe"] = int(ld.get("res_dram_rows_per_stripe", 1))
+            ld["conv_dh"] = int(ld.get("conv_dh", 1))
+            ld["conv_dw"] = int(ld.get("conv_dw", 1))
+            ld["post_res_act"] = bool(ld.get("post_res_act", False))
             layers.append(FusedLayerPlan(**ld))
         return cls(
             model_name=d["model_name"],
@@ -248,6 +295,15 @@ class ATSchedule:
             summary=dict(d.get("summary", {})),
             dram_tile_channels=[int(c) for c in d.get("dram_tile_channels", [])],
             dram_tile_slots=[int(s) for s in d.get("dram_tile_slots", [])],
+            input_in_dram=bool(d.get("input_in_dram", False)),
+            input_dram_base=int(d.get("input_dram_base", 0)),
+            input_dram_row_stride=int(d.get("input_dram_row_stride", 0)),
+            input_dram_rows_per_stripe=int(d.get("input_dram_rows_per_stripe", 1)),
+            output_in_dram=bool(d.get("output_in_dram", False)),
+            output_dram_base=int(d.get("output_dram_base", 0)),
+            output_dram_row_stride=int(d.get("output_dram_row_stride", 0)),
+            output_dram_rows_per_stripe=int(d.get("output_dram_rows_per_stripe", 1)),
+            dram_act_total_bytes=int(d.get("dram_act_total_bytes", 0)),
         )
 
     def save(self, path: Path) -> None:

@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from ir.at_schedule import L1Region
 from optimizer.dram_mapper import DramMappingResult, compute_tile_dram_assignment
@@ -333,3 +333,109 @@ def plan_weights_and_handoff(
 
     ordered = [alloc_by_idx[idx] for idx, _, _, _, _ in step_reqs]
     return ordered, regions
+
+
+@dataclass
+class DramActSlot:
+    """Tier-3 row-striped BF16 GDDR6 activation slot across all DRAM channels."""
+
+    name: str
+    base: int
+    row_stride: int
+    rows_per_stripe: int
+    num_rows: int
+    num_cols: int
+    channels: int
+    num_stripes: int
+    per_channel_bytes: int
+
+
+def compute_tier3_stripe_geometry(
+    num_rows: int,
+    num_cols: int,
+    channels: int,
+    spec: TargetSpec,
+) -> Tuple[int, int, int, int]:
+    """Compute locked-in ``(rows_per_stripe, row_stride, num_stripes, per_channel_bytes)``.
+
+    Every BF16 (2 B/elem) activation tensor ``[H, W, C]`` (or ``[M, C]`` with ``H=M, W=1``)
+    is striped across ``spec.memory.dram_channels`` GDDR6 channels with stripe ``s`` on
+    channel ``ch = s & (n_ch - 1)`` at offset ``base + (s // n_ch) * row_stride``, enforcing
+    SYS-1419 minimum request size (``>= dram_min_req_bytes``) and ``dram_align_bytes`` alignment.
+    """
+    h = max(1, int(num_rows))
+    w = max(1, int(num_cols))
+    c = max(1, int(channels))
+    dram_min = spec.memory.dram_min_req_bytes
+    dram_align = spec.memory.dram_align_bytes
+    n_ch = spec.memory.dram_channels
+
+    row_bytes = w * c * 2
+    if h * row_bytes >= dram_min:
+        rows_per_stripe = max(1, (dram_min + row_bytes - 1) // row_bytes)
+    else:
+        rows_per_stripe = h
+    row_stride = align_up(max(dram_min, rows_per_stripe * row_bytes), dram_align)
+    num_stripes = (h + rows_per_stripe - 1) // rows_per_stripe
+    per_channel_bytes = ((num_stripes + n_ch - 1) // n_ch) * row_stride
+    return rows_per_stripe, row_stride, num_stripes, per_channel_bytes
+
+
+def allocate_tier3_dram_activations(
+    tensor_specs: Sequence[Tuple[str, int, int, int, int, int]],
+    dram_start_offset: int,
+    spec: TargetSpec,
+) -> Tuple[Dict[str, DramActSlot], int]:
+    """Interval-coloring reuse allocator over GDDR6 per-channel offsets for Tier-3 activations.
+
+    Each element of ``tensor_specs`` is ``(name, num_rows, num_cols, channels, birth, last_use)``.
+    Allocates per-channel activation slots starting at ``align_up(dram_start_offset, 4096)``
+    (strictly disjoint from weight DRAM ``[0, dram_start_offset)``) and returns
+    ``(slots_by_tensor_name, total_per_channel_act_bytes)``.
+    """
+    if not tensor_specs:
+        return {}, 0
+
+    dram_align = spec.memory.dram_align_bytes
+    arena_lo = align_up(max(0, int(dram_start_offset)), 4096)
+
+    placed: List[Tuple[int, int, int, int]] = []  # (base, end, birth, last_use)
+    slots: Dict[str, DramActSlot] = {}
+    high_water = arena_lo
+
+    for name, h_raw, w_raw, c_raw, birth, last_use in tensor_specs:
+        h = max(1, int(h_raw))
+        w = max(1, int(w_raw))
+        c = max(1, int(c_raw))
+        rows_per_stripe, row_stride, num_stripes, per_ch_bytes = compute_tier3_stripe_geometry(
+            h, w, c, spec
+        )
+
+        conflicting = sorted(
+            (p_lo, p_hi)
+            for (p_lo, p_hi, p_b, p_e) in placed
+            if _intervals_overlap(birth, last_use, p_b, p_e)
+        )
+        cand = arena_lo
+        for c_lo, c_hi in conflicting:
+            if cand + per_ch_bytes <= c_lo:
+                break
+            if cand < c_hi:
+                cand = align_up(c_hi, dram_align)
+
+        end = cand + per_ch_bytes
+        placed.append((cand, end, birth, last_use))
+        high_water = max(high_water, end)
+        slots[name] = DramActSlot(
+            name=name,
+            base=cand,
+            row_stride=row_stride,
+            rows_per_stripe=rows_per_stripe,
+            num_rows=h,
+            num_cols=w,
+            channels=c,
+            num_stripes=num_stripes,
+            per_channel_bytes=per_ch_bytes,
+        )
+
+    return slots, high_water - arena_lo

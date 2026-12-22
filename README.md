@@ -10,7 +10,7 @@
 
 - **Offline Multi-Stage Compilation**: Compiles PyTorch (`torch.export`) and ONNX models (`ATGraph` and multi-stage `ATGraphV2` with `StaticLoopOp`, `StateSlot`, and streaming `ParamStore`) into bare-metal executables.
 - **Model-Agnostic Optimization**: Performs operator fusion, Global DP 1D/2D placement, Zero-Tile-0 row-local collectives, Hungarian DRAM channel mapping, Dual-NoC separation, Full-K-Quad `TTI_REPLAY`, hardware `PACR` BF16 handoff, and 4-tier superoptimization (`BFP8`/`BFP4`/`BFP2` + `LoFi`/`HiFi2`).
-- **Formal Verification**: Checks every schedule with `at-verify-rs`. Verus (285 proofs) and Kani (35 harnesses) verify this Rust checker.
+- **Formal Verification**: Checks every schedule with `at-verify-rs`. Verus (345 proofs) and Kani (39 harnesses) verify this Rust checker.
 - **Bit-Exact Testing**: Builds a deterministic OpenMP C++20 host proxy with every binary to verify simulator (`ttsim-race`) and hardware outputs bit for bit (`0 bit diffs`).
 - **Target Abstraction**: Isolates chip parameters under `targets/` to support future Tenstorrent hardware.
 
@@ -20,7 +20,12 @@
 
 We compared `tt-auturbo` with `tt-nn` Traced on one Tenstorrent Blackhole p150b chip (`120` Tensix tiles at `1.35 GHz`, batch 1). Both runs used identical PyTorch weights and inputs. Every `tt-auturbo` run matched its host proxy with `0` bit diffs.
 
-> **Workload scope note**: The tables below measure L1-resident multi-primitive topologies (`32×32` YOLOX, `16×16` single-view BEVFormer/METEOR 2, and full Action/DiT Expert multi-step loops). Full-resolution multi-camera production checkpoints (such as `640×640` YOLOX-S, `8 × 768×432` METEOR 2, `6 × 1280×736` BEVFormer, and full 3.6B Pi-0.5 Vision+VLM+Expert) require live Tier-3 GDDR6 activation streaming and spatial-strip execution, which is in active development.
+### Full-Resolution Real Production Models (`benchmarks/bench_real_models.py`, Tier-3 GDDR6 Streaming)
+
+| Real Model (Exact Input / Compute) | Params | `tt-nn` Traced `BFP8/HiFi2` (Dev / E2E med) | `tt-auturbo` `BFP8/HiFi2` (Dev / E2E med) | `tt-auturbo` `BFP4/LoFi` (Dev) | Speedup vs `tt-nn` (Dev / E2E) | PCC vs FP32 (`BFP8`/`BFP4`) |
+|---|---:|---:|---:|---:|---:|---:|
+| **Real YOLOX-S** (`[1,3,640,640]`, `26.69 GF`, `[1,8400,85]`) | 8.97M | 10.45 / 26.59 ms | **6.07 / 16.14 ms** (`62.0 Hz`) | **5.72 ms** | **1.72–1.83x Dev / 1.65x E2E** | **0.99997** / 0.99994 |
+| **Real METEOR 2 Cam** (`[1,3,648,1152]`, `131.68 GF`, `8× = 1.05 TF`) | 12.22M | 10.25 / 115.81 ms | 18.13 / **42.75 ms** (`23.4 Hz`) | 17.09 ms | 0.60x Dev / **2.71x E2E** | **0.99997** / 0.99523 |
 
 ### Multi-Primitive & Multi-Step Sub-Scale Suite (`benchmarks/bench_e2e.py`)
 

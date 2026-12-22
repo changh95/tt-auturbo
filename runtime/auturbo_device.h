@@ -39,6 +39,7 @@ class Device {
               const uint8_t *ncrisc_img = nullptr, size_t ncrisc_sz = 0);
     AuturboStatus ping(uint32_t token = 0x13572468u);
     AuturboStatus run_model(double timeout_s = 30.0);
+    AuturboStatus run_model_dram(uint32_t loop_count = 1u, double timeout_s = 60.0);
     AuturboStatus run_model_io(uint32_t in_l1_addr, const void *in_buf, size_t in_bytes,
                                uint32_t out_l1_addr, void *out_buf, size_t out_bytes, double timeout_s = 30.0);
     AuturboStatus run_model_into(uint32_t out_l1_addr, void *out_buf, size_t out_bytes, double timeout_s = 30.0);

@@ -6,11 +6,11 @@
 
 | Component | Path | Purpose |
 |---|---|---|
-| Core Rust Kernel + Kani Proofs | `verifier/at_verify_rs/src/kernel.rs` | Zero-dependency checked-arithmetic core verifier + 35 `#[kani::proof]` harnesses + 19 unit tests |
-| Verus Deductive Proofs | `verifier/at_verify_rs/src/verus_proofs.rs` | Unbounded `∀` Z3 soundness proofs & Blackhole metatheorems (`285 verified, 0 errors`) |
-| Native Rust CLI (`~6 ms`) | `verifier/at_verify_rs/src/main.rs` | Level 1–4 JSON schedule & `ATGraph` validator + mandatory `verify_core_schedule_v4` double-check |
+| Core Rust Kernel + Kani Proofs | `verifier/at_verify_rs/src/kernel.rs` | Zero-dependency checked-arithmetic core verifier + 39 `#[kani::proof]` harnesses + 21 unit tests |
+| Verus Deductive Proofs | `verifier/at_verify_rs/src/verus_proofs.rs` | Unbounded `∀` Z3 soundness proofs & Blackhole metatheorems (`345 verified, 0 errors`) |
+| Native Rust CLI (`~6 ms`) | `verifier/at_verify_rs/src/main.rs` | Level 1–4 JSON schedule & `ATGraph` validator + mandatory `verify_core_schedule_v5` double-check |
 | Python Bridge & Proof Runner | `verifier/rust_verify.py`, `verifier/at_verify.py` | Subprocess bridge, `--build` / `--prove` CLI, pure-Python parity fallback |
-| Planted-Bug Mutation Suite | `tests/test_verifier.py` | 82 planted Blackhole bug tests (94 total tests) asserted against both Rust and Python engines |
+| Planted-Bug Mutation Suite | `tests/test_verifier.py` | 99 planted Blackhole bug tests (114 total tests) asserted against both Rust and Python engines |
 
 ---
 
@@ -21,7 +21,7 @@ To eliminate any specification-versus-implementation gap, Stage 4 executes a sin
 ### 1. Verus Deductive Verification (Z3 SMT — Unbounded `∀`)
 
 - Source: `verifier/at_verify_rs/src/verus_proofs.rs`
-- Result: **`285 verified, 0 errors`** (zero axioms, zero `assume` statements, zero `admit`/`external_body`)
+- Result: **`345 verified, 0 errors`** (zero axioms, zero `assume` statements, zero `admit`/`external_body`)
 - Proves unbounded soundness for arbitrary schedule sizes and addresses (`check_* == true ==> spec_*_safe(...)`), plus universal Blackhole p150 safety metatheorems covering:
   1. `thm_disjoint_sym` & `thm_sweep_line_sound_and_complete`: Symmetry of half-open L1 interval disjointness and exact biconditional equivalence between the `O(R log R)` sweep-line checker and pairwise disjointness.
   2. `thm_bh_rejects_arc_scratch_clobber` & 5-band `L1Frame`: Non-firmware allocations never overlap ARC scratch `[0x10, 0x20)`, and monotonic aligned 5-band L1 partitions stay strictly disjoint.
@@ -33,12 +33,12 @@ To eliminate any specification-versus-implementation gap, Stage 4 executes a sin
   8. `thm_kahn_barrier_acyclic`, 128-bit `TileMask` subgrid barriers, & `thm_topo_rank_forbids_cycles`: Proves global/subgrid per-tile strict monotonicity and proves by induction on path length that `O(|E|)` topological-rank certificates forbid cycles of any length across NoC0/NoC1/credit channels.
   9. `thm_stage_contracts_zero_cross_stage_write_alias` & `thm_static_loop_inductive_soundness`: Proves zero cross-stage write aliasing and strict `O(1)` inductive safety over arbitrary `trip_count`.
   10. `thm_summa_2d_disjoint_grid_ownership` & `thm_spatial_halo_1hop_neighbor_and_l1_bounds`: Proves injective 2D-SUMMA grid ownership with NoC0 A / NoC1 W isolation and 1-hop spatial halo neighbor/L1 safety.
-  11. `Tier3ActivationSpec` & `Bfp2SparseSpec`: Proves 4-Zone L1 disjointness + Dual-NoC Tier-3 activation spill/load safety and `BFP2` (`80 B/face`) / `H_16` / sorted-unique `16×16` block-sparsity index bounds.
+  11. `Tier3ActivationSpec`, `Tier3RowStripeSpec`, & `Bfp2SparseSpec`: Proves 4-Zone L1 disjointness, 8-channel Tier-3 row-stripe address injectivity (`thm_tier3_stripe_address_injective`), exact zero-conflict tile stripe ownership (`thm_tier3_tile_partition_exact`), strict separation from weight DRAM + SYS-1419 alignment, and `BFP2` / `H_16` / sorted-unique `16×16` block-sparsity index bounds.
 
 ### 2. Kani Bounded Model Checking (CBMC + CaDiCaL SAT/SMT)
 
 - Source: `verifier/at_verify_rs/src/kernel.rs` (`#[cfg(kani)] mod kani_proofs`)
-- Result: **`35/35` harnesses `VERIFICATION:- SUCCESSFUL`**, 0 failures
+- Result: **`39/39` harnesses `VERIFICATION:- SUCCESSFUL`**, 0 failures
 - Verifies directly on the compiled production Rust code (`src/kernel.rs`):
   - Absence of integer overflow, panic, or out-of-bounds indexing.
   - End-to-end soundness of `verify_core_schedule` across symbolic regions, NoC ops, TRISC dispatches, overlays, monotonic barriers, and sorted shard partitions.

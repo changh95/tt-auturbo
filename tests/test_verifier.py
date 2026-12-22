@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Stage 4 AT-Verify planted-bug mutation tests (82 Blackhole v0.1 + v0.2 M1 + v0.3 M2 + v0.4 M3 safety invariants)
-plus model-agnostic 4-Zone L1 / Tier-3 activation streaming / 48 KiB overlay planner tests.
+"""Stage 4 AT-Verify planted-bug mutation tests (99 Blackhole v0.1 + v0.2 M1 + v0.3 M2 + v0.4 M3 + v0.5 M5 invariants)
+plus model-agnostic 4-Zone L1 / Tier-3 activation streaming / 48 KiB overlay / Tier-3 row-stripe tests.
 
 Every planted bug must be rejected by BOTH the primary Kani+Verus-proved Rust
 ``at-verify-rs`` binary and the pure-Python parity validator with identical verdicts.
@@ -13,7 +13,15 @@ from typing import Callable, List, Optional, Tuple
 import pytest
 
 from ir.at_graph import ATGraph, OpNode, TensorDesc
-from ir.at_schedule import ATSchedule, L1Region, NoCTransfer, OverlayLoad, SyncBarrier
+from ir.at_schedule import (
+    ATSchedule,
+    FusedLayerPlan,
+    L1Region,
+    NoCTransfer,
+    OverlayLoad,
+    SyncBarrier,
+    TileShard,
+)
 from optimizer.scheduler import schedule_graph
 from optimizer.tier3_planner import (
     PinnedWeightCandidate,
@@ -50,9 +58,11 @@ from verifier.at_verify import (
     SubgridBarrier,
     Summa2DSpec,
     Tier3ActivationSpec,
+    Tier3RowStripeSpec,
     TileMask,
     TriscStepV2,
     bfp2_weight_format_valid,
+    ceil_div_pos,
     check_bfp2_sparse_safe,
     check_collective_dag_acyclic,
     check_dram_bulk_chunks_safe,
@@ -67,8 +77,12 @@ from verifier.at_verify import (
     check_summa_2d_safe,
     check_tier3_4zone_valid,
     check_tier3_activation_safe,
+    check_tier3_row_stripe_for_spec,
+    check_tier3_row_stripe_safe,
     check_trisc_step_v2_safe,
     dram_tail_safe_chunk,
+    tier3_num_stripes,
+    tier3_per_ch_stripes,
     verify_schedule,
     verify_schedule_python,
 )
@@ -763,6 +777,295 @@ def _mut_bfp2_sparse_index_len_mismatch(s: ATSchedule) -> None:
     s.summary["bfp2_sparse_specs"] = [b]
 
 
+# -----------------------------------------------------------------------------
+# M5 (v0.5) planted-bug mutations (Tier3RowStripeSpec + FOCUS_S2D + CONV2D_STREAM + Tier-3 DRAM ports)
+# -----------------------------------------------------------------------------
+
+
+def _valid_tier3_row_stripe_dict() -> dict:
+    return {
+        "tensor_name": "act_stage1",
+        "h_rows": 64,
+        "row_bytes": 4096,
+        "rows_per_stripe": 1,
+        "row_stride": 4096,
+        "dram_base": 0x0020_0000,
+        "weight_dram_end": 0x0010_0000,
+        "dram_min_req": 2048,
+        "dram_align": 64,
+        "active_tiles": 4,
+    }
+
+
+def _make_focus_s2d_layer(step_idx: int = 10, **overrides) -> FusedLayerPlan:
+    kw = dict(
+        step_idx=step_idx,
+        name="step_focus_s2d",
+        source_op_ids=[],
+        kernel_template="TIER3_FOCUS_S2D",
+        input_tensor="x_in",
+        output_tensor="x_focus",
+        residual_tensor=None,
+        m_logical=64,
+        m_padded=64,
+        k_logical=16,
+        k_padded=64,
+        n_logical=64,
+        n_padded=64,
+        weight_param="",
+        bias_param=None,
+        weight_format="BF16",
+        fidelity=1,
+        pre_norm="NONE",
+        norm_eps=1e-5,
+        activation="NONE",
+        l1_pinned=True,
+        input_l1_addr=0x03_0000,
+        output_l1_addr=0x04_0000,
+        residual_l1_addr=0,
+        save_residual_l1_addr=0,
+        bias_l1_addr=0,
+        bias_l1_bytes=0,
+        shards=[],
+        predicted_cycles=1000.0,
+        op_kind="FOCUS_S2D",
+        im2col_h_in=16,
+        im2col_w_in=16,
+        im2col_c_in=16,
+        im2col_h_out=8,
+        im2col_w_out=8,
+        in_in_dram=True,
+        in_dram_base=0x0020_0000,
+        in_dram_row_stride=4096,
+        in_dram_rows_per_stripe=4,
+        out_in_dram=True,
+        out_dram_base=0x0024_0000,
+        out_dram_row_stride=4096,
+        out_dram_rows_per_stripe=4,
+    )
+    kw.update(overrides)
+    return FusedLayerPlan(**kw)
+
+
+def _make_conv2d_stream_layer(active_tiles: int = 4, step_idx: int = 11, **overrides) -> FusedLayerPlan:
+    shards = [
+        TileShard(
+            tile_idx=t,
+            strip_start=0,
+            strip_count=2,
+            n_start=0,
+            n_count=32,
+            pin_l1_addr=0x0A_0000,
+            pin_l1_bytes=4096,
+            dram_channel=0,
+            dram_offset=0,
+            dram_bytes=0,
+        )
+        for t in range(active_tiles)
+    ]
+    kw = dict(
+        step_idx=step_idx,
+        name="step_conv2d_stream",
+        source_op_ids=[],
+        kernel_template="TIER3_CONV2D_STREAM",
+        input_tensor="x_focus",
+        output_tensor="x_conv",
+        residual_tensor=None,
+        m_logical=25,
+        m_padded=25,
+        k_logical=144,
+        k_padded=192,
+        n_logical=32,
+        n_padded=32,
+        weight_param="w_conv",
+        bias_param=None,
+        weight_format="BFP8",
+        fidelity=2,
+        pre_norm="NONE",
+        norm_eps=1e-5,
+        activation="SILU",
+        l1_pinned=True,
+        input_l1_addr=0x03_0000,
+        output_l1_addr=0x04_0000,
+        residual_l1_addr=0,
+        save_residual_l1_addr=0,
+        bias_l1_addr=0,
+        bias_l1_bytes=0,
+        shards=shards,
+        predicted_cycles=2000.0,
+        op_kind="CONV2D_STREAM",
+        im2col_h_in=10,
+        im2col_w_in=10,
+        im2col_c_in=16,
+        im2col_h_out=5,
+        im2col_w_out=5,
+        im2col_kh=3,
+        im2col_kw=3,
+        im2col_sh=2,
+        im2col_sw=2,
+        conv_dh=1,
+        conv_dw=1,
+        placement="HEIGHT_SHARDED",
+        m_groups=active_tiles,
+        n_groups=1,
+        in_in_dram=True,
+        in_dram_base=0x0024_0000,
+        in_dram_row_stride=4096,
+        in_dram_rows_per_stripe=2,
+        out_in_dram=True,
+        out_dram_base=0x0028_0000,
+        out_dram_row_stride=4096,
+        out_dram_rows_per_stripe=2,
+    )
+    kw.update(overrides)
+    return FusedLayerPlan(**kw)
+
+
+def _mut_tier3_row_stripe_weight_overlap(s: ATSchedule) -> None:
+    rs = _valid_tier3_row_stripe_dict()
+    rs["dram_base"] = 0x0008_0000
+    s.summary["tier3_row_stripes"] = [rs]
+
+
+def _mut_tier3_row_stripe_sys1419_small(s: ATSchedule) -> None:
+    rs = _valid_tier3_row_stripe_dict()
+    rs["row_bytes"] = 512
+    rs["row_stride"] = 1024
+    s.summary["tier3_row_stripes"] = [rs]
+
+
+def _mut_tier3_row_stripe_unaligned_base(s: ATSchedule) -> None:
+    rs = _valid_tier3_row_stripe_dict()
+    rs["dram_base"] = 0x0020_0020
+    s.summary["tier3_row_stripes"] = [rs]
+
+
+def _mut_tier3_row_stripe_unaligned_stride(s: ATSchedule) -> None:
+    rs = _valid_tier3_row_stripe_dict()
+    rs["row_bytes"] = 2048
+    rs["row_stride"] = 2064
+    s.summary["tier3_row_stripes"] = [rs]
+
+
+def _mut_tier3_row_stripe_row_overflow(s: ATSchedule) -> None:
+    rs = _valid_tier3_row_stripe_dict()
+    rs["rows_per_stripe"] = 2
+    rs["row_bytes"] = 4096
+    rs["row_stride"] = 4096
+    s.summary["tier3_row_stripes"] = [rs]
+
+
+def _mut_tier3_row_stripe_zero_rps(s: ATSchedule) -> None:
+    rs = _valid_tier3_row_stripe_dict()
+    rs["rows_per_stripe"] = 0
+    s.summary["tier3_row_stripes"] = [rs]
+
+
+def _mut_focus_s2d_odd_spatial(s: ATSchedule) -> None:
+    s.layers.append(_make_focus_s2d_layer(im2col_h_in=15, im2col_h_out=7, m_logical=56))
+
+
+def _mut_focus_s2d_bad_out_spatial(s: ATSchedule) -> None:
+    s.layers.append(_make_focus_s2d_layer(im2col_h_out=4, m_logical=32))
+
+
+def _mut_focus_s2d_bad_out_channels(s: ATSchedule) -> None:
+    s.layers.append(_make_focus_s2d_layer(n_logical=32))
+
+
+def _mut_conv2d_stream_bad_dilation(s: ATSchedule) -> None:
+    s.layers.append(_make_conv2d_stream_layer(conv_dh=0))
+
+
+def _mut_conv2d_stream_bad_out_rows(s: ATSchedule) -> None:
+    s.layers.append(_make_conv2d_stream_layer(m_logical=24))
+
+
+def _mut_conv2d_stream_bad_height_shard(s: ATSchedule) -> None:
+    s.layers.append(_make_conv2d_stream_layer(m_groups=2, n_groups=2))
+
+
+def _mut_conv2d_stream_shard_gap(s: ATSchedule) -> None:
+    lyr = _make_conv2d_stream_layer()
+    lyr.shards[1].strip_count = 1
+    lyr.shards[1].n_count = 16
+    s.layers.append(lyr)
+
+
+def _mut_tier3_pool2d_sub_2k_stride(s: ATSchedule) -> None:
+    s.layers.append(
+        _make_focus_s2d_layer(
+            name="step_pool2d_t3",
+            op_kind="POOL2D",
+            im2col_kh=5,
+            im2col_kw=5,
+            im2col_sh=1,
+            im2col_sw=1,
+            im2col_h_in=8,
+            im2col_w_in=8,
+            im2col_h_out=8,
+            im2col_w_out=8,
+            im2col_c_in=16,
+            m_logical=64,
+            n_logical=16,
+            in_in_dram=True,
+            in_dram_row_stride=1024,
+        )
+    )
+
+
+def _mut_tier3_resize_unaligned_base(s: ATSchedule) -> None:
+    s.layers.append(
+        _make_focus_s2d_layer(
+            name="step_resize_t3",
+            op_kind="RESIZE",
+            im2col_h_in=8,
+            im2col_w_in=8,
+            im2col_h_out=16,
+            im2col_w_out=16,
+            im2col_c_in=16,
+            m_logical=256,
+            n_logical=16,
+            out_in_dram=True,
+            out_dram_base=0x0024_0020,
+        )
+    )
+
+
+def _mut_tier3_concat_zero_rps(s: ATSchedule) -> None:
+    s.layers.append(
+        _make_focus_s2d_layer(
+            name="step_concat_t3",
+            op_kind="CONCAT_C",
+            concat_c0=16,
+            concat_c1=16,
+            n_logical=32,
+            src1_in_dram=True,
+            src1_dram_base=0x0028_0000,
+            src1_dram_row_stride=2048,
+            src1_dram_rows_per_stripe=0,
+        )
+    )
+
+
+def _mut_tier3_gated_weight_overlap(s: ATSchedule) -> None:
+    s.summary["weight_dram_end"] = 0x0030_0000
+    s.layers.append(
+        _make_focus_s2d_layer(
+            name="step_gated_t3",
+            op_kind="GATED_ACT",
+            src1_in_dram=True,
+            src1_dram_base=0x0030_0000,
+            src1_dram_row_stride=2048,
+            src1_dram_rows_per_stripe=1,
+            in_in_dram=True,
+            in_dram_base=0x0010_0000,
+            out_in_dram=True,
+            out_dram_base=0x0034_0000,
+        )
+    )
+
+
 MUTATIONS: List[Tuple[str, Callable[[ATSchedule], None], Optional[str]]] = [
     ("L1_OOB", _mut_l1_oob, "L1_OUT_OF_BOUNDS"),
     ("L1_UNALIGNED", _mut_l1_unaligned, "L1_UNALIGNED"),
@@ -849,6 +1152,24 @@ MUTATIONS: List[Tuple[str, Callable[[ATSchedule], None], Optional[str]]] = [
     ("BFP2_SPARSE_INDICES_UNSORTED", _mut_bfp2_sparse_indices_unsorted, "BH_SPARSE_BLOCK_INDICES_UNSORTED_OR_DUP"),
     ("BFP2_SPARSE_INDEX_OOB", _mut_bfp2_sparse_index_oob, "BH_SPARSE_BLOCK_OOB"),
     ("BFP2_SPARSE_INDEX_LEN_MISMATCH", _mut_bfp2_sparse_index_len_mismatch, "BH_SPARSE_BLOCK_INDEX_LEN_MISMATCH"),
+    # M5 (v0.5) mutations
+    ("TIER3_ROW_STRIPE_WEIGHT_OVERLAP", _mut_tier3_row_stripe_weight_overlap, "TIER3_ROW_STRIPE_WEIGHT_OVERLAP"),
+    ("TIER3_ROW_STRIPE_SYS1419_SMALL", _mut_tier3_row_stripe_sys1419_small, "TIER3_ROW_STRIPE_SYS1419_OR_ALIGN"),
+    ("TIER3_ROW_STRIPE_UNALIGNED_BASE", _mut_tier3_row_stripe_unaligned_base, "TIER3_ROW_STRIPE_SYS1419_OR_ALIGN"),
+    ("TIER3_ROW_STRIPE_UNALIGNED_STRIDE", _mut_tier3_row_stripe_unaligned_stride, "TIER3_ROW_STRIPE_SYS1419_OR_ALIGN"),
+    ("TIER3_ROW_STRIPE_ROW_OVERFLOW", _mut_tier3_row_stripe_row_overflow, "TIER3_ROW_STRIPE_ROW_OVERFLOW"),
+    ("TIER3_ROW_STRIPE_ZERO_RPS", _mut_tier3_row_stripe_zero_rps, "TIER3_ROW_STRIPE_INVALID_DIMS"),
+    ("FOCUS_S2D_ODD_SPATIAL", _mut_focus_s2d_odd_spatial, "FOCUS_S2D_INVALID_INPUT_SHAPE"),
+    ("FOCUS_S2D_BAD_OUT_SPATIAL", _mut_focus_s2d_bad_out_spatial, "FOCUS_S2D_INVALID_OUTPUT_SPATIAL"),
+    ("FOCUS_S2D_BAD_OUT_CHANNELS", _mut_focus_s2d_bad_out_channels, "FOCUS_S2D_OUT_CHANNELS"),
+    ("CONV2D_STREAM_BAD_DILATION", _mut_conv2d_stream_bad_dilation, "CONV2D_STREAM_INVALID_PARAMS"),
+    ("CONV2D_STREAM_BAD_OUT_ROWS", _mut_conv2d_stream_bad_out_rows, "CONV2D_STREAM_OUT_ROWS"),
+    ("CONV2D_STREAM_BAD_HEIGHT_SHARD", _mut_conv2d_stream_bad_height_shard, "CONV2D_STREAM_INVALID_HEIGHT_SHARD"),
+    ("CONV2D_STREAM_SHARD_GAP", _mut_conv2d_stream_shard_gap, "SHARD_INCOMPLETE_COVERAGE"),
+    ("TIER3_POOL2D_SUB_2K_STRIDE", _mut_tier3_pool2d_sub_2k_stride, "TIER3_LAYER_ROW_STRIDE_INVALID"),
+    ("TIER3_RESIZE_UNALIGNED_BASE", _mut_tier3_resize_unaligned_base, "TIER3_LAYER_DRAM_BASE_UNALIGNED"),
+    ("TIER3_CONCAT_ZERO_RPS", _mut_tier3_concat_zero_rps, "TIER3_LAYER_ROWS_PER_STRIPE_INVALID"),
+    ("TIER3_GATED_WEIGHT_OVERLAP", _mut_tier3_gated_weight_overlap, "TIER3_LAYER_WEIGHT_DRAM_OVERLAP"),
 ]
 
 
@@ -1458,6 +1779,185 @@ def test_double_buffered_overlays_planner_and_verifier_acceptance() -> None:
         plan_double_buffered_overlays([4096], spec, slot_base_addr=0x030004)
     with pytest.raises(ValueError):
         plan_double_buffered_overlays([4096], spec, slot_base_addr=0x000010)
+
+
+def test_v05_m5_valid_tier3_stream_ops_and_row_stripes_accepted() -> None:
+    """Valid v0.5 schedule with FOCUS_S2D, CONV2D_STREAM, Tier-3 DRAM ops, and Tier3RowStripeSpec passes both engines."""
+    spec = get_target("blackhole_p150")
+    graph, sched = _build_valid_fixture()
+
+    sched.summary["weight_dram_end"] = 0x0010_0000
+    sched.summary["tier3_row_stripes"] = [
+        _valid_tier3_row_stripe_dict(),
+        {
+            "tensor_name": "act_packed_small_rows",
+            "h_rows": 20,
+            "row_bytes": 256,
+            "rows_per_stripe": 8,
+            "row_stride": 2048,
+            "dram_base": 0x0028_0000,
+            "weight_dram_end": 0x0010_0000,
+            "dram_min_req": 2048,
+            "dram_align": 64,
+            "active_tiles": 4,
+        },
+    ]
+    sched.layers.extend(
+        [
+            _make_focus_s2d_layer(step_idx=10),
+            _make_conv2d_stream_layer(
+                active_tiles=sched.active_tiles,
+                step_idx=11,
+                res_in_dram=True,
+                res_dram_base=0x002C_0000,
+                res_dram_row_stride=4096,
+                res_dram_rows_per_stripe=2,
+            ),
+            _make_focus_s2d_layer(
+                step_idx=12,
+                name="step_pool2d_t3_ok",
+                op_kind="POOL2D",
+                im2col_kh=5,
+                im2col_kw=5,
+                im2col_sh=1,
+                im2col_sw=1,
+                im2col_h_in=8,
+                im2col_w_in=8,
+                im2col_h_out=8,
+                im2col_w_out=8,
+                im2col_c_in=16,
+                m_logical=64,
+                n_logical=16,
+            ),
+            _make_focus_s2d_layer(
+                step_idx=13,
+                name="step_resize_t3_ok",
+                op_kind="RESIZE",
+                im2col_h_in=8,
+                im2col_w_in=8,
+                im2col_h_out=16,
+                im2col_w_out=16,
+                im2col_c_in=16,
+                m_logical=256,
+                n_logical=16,
+            ),
+            _make_focus_s2d_layer(
+                step_idx=14,
+                name="step_concat_t3_ok",
+                op_kind="CONCAT_C",
+                concat_c0=16,
+                concat_c1=16,
+                n_logical=32,
+                src1_l1_addr=0,
+                src1_in_dram=True,
+                src1_dram_base=0x0030_0000,
+                src1_dram_row_stride=2048,
+                src1_dram_rows_per_stripe=4,
+            ),
+            _make_focus_s2d_layer(
+                step_idx=15,
+                name="step_gated_t3_ok",
+                op_kind="GATED_ACT",
+                src1_l1_addr=0,
+                src1_in_dram=True,
+                src1_dram_base=0x0034_0000,
+                src1_dram_row_stride=2048,
+                src1_dram_rows_per_stripe=4,
+            ),
+        ]
+    )
+
+    v_rs = verify_schedule(sched, spec, graph, prefer_rust=True)
+    v_py = verify_schedule_python(sched, spec, graph)
+    assert v_rs.accepted and "at-verify-rs" in v_rs.engine, v_rs.summary()
+    assert v_py.accepted, v_py.summary()
+
+
+def test_v05_top_level_tier3_row_stripes_parity(tmp_path) -> None:
+    """Top-level JSON tier3_row_stripes matches between Rust CLI and Python fallback."""
+    import json
+    import subprocess
+    from pathlib import Path
+
+    spec = get_target("blackhole_p150")
+    _, base = _build_valid_fixture()
+    bin_path = rust_verifier_bin(auto_build=False)
+    assert bin_path is not None
+    spec_path = Path(__file__).resolve().parent.parent / "targets" / "blackhole_p150" / "spec.json"
+
+    d_ok = base.to_dict()
+    d_ok["tier3_row_stripes"] = [_valid_tier3_row_stripe_dict()]
+    ok_path = tmp_path / "ok_v05_toplevel.atschedule.json"
+    ok_path.write_text(json.dumps(d_ok), encoding="utf-8")
+    res_ok = subprocess.run(
+        [str(bin_path), "--spec", str(spec_path), "--schedule", str(ok_path), "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    data_ok = json.loads(res_ok.stdout)
+    assert res_ok.returncode == 0 and data_ok["accepted"], res_ok.stdout
+
+    d_bad = copy.deepcopy(d_ok)
+    d_bad["tier3_row_stripes"][0]["dram_base"] = 0x0008_0000
+    bad_path = tmp_path / "bad_v05_toplevel.atschedule.json"
+    bad_path.write_text(json.dumps(d_bad), encoding="utf-8")
+    res_bad = subprocess.run(
+        [str(bin_path), "--spec", str(spec_path), "--schedule", str(bad_path), "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    data_bad = json.loads(res_bad.stdout)
+    assert res_bad.returncode != 0 and not data_bad["accepted"]
+    assert "TIER3_ROW_STRIPE_WEIGHT_OVERLAP" in {v["rule"] for v in data_bad["violations"]}
+
+    s_ok = copy.deepcopy(base)
+    setattr(s_ok, "tier3_row_stripes", [_valid_tier3_row_stripe_dict()])
+    assert verify_schedule_python(s_ok, spec).accepted
+
+    setattr(s_ok, "tier3_row_stripes", [{**_valid_tier3_row_stripe_dict(), "dram_base": 0x0008_0000}])
+    v_py_bad = verify_schedule_python(s_ok, spec)
+    assert not v_py_bad.accepted
+    assert "TIER3_ROW_STRIPE_WEIGHT_OVERLAP" in {v.rule for v in v_py_bad.violations}
+
+
+def test_python_kernel_helpers_match_m5_theorems() -> None:
+    """Direct unit check on Python M5 Tier3RowStripeSpec helpers, injectivity, and tile partition."""
+    spec = get_target("blackhole_p150")
+    ok = Tier3RowStripeSpec(320, 20480, 1, 20480, 0x0100_0000, 0x0080_0000, 2048, 64, 120)
+    assert ceil_div_pos(320, 1) == 320
+    assert tier3_num_stripes(ok) == 320
+    assert tier3_per_ch_stripes(ok) == 40
+    assert check_tier3_row_stripe_safe(ok)
+    assert check_tier3_row_stripe_for_spec(spec, ok)
+
+    # Verify exact tile partition [s0(t), s1(t)) disjointness and completeness across all 120 tiles.
+    total = tier3_num_stripes(ok)
+    p = ok.active_tiles
+    seen = []
+    for t in range(p):
+        s0 = (t * total) // p
+        s1 = ((t + 1) * total) // p
+        seen.extend(range(s0, s1))
+    assert seen == list(range(total))
+
+    # Verify 8-channel stripe address injectivity and weight disjointness.
+    ch_ranges = {}
+    for st in range(total):
+        ch = st % 8
+        addr = ok.dram_base + (st // 8) * ok.row_stride
+        assert addr >= ok.weight_dram_end and (addr % 64) == 0
+        for lo, hi in ch_ranges.setdefault(ch, []):
+            assert hi <= addr or (addr + ok.row_stride) <= lo
+        ch_ranges[ch].append((addr, addr + ok.row_stride))
+
+    # Reject weight overlap, sub-2KiB stride, row overflow, unaligned base/stride, tile overflow.
+    assert not check_tier3_row_stripe_for_spec(spec, Tier3RowStripeSpec(320, 20480, 1, 20480, 0x007F_FFC0, 0x0080_0000, 2048, 64, 120))
+    assert not check_tier3_row_stripe_for_spec(spec, Tier3RowStripeSpec(320, 512, 1, 1024, 0x0100_0000, 0x0080_0000, 2048, 64, 120))
+    assert not check_tier3_row_stripe_for_spec(spec, Tier3RowStripeSpec(320, 20480, 2, 20480, 0x0100_0000, 0x0080_0000, 2048, 64, 120))
+    assert not check_tier3_row_stripe_for_spec(spec, Tier3RowStripeSpec(320, 20480, 1, 20480, 0x0100_0020, 0x0080_0000, 2048, 64, 120))
+    assert not check_tier3_row_stripe_for_spec(spec, Tier3RowStripeSpec(320, 20480, 1, 20480, 0x0100_0000, 0x0080_0000, 2048, 64, 121))
 
 
 @pytest.mark.parametrize("name,mut_fn,expected_rule", MUTATIONS, ids=[m[0] for m in MUTATIONS])

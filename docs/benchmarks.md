@@ -39,6 +39,15 @@ All five canonical edge-AI submodules are defined as deterministic, `batch=1` Py
 
 ## Measured Blackhole p150b Silicon Results
 
+### 0. Full-Resolution Real Production Models (`benchmarks/bench_real_models.py`, Tier-3 GDDR6 Row-Striped Streaming)
+
+Compiled completely model-agnostically from unmodified full-resolution PyTorch models (`benchmarks/real_models.py`) via `torch.export -> AT-Graph -> Tier-3 CONV2D_STREAM + bias_in_k HW SFPU/PACR BF16 + 4-CPU wi-outer reuse -> at-verify-rs (Verus 345 / Kani 39) -> bare-metal 5-core firmware` with AVX2 `MOVNTDQA` BAR4 bulk I/O (`bit_diffs = 0` on silicon):
+
+| Real Model (Exact Input / Compute) | Params | `tt-nn` Traced `BFP8/HiFi2` (Dev / E2E med) | `tt-auturbo` `BFP8/HiFi2` (Dev / E2E med) | `tt-auturbo` `BFP4/LoFi` (Dev) | Speedup vs `tt-nn` (Dev / E2E) | `tt-nn` PCC | `tt-auturbo` PCC (`BFP8`/`BFP4`) | Bit Diffs |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Real YOLOX-S** (`[1,3,640,640]`, `26.69 GF`, `118` layers, `[1,8400,85]`) | 8.97M | 10.454 / 26.586 ms | **6.065 / 16.141 ms** (`62.0 Hz`) | **5.722 ms** | **1.72–1.83x Dev / 1.65x E2E** | 0.999965 | **0.999966** / 0.999939 | **0** |
+| **Real METEOR 2 Cam** (`[1,3,648,1152]`, `131.68 GF`, `47` layers, `[1,181,162,288]`) | 12.22M | 10.250 / 115.813 ms | 18.127 / **42.748 ms** (`23.4 Hz`) | 17.092 ms | 0.60x Dev / **2.71x E2E** | 0.999982 | **0.999970** / 0.995232 | **0** |
+
 ### 1. Multi-Primitive & Multi-Step Sub-Scale Suite (`benchmarks/bench_e2e.py` vs `bench_ttnn.py --suite e2e`)
 
 > **Honest scope note**: The five workloads below exercise the full M3/M4 op set (`MaxPool2d`, `AvgPool2d`, `Resize`, `GridSample`, `CrossAttn`, `StaticLoopOp`) on L1-resident activation dimensions (`32×32` YOLOX = `0.172 GF`, `16×16` single-view BEVFormer = `1.135 GF`, `16×16` single-view METEOR 2 = `0.430 GF`, and full Action/DiT Experts without Vision/VLM encoders). They are **not** full-resolution multi-camera production checkpoints (`640×640` YOLOX-S = `26.8 GF`, `8×1152×648` METEOR 2 = `~1,500 GF`, `6×1280×736` BEVFormer = `~1,970 GF`, full `3.6B` Pi-0.5).

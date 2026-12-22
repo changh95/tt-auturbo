@@ -66,6 +66,7 @@ pub const PACK_FMT_BFP2: u8 = 15;
 pub const BH_OVERLAY_SLOT_MAX_BYTES: u64 = 49_152;
 pub const BH_BFP2_FACE_BYTES: u64 = 80;
 pub const BH_HADAMARD_BLOCK_DIM: u64 = 16;
+pub const BH_DRAM_CHANNELS: u64 = 8;
 
 #[derive(Clone, Copy)]
 pub struct TargetSpecCore {
@@ -266,6 +267,19 @@ pub struct Bfp2SparseSpec {
     pub hadamard_block_dim: u64,
     pub strip_bytes: u64,
     pub k_tiles: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct Tier3RowStripeSpec {
+    pub h_rows: u64,
+    pub row_bytes: u64,
+    pub rows_per_stripe: u64,
+    pub row_stride: u64,
+    pub dram_base: u64,
+    pub weight_dram_end: u64,
+    pub dram_min_req: u64,
+    pub dram_align: u64,
+    pub active_tiles: u64,
 }
 
 // =============================================================================
@@ -970,6 +984,104 @@ pub open spec fn spec_sparse_block_indices_safe(
 pub open spec fn spec_bfp2_sparse_with_indices_safe(s: Bfp2SparseSpec, idxs: Seq<u64>) -> bool {
     spec_bfp2_sparse_safe(s)
     && spec_sparse_block_indices_safe(s.total_blocks, s.active_blocks, idxs)
+}
+
+pub open spec fn spec_ceil_div_pos(a: int, b: int) -> int {
+    ((a - 1) / b) + 1
+}
+
+pub open spec fn spec_tier3_num_stripes(s: Tier3RowStripeSpec) -> int {
+    spec_ceil_div_pos(s.h_rows as int, s.rows_per_stripe as int)
+}
+
+pub open spec fn spec_tier3_per_ch_stripes(s: Tier3RowStripeSpec) -> int {
+    spec_ceil_div_pos(spec_tier3_num_stripes(s), BH_DRAM_CHANNELS as int)
+}
+
+pub open spec fn spec_tier3_stripe_ch(stripe: int) -> int {
+    stripe % (BH_DRAM_CHANNELS as int)
+}
+
+pub open spec fn spec_tier3_stripe_slot(stripe: int) -> int {
+    stripe / (BH_DRAM_CHANNELS as int)
+}
+
+pub open spec fn spec_tier3_stripe_addr(s: Tier3RowStripeSpec, stripe: int) -> int {
+    (s.dram_base as int) + spec_tier3_stripe_slot(stripe) * (s.row_stride as int)
+}
+
+pub open spec fn spec_tier3_row_stripe_idx(s: Tier3RowStripeSpec, row: int) -> int {
+    row / (s.rows_per_stripe as int)
+}
+
+pub open spec fn spec_tier3_row_in_stripe(s: Tier3RowStripeSpec, row: int) -> int {
+    row % (s.rows_per_stripe as int)
+}
+
+pub open spec fn spec_tier3_row_addr(s: Tier3RowStripeSpec, row: int) -> int {
+    spec_tier3_stripe_addr(s, spec_tier3_row_stripe_idx(s, row))
+        + spec_tier3_row_in_stripe(s, row) * (s.row_bytes as int)
+}
+
+pub open spec fn spec_tier3_tile_s0(t: int, num_stripes: int, active_tiles: int) -> int {
+    (t * num_stripes) / active_tiles
+}
+
+pub open spec fn spec_tier3_tile_s1(t: int, num_stripes: int, active_tiles: int) -> int {
+    ((t + 1) * num_stripes) / active_tiles
+}
+
+pub open spec fn spec_tier3_stripe_owner_tile(stripe: int, num_stripes: int, active_tiles: int) -> int {
+    ((stripe + 1) * active_tiles - 1) / num_stripes
+}
+
+pub open spec fn spec_tier3_row_stripe_safe(s: Tier3RowStripeSpec) -> bool {
+    s.h_rows >= 1
+    && s.row_bytes >= 2
+    && s.rows_per_stripe >= 1
+    && s.active_tiles >= 1
+    && s.dram_min_req >= 1
+    && s.dram_align >= 1
+    && s.row_stride >= s.dram_min_req
+    && (s.row_stride % s.dram_align) == 0
+    && (s.dram_base % s.dram_align) == 0
+    && (s.rows_per_stripe as int) * (s.row_bytes as int) <= (s.row_stride as int)
+    && s.dram_base >= s.weight_dram_end
+    && (s.dram_base as int) + spec_tier3_per_ch_stripes(s) * (s.row_stride as int) <= (u64::MAX as int)
+    && (s.active_tiles as int) * spec_tier3_num_stripes(s) <= (u64::MAX as int)
+}
+
+pub open spec fn spec_tier3_row_stripe_for_spec(
+    spec: TargetSpecCore,
+    s: Tier3RowStripeSpec,
+) -> bool {
+    spec_tier3_row_stripe_safe(s)
+    && spec.dram_min_req > 0
+    && s.dram_min_req >= spec.dram_min_req
+    && spec.dram_align > 0
+    && (s.dram_align % spec.dram_align) == 0
+    && s.active_tiles <= spec.usable_tiles
+}
+
+pub open spec fn spec_tier3_row_stripes_safe(
+    spec: TargetSpecCore,
+    stripes: Seq<Tier3RowStripeSpec>,
+) -> bool {
+    forall|i: int| 0 <= i < stripes.len() ==> #[trigger] spec_tier3_row_stripe_for_spec(spec, stripes[i])
+}
+
+pub open spec fn spec_bh_p150_canonical_tier3_row_stripe() -> Tier3RowStripeSpec {
+    Tier3RowStripeSpec {
+        h_rows: 320,
+        row_bytes: 20_480,
+        rows_per_stripe: 1,
+        row_stride: 20_480,
+        dram_base: 0x0100_0000,
+        weight_dram_end: 0x0080_0000,
+        dram_min_req: 2048,
+        dram_align: 64,
+        active_tiles: 120,
+    }
 }
 
 // =============================================================================
@@ -2899,6 +3011,214 @@ pub fn verify_core_schedule_v4(
     true
 }
 
+pub fn ceil_div_pos(a: u64, b: u64) -> (res: u64)
+    requires
+        a >= 1,
+        b >= 1,
+    ensures
+        res as int == spec_ceil_div_pos(a as int, b as int),
+        res >= 1,
+        res <= a,
+{
+    let am1 = a - 1;
+    let q = am1 / b;
+    assert((q as int) <= (am1 as int)) by (nonlinear_arith)
+        requires b >= 1, q as int == (am1 as int) / (b as int), am1 >= 0;
+    q + 1
+}
+
+pub fn tier3_num_stripes(s: &Tier3RowStripeSpec) -> (res: u64)
+    requires
+        s.h_rows >= 1,
+        s.rows_per_stripe >= 1,
+    ensures
+        res as int == spec_tier3_num_stripes(*s),
+        res >= 1,
+        res <= s.h_rows,
+{
+    ceil_div_pos(s.h_rows, s.rows_per_stripe)
+}
+
+pub fn tier3_per_ch_stripes(s: &Tier3RowStripeSpec) -> (res: u64)
+    requires
+        s.h_rows >= 1,
+        s.rows_per_stripe >= 1,
+    ensures
+        res as int == spec_tier3_per_ch_stripes(*s),
+        res >= 1,
+{
+    let ns = tier3_num_stripes(s);
+    ceil_div_pos(ns, BH_DRAM_CHANNELS)
+}
+
+pub fn check_tier3_row_stripe_safe(s: &Tier3RowStripeSpec) -> (res: bool)
+    ensures
+        res == spec_tier3_row_stripe_safe(*s),
+{
+    if s.h_rows == 0 || s.row_bytes < 2 || s.rows_per_stripe == 0 || s.active_tiles == 0 {
+        return false;
+    }
+    if s.dram_min_req == 0 || s.dram_align == 0 {
+        return false;
+    }
+    if s.row_stride < s.dram_min_req
+        || (s.row_stride % s.dram_align) != 0
+        || (s.dram_base % s.dram_align) != 0
+    {
+        return false;
+    }
+    let stripe_payload = match s.rows_per_stripe.checked_mul(s.row_bytes) {
+        Some(v) => v,
+        None => return false,
+    };
+    if stripe_payload > s.row_stride {
+        return false;
+    }
+    if s.dram_base < s.weight_dram_end {
+        return false;
+    }
+    let num_stripes = ceil_div_pos(s.h_rows, s.rows_per_stripe);
+    let per_ch_stripes = ceil_div_pos(num_stripes, BH_DRAM_CHANNELS);
+    let ch_span = match per_ch_stripes.checked_mul(s.row_stride) {
+        Some(v) => v,
+        None => return false,
+    };
+    if s.dram_base.checked_add(ch_span).is_none() {
+        return false;
+    }
+    if s.active_tiles.checked_mul(num_stripes).is_none() {
+        return false;
+    }
+    true
+}
+
+pub fn check_tier3_row_stripe_for_spec(
+    spec: &TargetSpecCore,
+    s: &Tier3RowStripeSpec,
+) -> (res: bool)
+    ensures
+        res == spec_tier3_row_stripe_for_spec(*spec, *s),
+{
+    if !check_tier3_row_stripe_safe(s) {
+        return false;
+    }
+    if spec.dram_min_req == 0
+        || s.dram_min_req < spec.dram_min_req
+        || spec.dram_align == 0
+        || (s.dram_align % spec.dram_align) != 0
+    {
+        return false;
+    }
+    if s.active_tiles > spec.usable_tiles {
+        return false;
+    }
+    true
+}
+
+pub fn check_tier3_row_stripes_safe(
+    spec: &TargetSpecCore,
+    stripes: &[Tier3RowStripeSpec],
+) -> (res: bool)
+    ensures
+        res == spec_tier3_row_stripes_safe(*spec, stripes@),
+{
+    let mut i: usize = 0;
+    while i < stripes.len()
+        invariant
+            0 <= i <= stripes.len(),
+            forall|k: int| 0 <= k < i ==> #[trigger] spec_tier3_row_stripe_for_spec(*spec, stripes@[k]),
+        decreases stripes.len() - i,
+    {
+        if !check_tier3_row_stripe_for_spec(spec, &stripes[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn verify_core_schedule_v5(
+    spec: &TargetSpecCore,
+    frame: &L1Frame,
+    batch_size: u64,
+    active_tiles: u64,
+    regions: &[Region],
+    stage_caps: &[StageCap],
+    static_loops: &[StaticLoopSpec],
+    noc_ops: &[NocOp],
+    trisc_steps: &[TriscStep],
+    trisc_steps_v2: &[TriscStepV2],
+    overlays: &[OverlayOp],
+    overlays_v2: &[OverlayOpV2],
+    tier3_activations: &[Tier3ActivationSpec],
+    tier3_row_stripes: &[Tier3RowStripeSpec],
+    barrier_seqs: &[u64],
+    subgrid_barriers: &[SubgridBarrier],
+    dag_num_nodes: u32,
+    dag_ranks: &[u64],
+    dag_edges: &[CollectiveEdge],
+    summa_plans: &[Summa2DSpec],
+    spatial_halos: &[SpatialHaloSpec],
+    bfp2_sparse_specs: &[Bfp2SparseSpec],
+) -> (res: bool)
+    ensures
+        res ==> (
+            spec_l1_frame_valid(*frame, *spec)
+            && batch_size == 1
+            && 1 <= active_tiles <= spec.usable_tiles
+            && spec_regions_safe(*spec, regions@)
+            && spec_stage_contracts_safe(stage_caps@)
+            && spec_static_loops_safe(static_loops@)
+            && spec_noc_safe(*spec, noc_ops@)
+            && spec_trisc_safe(*spec, trisc_steps@)
+            && spec_trisc_v2_safe(*spec, trisc_steps_v2@)
+            && spec_overlays_safe(*spec, overlays@)
+            && spec_overlays_v2_safe(*spec, overlays_v2@)
+            && spec_tier3_activations_safe(*spec, tier3_activations@)
+            && spec_tier3_row_stripes_safe(*spec, tier3_row_stripes@)
+            && spec_barriers_strictly_increasing(barrier_seqs@)
+            && spec_subgrid_barriers_safe(
+                subgrid_barriers@,
+                spec_mask_from_active_tiles(active_tiles),
+                spec.require_bounded_waits,
+            )
+            && spec_collective_dag_acyclic(dag_num_nodes, dag_ranks@, dag_edges@)
+            && spec_summa_2d_plans_safe(summa_plans@)
+            && spec_spatial_halos_safe(spatial_halos@)
+            && spec_bfp2_sparse_specs_safe(bfp2_sparse_specs@)
+        ),
+{
+    if !verify_core_schedule_v4(
+        spec,
+        frame,
+        batch_size,
+        active_tiles,
+        regions,
+        stage_caps,
+        static_loops,
+        noc_ops,
+        trisc_steps,
+        trisc_steps_v2,
+        overlays,
+        overlays_v2,
+        tier3_activations,
+        barrier_seqs,
+        subgrid_barriers,
+        dag_num_nodes,
+        dag_ranks,
+        dag_edges,
+        summa_plans,
+        spatial_halos,
+        bfp2_sparse_specs,
+    ) {
+        return false;
+    }
+    if !check_tier3_row_stripes_safe(spec, tier3_row_stripes) {
+        return false;
+    }
+    true
+}
+
 // =============================================================================
 // Universal Unbounded (∀) Blackhole p150 v0.1 + v0.2 (M1) Safety Metatheorems
 // (Zero Axioms, Zero Assumes, Zero Admits)
@@ -4344,6 +4664,492 @@ pub proof fn thm_verify_v4_implies_overlay_tier3_bfp2_safe(
     thm_bh_overlay_v2_never_clobbers_active_slot(ovs_v2[i_ov]);
     thm_tier3_4zone_all_pairs_disjoint(spec_bh_p150(), tier3[i_t3]);
     thm_tier3_dram_sys1419_and_bulk_chunks_safe(tier3[i_t3]);
+}
+
+// =============================================================================
+// Universal Unbounded (∀) Blackhole p150 v0.5 (M5) Tier3RowStripeSpec Theorems
+// (Zero Axioms, Zero Assumes, Zero Admits)
+// =============================================================================
+
+/// Helper Lemma: Exact bounds for `spec_ceil_div_pos(a, b) = ((a - 1) / b) + 1`.
+pub proof fn lemma_ceil_div_pos_bounds(a: int, b: int)
+    requires
+        a >= 1,
+        b >= 1,
+    ensures
+        spec_ceil_div_pos(a, b) >= 1,
+        spec_ceil_div_pos(a, b) <= a,
+        (spec_ceil_div_pos(a, b) - 1) * b < a,
+        a <= spec_ceil_div_pos(a, b) * b,
+{
+    let q = (a - 1) / b;
+    let r = (a - 1) % b;
+    assert(a - 1 == q * b + r && 0 <= r < b && q >= 0 && q <= a - 1) by (nonlinear_arith)
+        requires a >= 1, b >= 1, q == (a - 1) / b, r == (a - 1) % b;
+    assert(q * b < a && a <= (q + 1) * b) by (nonlinear_arith)
+        requires a - 1 == q * b + r, 0 <= r < b;
+}
+
+/// Helper Lemma: For `0 <= x < a` and `b >= 1`, `0 <= x / b < spec_ceil_div_pos(a, b)`.
+pub proof fn lemma_ceil_div_pos_div_lt(x: int, a: int, b: int)
+    requires
+        0 <= x < a,
+        b >= 1,
+    ensures
+        0 <= x / b,
+        x / b < spec_ceil_div_pos(a, b),
+{
+    lemma_ceil_div_pos_bounds(a, b);
+    let q = (a - 1) / b;
+    let xq = x / b;
+    let xr = x % b;
+    assert(x == xq * b + xr && 0 <= xr < b && xq >= 0) by (nonlinear_arith)
+        requires 0 <= x, b >= 1, xq == x / b, xr == x % b;
+    assert(xq <= q) by (nonlinear_arith)
+        requires x == xq * b + xr, 0 <= xr < b, x < a, a <= (q + 1) * b, b >= 1;
+}
+
+/// Helper Lemma: Every valid stripe `0 <= stripe < num_stripes` has its channel slot strictly
+/// below `per_ch_stripes` and its byte range contained within `[dram_base, dram_base + per_ch_stripes * row_stride)`.
+pub proof fn lemma_tier3_slot_lt_per_ch(s: Tier3RowStripeSpec, stripe: int)
+    requires
+        spec_tier3_row_stripe_safe(s),
+        0 <= stripe < spec_tier3_num_stripes(s),
+    ensures
+        0 <= spec_tier3_stripe_ch(stripe) < 8,
+        0 <= spec_tier3_stripe_slot(stripe) < spec_tier3_per_ch_stripes(s),
+        (s.dram_base as int) <= spec_tier3_stripe_addr(s, stripe),
+        spec_tier3_stripe_addr(s, stripe) + (s.row_stride as int)
+            <= (s.dram_base as int) + spec_tier3_per_ch_stripes(s) * (s.row_stride as int),
+        spec_tier3_stripe_addr(s, stripe) + (s.row_stride as int) <= (u64::MAX as int),
+{
+    let ns = spec_tier3_num_stripes(s);
+    lemma_ceil_div_pos_bounds(s.h_rows as int, s.rows_per_stripe as int);
+    lemma_ceil_div_pos_div_lt(stripe, ns, 8);
+    let slot = stripe / 8;
+    let per_ch = spec_tier3_per_ch_stripes(s);
+    assert(0 <= slot && slot < per_ch);
+    assert((slot + 1) * (s.row_stride as int) <= per_ch * (s.row_stride as int)) by (nonlinear_arith)
+        requires 0 <= slot, slot + 1 <= per_ch, s.row_stride >= 1;
+    assert(slot * (s.row_stride as int) >= 0) by (nonlinear_arith)
+        requires slot >= 0, s.row_stride >= 1;
+    assert(slot * (s.row_stride as int) + (s.row_stride as int) == (slot + 1) * (s.row_stride as int)) by (nonlinear_arith);
+}
+
+/// Helper Lemma: Every stripe base address preserves alignment modulo `align`.
+pub proof fn lemma_tier3_addr_mod_align(s: Tier3RowStripeSpec, stripe: int, align: int)
+    requires
+        spec_tier3_row_stripe_safe(s),
+        0 <= stripe < spec_tier3_num_stripes(s),
+        align > 0,
+        (s.dram_align as int) % align == 0,
+    ensures
+        (s.row_stride as int) % align == 0,
+        spec_tier3_stripe_addr(s, stripe) % align == 0,
+{
+    let a = s.dram_align as int;
+    let slot = spec_tier3_stripe_slot(stripe);
+    assert(slot >= 0) by (nonlinear_arith) requires stripe >= 0, slot == stripe / 8;
+    lemma_divisibility_trans(s.row_stride as int, a, align);
+    lemma_divisibility_trans(s.dram_base as int, a, align);
+    lemma_mul_mod_zero(slot as nat, s.row_stride as int, align);
+    lemma_mod_add_zero(s.dram_base as int, slot * (s.row_stride as int), align);
+}
+
+/// Metatheorem 77 (M5 Tier3RowStripeSpec — Stripe Address Injectivity):
+/// For ANY two distinct stripes `s1 != s2` (`0 <= s1, s2 < num_stripes`), either their GDDR6
+/// channels differ (`(s1 % 8) != (s2 % 8)`) OR their byte ranges
+/// `[dram_base + (s1 / 8) * row_stride, +row_stride)` and `[dram_base + (s2 / 8) * row_stride, +row_stride)`
+/// are strictly disjoint!
+pub proof fn thm_tier3_stripe_address_injective(
+    s: Tier3RowStripeSpec,
+    s1: int,
+    s2: int,
+)
+    requires
+        spec_tier3_row_stripe_safe(s),
+        0 <= s1 < spec_tier3_num_stripes(s),
+        0 <= s2 < spec_tier3_num_stripes(s),
+        s1 != s2,
+    ensures
+        spec_tier3_stripe_ch(s1) != spec_tier3_stripe_ch(s2)
+            || spec_ranges_disjoint(
+                spec_tier3_stripe_addr(s, s1),
+                spec_tier3_stripe_addr(s, s1) + (s.row_stride as int),
+                spec_tier3_stripe_addr(s, s2),
+                spec_tier3_stripe_addr(s, s2) + (s.row_stride as int),
+            ),
+{
+    let ch1 = s1 % 8;
+    let ch2 = s2 % 8;
+    let q1 = s1 / 8;
+    let q2 = s2 / 8;
+    if ch1 == ch2 {
+        assert(s1 == 8 * q1 + ch1 && s2 == 8 * q2 + ch2) by (nonlinear_arith)
+            requires s1 >= 0, s2 >= 0, q1 == s1 / 8, ch1 == s1 % 8, q2 == s2 / 8, ch2 == s2 % 8;
+        assert(q1 != q2);
+        let rs = s.row_stride as int;
+        if q1 < q2 {
+            assert(q1 * rs + rs <= q2 * rs) by (nonlinear_arith)
+                requires q1 + 1 <= q2, rs >= 1;
+        } else {
+            assert(q2 * rs + rs <= q1 * rs) by (nonlinear_arith)
+                requires q2 + 1 <= q1, rs >= 1;
+        }
+    }
+}
+
+/// Metatheorem 78 (M5 Tier3RowStripeSpec — Row-Level Containment & Global Injectivity):
+/// Every logical row `0 <= r < h_rows` fits completely inside its stripe (`rows_per_stripe * row_bytes <= row_stride`),
+/// and any two distinct rows `r1 != r2` occupy either different GDDR6 channels or strictly disjoint DRAM byte ranges.
+pub proof fn thm_tier3_row_fits_within_stripe_and_injective(
+    s: Tier3RowStripeSpec,
+    r1: int,
+    r2: int,
+)
+    requires
+        spec_tier3_row_stripe_safe(s),
+        0 <= r1 < (s.h_rows as int),
+        0 <= r2 < (s.h_rows as int),
+        r1 != r2,
+    ensures
+        spec_tier3_stripe_addr(s, spec_tier3_row_stripe_idx(s, r1)) <= spec_tier3_row_addr(s, r1),
+        spec_tier3_row_addr(s, r1) + (s.row_bytes as int)
+            <= spec_tier3_stripe_addr(s, spec_tier3_row_stripe_idx(s, r1)) + (s.row_stride as int),
+        spec_tier3_stripe_ch(spec_tier3_row_stripe_idx(s, r1))
+            != spec_tier3_stripe_ch(spec_tier3_row_stripe_idx(s, r2))
+            || spec_ranges_disjoint(
+                spec_tier3_row_addr(s, r1),
+                spec_tier3_row_addr(s, r1) + (s.row_bytes as int),
+                spec_tier3_row_addr(s, r2),
+                spec_tier3_row_addr(s, r2) + (s.row_bytes as int),
+            ),
+{
+    let rps = s.rows_per_stripe as int;
+    let rb = s.row_bytes as int;
+    let rs = s.row_stride as int;
+    lemma_ceil_div_pos_div_lt(r1, s.h_rows as int, rps);
+    lemma_ceil_div_pos_div_lt(r2, s.h_rows as int, rps);
+    let st1 = r1 / rps;
+    let off1 = r1 % rps;
+    let st2 = r2 / rps;
+    let off2 = r2 % rps;
+    assert(r1 == st1 * rps + off1 && 0 <= off1 < rps) by (nonlinear_arith)
+        requires r1 >= 0, rps >= 1, st1 == r1 / rps, off1 == r1 % rps;
+    assert(r2 == st2 * rps + off2 && 0 <= off2 < rps) by (nonlinear_arith)
+        requires r2 >= 0, rps >= 1, st2 == r2 / rps, off2 == r2 % rps;
+    assert(0 <= off1 * rb && (off1 + 1) * rb <= rps * rb && rps * rb <= rs) by (nonlinear_arith)
+        requires 0 <= off1 < rps, rb >= 2, rps * rb <= rs;
+    assert(0 <= off2 * rb && (off2 + 1) * rb <= rps * rb && rps * rb <= rs) by (nonlinear_arith)
+        requires 0 <= off2 < rps, rb >= 2, rps * rb <= rs;
+    assert(off1 * rb + rb == (off1 + 1) * rb && off2 * rb + rb == (off2 + 1) * rb) by (nonlinear_arith);
+    if st1 == st2 {
+        assert(off1 != off2);
+        if off1 < off2 {
+            assert(off1 * rb + rb <= off2 * rb) by (nonlinear_arith)
+                requires off1 + 1 <= off2, rb >= 2;
+        } else {
+            assert(off2 * rb + rb <= off1 * rb) by (nonlinear_arith)
+                requires off2 + 1 <= off1, rb >= 2;
+        }
+    } else {
+        thm_tier3_stripe_address_injective(s, st1, st2);
+    }
+}
+
+/// Metatheorem 79 (M5 Tier3RowStripeSpec — Tile Partition Monotonicity & Adjacency):
+/// For any `S >= 1` stripes and `P >= 1` active tiles, tile ranges `[s0(t), s1(t))` start at `0`,
+/// end at `S`, stay within `[0, S]`, and telescope adjacently (`s1(t) == s0(t + 1)`).
+pub proof fn thm_tier3_tile_partition_bounds_and_adjacent(num_stripes: int, active_tiles: int)
+    requires
+        num_stripes >= 1,
+        active_tiles >= 1,
+    ensures
+        spec_tier3_tile_s0(0, num_stripes, active_tiles) == 0,
+        spec_tier3_tile_s1(active_tiles - 1, num_stripes, active_tiles) == num_stripes,
+        forall|t: int| 0 <= t < active_tiles ==> (
+            0 <= spec_tier3_tile_s0(t, num_stripes, active_tiles)
+            && spec_tier3_tile_s0(t, num_stripes, active_tiles)
+                <= spec_tier3_tile_s1(t, num_stripes, active_tiles)
+            && spec_tier3_tile_s1(t, num_stripes, active_tiles) <= num_stripes
+        ),
+        forall|t: int| 0 <= t < active_tiles - 1 ==> (
+            spec_tier3_tile_s1(t, num_stripes, active_tiles)
+                == spec_tier3_tile_s0(t + 1, num_stripes, active_tiles)
+        ),
+{
+    assert((0 * num_stripes) / active_tiles == 0) by (nonlinear_arith)
+        requires active_tiles >= 1;
+    assert((active_tiles * num_stripes) / active_tiles == num_stripes) by (nonlinear_arith)
+        requires num_stripes >= 1, active_tiles >= 1;
+    assert forall|t: int| 0 <= t < active_tiles implies (
+        0 <= spec_tier3_tile_s0(t, num_stripes, active_tiles)
+        && spec_tier3_tile_s0(t, num_stripes, active_tiles)
+            <= spec_tier3_tile_s1(t, num_stripes, active_tiles)
+        && spec_tier3_tile_s1(t, num_stripes, active_tiles) <= num_stripes
+    ) by {
+        let a = t * num_stripes;
+        let b = (t + 1) * num_stripes;
+        assert(0 <= a && a <= b && b <= active_tiles * num_stripes) by (nonlinear_arith)
+            requires 0 <= t < active_tiles, num_stripes >= 1, a == t * num_stripes, b == (t + 1) * num_stripes;
+        assert(0 <= a / active_tiles && a / active_tiles <= b / active_tiles && b / active_tiles <= num_stripes)
+            by (nonlinear_arith)
+            requires 0 <= a, a <= b, b <= active_tiles * num_stripes, active_tiles >= 1;
+    };
+}
+
+/// Metatheorem 80 (M5 Tier3RowStripeSpec — Exact Disjoint & Complete Tile Partition):
+/// Tile stripe ownership `[s0(t), s1(t)) = [(t * S) / P, ((t + 1) * S) / P)` partitions `[0, S)`
+/// disjointly and completely across `t in 0..P-1`, with every stripe `st in [0, S)` owned by
+/// a unique tile `owner = ((st + 1) * P - 1) / S` (zero inter-tile write conflicts!).
+pub proof fn thm_tier3_tile_partition_exact(s: Tier3RowStripeSpec)
+    requires
+        spec_tier3_row_stripe_safe(s),
+    ensures
+        spec_tier3_tile_s0(0, spec_tier3_num_stripes(s), s.active_tiles as int) == 0,
+        spec_tier3_tile_s1((s.active_tiles as int) - 1, spec_tier3_num_stripes(s), s.active_tiles as int)
+            == spec_tier3_num_stripes(s),
+        forall|t: int| 0 <= t < (s.active_tiles as int) - 1 ==> (
+            spec_tier3_tile_s1(t, spec_tier3_num_stripes(s), s.active_tiles as int)
+                == spec_tier3_tile_s0(t + 1, spec_tier3_num_stripes(s), s.active_tiles as int)
+        ),
+        forall|t1: int, t2: int|
+            0 <= t1 < (s.active_tiles as int)
+            && 0 <= t2 < (s.active_tiles as int)
+            && t1 != t2 ==> spec_ranges_disjoint(
+                spec_tier3_tile_s0(t1, spec_tier3_num_stripes(s), s.active_tiles as int),
+                spec_tier3_tile_s1(t1, spec_tier3_num_stripes(s), s.active_tiles as int),
+                spec_tier3_tile_s0(t2, spec_tier3_num_stripes(s), s.active_tiles as int),
+                spec_tier3_tile_s1(t2, spec_tier3_num_stripes(s), s.active_tiles as int),
+            ),
+        forall|st: int| 0 <= st < spec_tier3_num_stripes(s) ==> {
+            let owner = #[trigger] spec_tier3_stripe_owner_tile(st, spec_tier3_num_stripes(s), s.active_tiles as int);
+            0 <= owner < (s.active_tiles as int)
+            && spec_tier3_tile_s0(owner, spec_tier3_num_stripes(s), s.active_tiles as int) <= st
+            && st < spec_tier3_tile_s1(owner, spec_tier3_num_stripes(s), s.active_tiles as int)
+            && (forall|t: int| 0 <= t < (s.active_tiles as int)
+                && #[trigger] spec_tier3_tile_s0(t, spec_tier3_num_stripes(s), s.active_tiles as int) <= st
+                && st < spec_tier3_tile_s1(t, spec_tier3_num_stripes(s), s.active_tiles as int)
+                ==> t == owner)
+        },
+{
+    let total = spec_tier3_num_stripes(s);
+    let p = s.active_tiles as int;
+    lemma_ceil_div_pos_bounds(s.h_rows as int, s.rows_per_stripe as int);
+    thm_tier3_tile_partition_bounds_and_adjacent(total, p);
+
+    assert forall|t1: int, t2: int|
+        0 <= t1 < p && 0 <= t2 < p && t1 != t2 implies spec_ranges_disjoint(
+            spec_tier3_tile_s0(t1, total, p),
+            spec_tier3_tile_s1(t1, total, p),
+            spec_tier3_tile_s0(t2, total, p),
+            spec_tier3_tile_s1(t2, total, p),
+        ) by {
+        if t1 < t2 {
+            assert((t1 + 1) * total <= t2 * total) by (nonlinear_arith)
+                requires t1 + 1 <= t2, total >= 1;
+            assert(((t1 + 1) * total) / p <= (t2 * total) / p) by (nonlinear_arith)
+                requires (t1 + 1) * total <= t2 * total, p >= 1;
+        } else {
+            assert((t2 + 1) * total <= t1 * total) by (nonlinear_arith)
+                requires t2 + 1 <= t1, total >= 1;
+            assert(((t2 + 1) * total) / p <= (t1 * total) / p) by (nonlinear_arith)
+                requires (t2 + 1) * total <= t1 * total, p >= 1;
+        }
+    };
+
+    assert forall|st: int| 0 <= st < total implies {
+        let owner = #[trigger] spec_tier3_stripe_owner_tile(st, total, p);
+        0 <= owner < p
+        && spec_tier3_tile_s0(owner, total, p) <= st
+        && st < spec_tier3_tile_s1(owner, total, p)
+        && (forall|t: int| 0 <= t < p
+            && #[trigger] spec_tier3_tile_s0(t, total, p) <= st
+            && st < spec_tier3_tile_s1(t, total, p)
+            ==> t == owner)
+    } by {
+        let num = (st + 1) * p - 1;
+        let owner = num / total;
+        let rem = num % total;
+        assert(num >= 0 && num < total * p) by (nonlinear_arith)
+            requires 0 <= st < total, p >= 1, num == (st + 1) * p - 1;
+        assert(num == owner * total + rem && 0 <= rem < total && 0 <= owner && owner < p)
+            by (nonlinear_arith)
+            requires 0 <= num < total * p, total >= 1, p >= 1, owner == num / total, rem == num % total;
+        assert(owner * total <= (st + 1) * p - 1) by (nonlinear_arith)
+            requires num == owner * total + rem, 0 <= rem, num == (st + 1) * p - 1;
+        assert((owner * total) / p <= st) by (nonlinear_arith)
+            requires owner * total <= (st + 1) * p - 1, p >= 1, owner >= 0, total >= 1;
+        assert((st + 1) * p <= (owner + 1) * total) by (nonlinear_arith)
+            requires num == owner * total + rem, rem < total, num == (st + 1) * p - 1;
+        assert(st < ((owner + 1) * total) / p) by (nonlinear_arith)
+            requires (st + 1) * p <= (owner + 1) * total, p >= 1, st >= 0;
+        assert forall|t: int| 0 <= t < p
+            && spec_tier3_tile_s0(t, total, p) <= st
+            && st < spec_tier3_tile_s1(t, total, p)
+            implies t == owner by {
+            if t != owner {
+                assert(spec_ranges_disjoint(
+                    spec_tier3_tile_s0(t, total, p),
+                    spec_tier3_tile_s1(t, total, p),
+                    spec_tier3_tile_s0(owner, total, p),
+                    spec_tier3_tile_s1(owner, total, p),
+                ));
+            }
+        };
+    };
+}
+
+/// Metatheorem 81 (M5 Tier3RowStripeSpec — Weight Disjointness & SYS-1419 Alignment):
+/// Every Tier-3 row-striped DRAM access on Blackhole p150 is strictly `>= weight_dram_end`
+/// (disjoint from `[0, weight_dram_end)`), `>= 2048 B` (SYS-1419), `64 B`-aligned at every stripe,
+/// non-wrapping within `u64`, and safe under 16 KiB tail-safe bulk chunking.
+pub proof fn thm_tier3_disjoint_from_weights_and_sys1419(
+    s: Tier3RowStripeSpec,
+    stripe: int,
+)
+    requires
+        spec_tier3_row_stripe_for_spec(spec_bh_p150(), s),
+        0 <= stripe < spec_tier3_num_stripes(s),
+    ensures
+        spec_tier3_stripe_addr(s, stripe) >= (s.weight_dram_end as int),
+        spec_ranges_disjoint(
+            0,
+            s.weight_dram_end as int,
+            spec_tier3_stripe_addr(s, stripe),
+            spec_tier3_stripe_addr(s, stripe) + (s.row_stride as int),
+        ),
+        (s.row_stride as int) >= 2048,
+        (s.row_stride as int) % 64 == 0,
+        spec_tier3_stripe_addr(s, stripe) % 64 == 0,
+        spec_tier3_stripe_addr(s, stripe) + (s.row_stride as int) <= (u64::MAX as int),
+        spec_dram_all_chunks_safe(s.row_stride as int, 16384, 2048, 64),
+{
+    lemma_tier3_slot_lt_per_ch(s, stripe);
+    lemma_tier3_addr_mod_align(s, stripe, 64);
+    thm_sys1419_tail_chunk_all_safe(s.row_stride as int, 16384, 2048, 64);
+}
+
+/// Metatheorem 82 (M5 Tier3RowStripeSpec): Weight DRAM overlap (`dram_base < weight_dram_end`) is always rejected.
+pub proof fn thm_tier3_row_stripe_rejects_weight_overlap(s: Tier3RowStripeSpec)
+    requires
+        s.dram_base < s.weight_dram_end,
+    ensures
+        !spec_tier3_row_stripe_safe(s),
+{}
+
+/// Metatheorem 83 (M5 Tier3RowStripeSpec): Sub-2KiB SYS-1419 stride or unaligned base/stride is always rejected on p150.
+pub proof fn thm_tier3_row_stripe_rejects_sys1419_or_unaligned(s: Tier3RowStripeSpec)
+    requires
+        s.row_stride < 2048 || (s.row_stride % 64) != 0 || (s.dram_base % 64) != 0,
+    ensures
+        !spec_tier3_row_stripe_for_spec(spec_bh_p150(), s),
+{
+    if spec_tier3_row_stripe_for_spec(spec_bh_p150(), s) {
+        lemma_divisibility_trans(s.row_stride as int, s.dram_align as int, 64);
+        lemma_divisibility_trans(s.dram_base as int, s.dram_align as int, 64);
+    }
+}
+
+/// Metatheorem 84 (M5 Tier3RowStripeSpec): Intra-stripe row overflow (`rows_per_stripe * row_bytes > row_stride`) is rejected.
+pub proof fn thm_tier3_row_stripe_rejects_row_overflow(s: Tier3RowStripeSpec)
+    requires
+        (s.rows_per_stripe as int) * (s.row_bytes as int) > (s.row_stride as int),
+    ensures
+        !spec_tier3_row_stripe_safe(s),
+{}
+
+/// Metatheorem 85 (M5 Tier3RowStripeSpec): Invalid dimensions or tile count > 120 are rejected on p150.
+pub proof fn thm_tier3_row_stripe_rejects_invalid_dims(s: Tier3RowStripeSpec)
+    requires
+        s.h_rows == 0 || s.row_bytes < 2 || s.rows_per_stripe == 0 || s.active_tiles == 0 || s.active_tiles > 120,
+    ensures
+        !spec_tier3_row_stripe_for_spec(spec_bh_p150(), s),
+{}
+
+/// Metatheorem 86 (M5 Tier3RowStripeSpec): 64-bit DRAM address wrap-around is rejected.
+pub proof fn thm_tier3_row_stripe_rejects_addr_overflow(s: Tier3RowStripeSpec)
+    requires
+        s.h_rows >= 1,
+        s.rows_per_stripe >= 1,
+        (s.dram_base as int) + spec_tier3_per_ch_stripes(s) * (s.row_stride as int) > (u64::MAX as int),
+    ensures
+        !spec_tier3_row_stripe_safe(s),
+{}
+
+/// Metatheorem 87 (M5 Tier3RowStripeSpec — Zero Inter-Tile Write Conflicts):
+/// Composing exact tile partition + stripe address injectivity: for ANY two distinct tiles `t1 != t2`
+/// and ANY stripe `st1` owned by `t1` and `st2` owned by `t2`, either their GDDR6 channels differ
+/// or their DRAM byte ranges are strictly disjoint!
+pub proof fn thm_tier3_zero_inter_tile_write_conflicts(
+    s: Tier3RowStripeSpec,
+    t1: int,
+    t2: int,
+    st1: int,
+    st2: int,
+)
+    requires
+        spec_tier3_row_stripe_safe(s),
+        0 <= t1 < (s.active_tiles as int),
+        0 <= t2 < (s.active_tiles as int),
+        t1 != t2,
+        spec_tier3_tile_s0(t1, spec_tier3_num_stripes(s), s.active_tiles as int) <= st1,
+        st1 < spec_tier3_tile_s1(t1, spec_tier3_num_stripes(s), s.active_tiles as int),
+        spec_tier3_tile_s0(t2, spec_tier3_num_stripes(s), s.active_tiles as int) <= st2,
+        st2 < spec_tier3_tile_s1(t2, spec_tier3_num_stripes(s), s.active_tiles as int),
+    ensures
+        st1 != st2,
+        spec_tier3_stripe_ch(st1) != spec_tier3_stripe_ch(st2)
+            || spec_ranges_disjoint(
+                spec_tier3_stripe_addr(s, st1),
+                spec_tier3_stripe_addr(s, st1) + (s.row_stride as int),
+                spec_tier3_stripe_addr(s, st2),
+                spec_tier3_stripe_addr(s, st2) + (s.row_stride as int),
+            ),
+{
+    let total = spec_tier3_num_stripes(s);
+    let p = s.active_tiles as int;
+    lemma_ceil_div_pos_bounds(s.h_rows as int, s.rows_per_stripe as int);
+    thm_tier3_tile_partition_bounds_and_adjacent(total, p);
+    thm_tier3_tile_partition_exact(s);
+    assert(0 <= st1 < total);
+    assert(0 <= st2 < total);
+    assert(spec_ranges_disjoint(
+        spec_tier3_tile_s0(t1, total, p),
+        spec_tier3_tile_s1(t1, total, p),
+        spec_tier3_tile_s0(t2, total, p),
+        spec_tier3_tile_s1(t2, total, p),
+    ));
+    assert(st1 != st2);
+    thm_tier3_stripe_address_injective(s, st1, st2);
+}
+
+/// Metatheorem 88 (M5 Tier3RowStripeSpec): Canonical Blackhole p150 row-striped layout is valid.
+pub proof fn thm_bh_p150_canonical_tier3_row_stripe_valid()
+    ensures
+        spec_tier3_row_stripe_for_spec(spec_bh_p150(), spec_bh_p150_canonical_tier3_row_stripe()),
+{}
+
+/// Metatheorem 89 (M5 End-to-End Composition): Accepted v0.5 schedule guarantees every
+/// Tier3RowStripeSpec is weight-disjoint, SYS-1419 >=2 KiB, 64B-aligned, injective, and tile-conflict-free.
+pub proof fn thm_verify_v5_implies_tier3_row_stripe_safe(
+    row_stripes: Seq<Tier3RowStripeSpec>,
+    idx: int,
+    stripe: int,
+)
+    requires
+        spec_tier3_row_stripes_safe(spec_bh_p150(), row_stripes),
+        0 <= idx < row_stripes.len(),
+        0 <= stripe < spec_tier3_num_stripes(row_stripes[idx]),
+    ensures
+        spec_tier3_stripe_addr(row_stripes[idx], stripe) >= (row_stripes[idx].weight_dram_end as int),
+        (row_stripes[idx].row_stride as int) >= 2048,
+        (row_stripes[idx].row_stride as int) % 64 == 0,
+        spec_tier3_stripe_addr(row_stripes[idx], stripe) % 64 == 0,
+        spec_dram_all_chunks_safe(row_stripes[idx].row_stride as int, 16384, 2048, 64),
+{
+    assert(spec_tier3_row_stripe_for_spec(spec_bh_p150(), row_stripes[idx]));
+    thm_tier3_disjoint_from_weights_and_sys1419(row_stripes[idx], stripe);
 }
 
 fn main() {}
