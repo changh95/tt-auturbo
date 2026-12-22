@@ -20,15 +20,17 @@
 
 We compared `tt-auturbo` with `tt-nn` Traced on one Tenstorrent Blackhole p150b chip (`120` Tensix tiles at `1.35 GHz`, batch 1). Both runs used identical PyTorch weights and inputs. Every `tt-auturbo` run matched its host proxy with `0` bit diffs.
 
-### Full End-to-End Multi-Primitive & Multi-Step Suite (`benchmarks/bench_e2e.py`)
+> **Workload scope note**: The tables below measure L1-resident multi-primitive topologies (`32×32` YOLOX, `16×16` single-view BEVFormer/METEOR 2, and full Action/DiT Expert multi-step loops). Full-resolution multi-camera production checkpoints (such as `640×640` YOLOX-S, `8 × 768×432` METEOR 2, `6 × 1280×736` BEVFormer, and full 3.6B Pi-0.5 Vision+VLM+Expert) require live Tier-3 GDDR6 activation streaming and spatial-strip execution, which is in active development.
 
-| End-to-End Workload | Params | `tt-nn` Traced (Dev / E2E) | `tt-auturbo` `BFP8/HiFi2` (Dev / E2E) | `tt-auturbo` `BFP4/LoFi` (Dev / E2E) | E2E Speedup (`BFP8` / `BFP4`) | Rate |
+### Multi-Primitive & Multi-Step Sub-Scale Suite (`benchmarks/bench_e2e.py`)
+
+| Workload (Input Shape / Compute) | Params | `tt-nn` Traced (Dev / E2E) | `tt-auturbo` `BFP8/HiFi2` (Dev / E2E) | `tt-auturbo` `BFP4/LoFi` (Dev / E2E) | E2E Speedup (`BFP8` / `BFP4`) | Rate |
 |---|---:|---:|---:|---:|---:|---:|
-| **YOLOX-S E2E** (`32×32`, SPPF `MaxPool2d` + PAFPN `Resize` + Heads) | 4.41M | 669.9 / 1,005.8 us | **768.1 / 780.7 us** | **762.4 / 777.4 us** | **1.29x / 1.29x** | **1,286 Hz** |
-| **BEVFormer-Small E2E** (`AvgPool2d` + 6L SelfAttn + 6L `CrossAttn`) | 4.91M | 2,006.1 / 2,200.2 us | 3,161.4 / 3,169.4 us | **2,150.8 / 2,158.9 us** | 0.69x / **1.02x** | **463 Hz** |
-| **METEOR 2 E2E** (`ResNet-34` + `MaxPool2d` + `Resize` + `GridSample` + 4 Heads) | 12.00M | 611.8 / 812.3 us | **466.7 / 473.1 us** | **457.1 / 463.4 us** | **1.72x / 1.75x** | **2,158 Hz** |
-| **Pi-0.5 E2E 10-Step Euler** (`311.53M`, `StaticLoopOp × 10`) | 311.53M | 62,719.6 / 63,044.0 us | **29,257.4 / 29,302.3 us** | **27,511.9 / 27,789.0 us** | **2.15x / 2.27x** | **36.0 Hz** |
-| **GR00T-N1.7 E2E 4-Step DiT** (`453.13M`, `StaticLoopOp × 4`) | 453.13M | 28,756.3 / 29,772.2 us | **13,644.9 / 13,663.8 us** | **11,888.8 / 11,906.0 us** | **2.18x / 2.50x** | **84.0 Hz** |
+| **YOLOX-S Topology** (`[1,64,32,32]`, `0.17 GF`, SPPF + PAFPN) | 4.41M | 669.9 / 1,005.8 us | **768.1 / 780.7 us** | **762.4 / 777.4 us** | **1.29x / 1.29x** | **1,286 Hz** |
+| **BEVFormer Topology** (`[1,64,16,16]`, `1.13 GF`, Self + `CrossAttn`) | 4.91M | 2,006.1 / 2,200.2 us | 3,161.4 / 3,169.4 us | **2,150.8 / 2,158.9 us** | 0.69x / **1.02x** | **463 Hz** |
+| **METEOR 2 Topology** (`[1,64,16,16]`, `0.43 GF`, `Pool`+`Resize`+`GridSample`) | 12.00M | 611.8 / 812.3 us | **466.7 / 473.1 us** | **457.1 / 463.4 us** | **1.72x / 1.75x** | **2,158 Hz** |
+| **Pi-0.5 Action Expert 10-Step** (`311.53M`, `StaticLoopOp × 10`, Expert only) | 311.53M | 62,719.6 / 63,044.0 us | **29,257.4 / 29,302.3 us** | **27,511.9 / 27,789.0 us** | **2.15x / 2.27x** | **36.0 Hz** |
+| **GR00T-N1.7 DiT Expert 4-Step** (`453.13M`, `StaticLoopOp × 4`, Expert only) | 453.13M | 28,756.3 / 29,772.2 us | **13,644.9 / 13,663.8 us** | **11,888.8 / 11,906.0 us** | **2.18x / 2.50x** | **84.0 Hz** |
 
 ### Core Single-Stage Suite (`BFP8 HiFi2`, Same Precision)
 

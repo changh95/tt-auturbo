@@ -39,15 +39,17 @@ All five canonical edge-AI submodules are defined as deterministic, `batch=1` Py
 
 ## Measured Blackhole p150b Silicon Results
 
-### 1. Full End-to-End Multi-Primitive & Multi-Step Suite (`benchmarks/bench_e2e.py` vs `bench_ttnn.py --suite e2e`)
+### 1. Multi-Primitive & Multi-Step Sub-Scale Suite (`benchmarks/bench_e2e.py` vs `bench_ttnn.py --suite e2e`)
 
-| E2E Model | Params | `tt-nn` Traced (Dev / E2E) | `tt-auturbo` `BFP8/HiFi2` (Dev / E2E) | `tt-auturbo` `BFP4/LoFi` (Dev / E2E) | E2E Speedup (`BFP8` / `BFP4`) | `tt-nn` PCC | `tt-auturbo` PCC (`BFP8`/`BFP4`) | Bit Diffs |
+> **Honest scope note**: The five workloads below exercise the full M3/M4 op set (`MaxPool2d`, `AvgPool2d`, `Resize`, `GridSample`, `CrossAttn`, `StaticLoopOp`) on L1-resident activation dimensions (`32×32` YOLOX = `0.172 GF`, `16×16` single-view BEVFormer = `1.135 GF`, `16×16` single-view METEOR 2 = `0.430 GF`, and full Action/DiT Experts without Vision/VLM encoders). They are **not** full-resolution multi-camera production checkpoints (`640×640` YOLOX-S = `26.8 GF`, `8×1152×648` METEOR 2 = `~1,500 GF`, `6×1280×736` BEVFormer = `~1,970 GF`, full `3.6B` Pi-0.5).
+
+| Workload (Input / GFLOPs) | Params | `tt-nn` Traced (Dev / E2E) | `tt-auturbo` `BFP8/HiFi2` (Dev / E2E) | `tt-auturbo` `BFP4/LoFi` (Dev / E2E) | E2E Speedup (`BFP8` / `BFP4`) | `tt-nn` PCC | `tt-auturbo` PCC (`BFP8`/`BFP4`) | Bit Diffs |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **YOLOX-S E2E** (`32×32`, SPPF `MaxPool2d` + PAFPN `Resize` + Heads) | 4.41M | 669.88 / 1,005.75 us | **768.05 / 780.73 us** | **762.44 / 777.37 us** | **1.29x / 1.29x** | 0.999937 | **0.999961** / 0.991775 | **0** |
-| **BEVFormer-Small E2E** (`AvgPool2d` + 6L Self + 6L `CrossAttn(128,64)`) | 4.91M | 2,006.10 / 2,200.18 us | 3,161.37 / 3,169.36 us | **2,150.82 / 2,158.87 us** | 0.69x / **1.02x** | 0.999787 | **0.999885** / 0.983815 | **0** |
-| **METEOR 2 E2E** (`ResNet-34` + `MaxPool2d` + `Resize` + `GridSample` + 4 Heads) | 12.00M | 611.83 / 812.31 us | **466.67 / 473.13 us** | **457.13 / 463.42 us** | **1.72x / 1.75x** | 0.999924 | **0.999969** / 0.996881 | **0** |
-| **Pi-0.5 E2E 10-Step Euler** (`311.53M`, `StaticLoopOp × 10`) | 311.53M | 62,719.57 / 63,043.96 us | **29,257.40 / 29,302.30 us** | **27,511.90 / 27,789.00 us** | **2.15x / 2.27x** | 0.999855 | **0.999998** / **0.999756** | **0** |
-| **GR00T-N1.7 E2E 4-Step DiT** (`453.13M`, `StaticLoopOp × 4`) | 453.13M | 28,756.32 / 29,772.20 us | **13,644.92 / 13,663.84 us** | **11,888.84 / 11,905.96 us** | **2.18x / 2.50x** | 0.999864 | **0.999983** / **0.997153** | **0** |
+| **YOLOX-S Topology** (`[1,64,32,32]`, `0.17 GF`, SPPF + PAFPN) | 4.41M | 669.88 / 1,005.75 us | **768.05 / 780.73 us** | **762.44 / 777.37 us** | **1.29x / 1.29x** | 0.999937 | **0.999961** / 0.991775 | **0** |
+| **BEVFormer Topology** (`[1,64,16,16]`, `1.13 GF`, Self + `CrossAttn`) | 4.91M | 2,006.10 / 2,200.18 us | 3,161.37 / 3,169.36 us | **2,150.82 / 2,158.87 us** | 0.69x / **1.02x** | 0.999787 | **0.999885** / 0.983815 | **0** |
+| **METEOR 2 Topology** (`[1,64,16,16]`, `0.43 GF`, `Pool`+`Resize`+`GridSample`) | 12.00M | 611.83 / 812.31 us | **466.67 / 473.13 us** | **457.13 / 463.42 us** | **1.72x / 1.75x** | 0.999924 | **0.999969** / 0.996881 | **0** |
+| **Pi-0.5 Action Expert 10-Step** (`311.53M`, `StaticLoopOp × 10`, Expert only) | 311.53M | 62,719.57 / 63,043.96 us | **29,257.40 / 29,302.30 us** | **27,511.90 / 27,789.00 us** | **2.15x / 2.27x** | 0.999855 | **0.999998** / **0.999756** | **0** |
+| **GR00T-N1.7 DiT Expert 4-Step** (`453.13M`, `StaticLoopOp × 4`, Expert only) | 453.13M | 28,756.32 / 29,772.20 us | **13,644.92 / 13,663.84 us** | **11,888.84 / 11,905.96 us** | **2.18x / 2.50x** | 0.999864 | **0.999983** / **0.997153** | **0** |
 
 ### 2. Core Single-Stage Suite (`benchmarks/bench_auturbo.py` vs `bench_ttnn.py`, Exact `BFP8 HiFi2`)
 
