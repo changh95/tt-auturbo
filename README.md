@@ -1,14 +1,16 @@
-# tt-auturbo
+# tt-auturbo (v0.1 — Early Prototype)
 
-`tt-auturbo` is an offline compiler for Tenstorrent Blackhole chips. It compiles static, batch-1 PyTorch and ONNX models into bare-metal firmware for low-latency edge AI.
+`tt-auturbo` is an offline compiler for Tenstorrent Blackhole chips. It compiles static, batch-1 PyTorch and ONNX graphs into bare-metal firmware for low-latency edge AI.
 
 `tt-auturbo` targets autonomous driving and robotics workloads on a single chip. It runs without `tt-metal` at runtime and checks every schedule with a formal verifier before code generation.
+
+> **Status (`v0.1.0`)**: This release supports single-stage graphs whose live activations fit in per-tile L1 SRAM (1,272 KiB). Weights larger than L1 stream from 8-channel GDDR6 DRAM. Full multi-stage, full-resolution end-to-end inference (such as 6-camera BEVFormer, 8-camera METEOR 2, and full 3.6B Pi-0.5) is planned for future releases.
 
 ---
 
 ## Main Features
 
-- **Offline Compilation**: Compiles PyTorch (`torch.export`) and ONNX models into a single persistent program.
+- **Offline Compilation**: Compiles PyTorch (`torch.export`) and ONNX models into one persistent program.
 - **Automatic Optimization**: Fuses operators, plans L1 SRAM lifetimes, selects 1D/2D sharding, and streams large weights from DRAM.
 - **Formal Verification**: Checks every schedule with `at-verify-rs`. Verus (43 proofs) and Kani (12 harnesses) verify this Rust checker.
 - **Bit-Exact Testing**: Builds a C++ host proxy with every binary to check simulator and hardware outputs bit for bit.
@@ -16,19 +18,21 @@
 
 ---
 
-## Performance on Blackhole p150b
+## Early Benchmark Results on Blackhole p150b (Core Submodules)
 
-We compared `tt-auturbo` with `tt-nn` Traced on one Tenstorrent Blackhole p150b chip. Both benchmarks ran at batch 1 with BFP8 weights, HiFi2 math, and 120 Tensix tiles at 1.35 GHz. Both runs used identical PyTorch weights and inputs. Every `tt-auturbo` run matched its host proxy with 0 bit diffs.
+We compared `tt-auturbo` with standard `tt-nn` Traced on one Tenstorrent Blackhole p150b chip. Both benchmarks ran at batch 1 with BFP8 weights, HiFi2 math, and 120 Tensix tiles at 1.35 GHz. Both runs used identical PyTorch weights and inputs. Every `tt-auturbo` run matched its host proxy with 0 bit diffs.
 
-| Model | Params | `tt-nn` Traced (Dev / E2E) | `tt-auturbo` (Dev / E2E) | E2E Speedup | Rate | PCC vs FP32 |
+These v0.1 benchmarks measure core single-stage submodules (reduced spatial input or single denoising step), not full multi-camera or multi-stage production checkpoints.
+
+| Submodule Workload | Params | `tt-nn` Traced (Dev / E2E) | `tt-auturbo` (Dev / E2E) | E2E Speedup | Rate | PCC vs FP32 |
 |---|---:|---:|---:|---:|---:|---:|
-| **YOLO-X** (`YOLOX-S`) | 3.85M | 347.4 / 534.7 us | 359.8 / **366.2 us** | **1.46x** | **2,731 Hz** | 0.99997 |
-| **BEVFormer** (`Small`) | 3.16M | 1,044.0 / 1,296.6 us | 1,358.0 / 1,367.5 us | 0.95x | **731 Hz** | 0.99999 |
-| **METEOR 2** | 12.27M | 641.8 / 837.6 us | **565.5** / **572.0 us** | **1.46x** | **1,748 Hz** | 0.99997 |
-| **Pi-0.5** (`18L` Expert) | 311.53M | 6,278.1 / 6,435.8 us | **4,638.2** / **4,642.9 us** | **1.39x** | **215 Hz** | 0.99992 |
-| **GR00T-N1.7** (`16L` DiT) | 453.13M | 7,196.6 / 7,354.0 us | **5,810.8** / **5,815.4 us** | **1.26x** | **172 Hz** | 0.99987 |
+| **YOLO-X** (Stages 2–5, `16×16`) | 3.85M | 347.4 / 534.7 us | 359.8 / **366.2 us** | **1.46x** | **2,731 Hz** | 0.99997 |
+| **BEVFormer** (6L Block, `seq=128`) | 3.16M | 1,044.0 / 1,296.6 us | 1,358.0 / 1,367.5 us | 0.95x | **731 Hz** | 0.99999 |
+| **METEOR 2** (Backbone+Heads, `16×16`) | 12.27M | 641.8 / 837.6 us | **565.5** / **572.0 us** | **1.46x** | **1,748 Hz** | 0.99997 |
+| **Pi-0.5** (18L Expert, 1-step `H=16`) | 311.53M | 6,278.1 / 6,435.8 us | **4,638.2** / **4,642.9 us** | **1.39x** | **215 Hz** | 0.99992 |
+| **GR00T-N1.7** (16L DiT, 1-step `H=16`) | 453.13M | 7,196.6 / 7,354.0 us | **5,810.8** / **5,815.4 us** | **1.26x** | **172 Hz** | 0.99987 |
 
-See [docs/benchmarks.md](docs/benchmarks.md) for model definitions, device numbers, and reproduction steps.
+See [docs/benchmarks.md](docs/benchmarks.md) for workload scope, model definitions, and reproduction steps.
 
 ---
 
@@ -96,7 +100,7 @@ Read the developer guides in `docs/` for technical details and workflows:
 - [Architecture](docs/architecture.md) — Five-stage compiler pipeline, IR design, fusion passes, and memory planning.
 - [Formal Verification](docs/verification.md) — Rust `at-verify-rs`, Verus proofs, Kani harnesses, and Gate 0–3 checks.
 - [Blackhole p150 Hardware Guide](docs/hardware-blackhole-p150.md) — Static L1 map, five-core ABI, and silicon hazards.
-- [Benchmarks](docs/benchmarks.md) — Benchmark methodology, model architectures, and full Blackhole p150b results.
+- [Benchmarks](docs/benchmarks.md) — Benchmark methodology, submodule scopes, and full Blackhole p150b results.
 - [Adding a Hardware Target](docs/adding-a-target.md) — Step-by-step guide to support new Tenstorrent chips.
 
 ---

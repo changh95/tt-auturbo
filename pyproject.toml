@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tt-auturbo"
-version = "1.0.0"
+version = "0.1.0"
 description = "Model-agnostic bare-metal compiler and formally verified megakernel stack for low-latency batch=1 edge AI on Tenstorrent Blackhole."
 readme = "README.md"
 license = { text = "Apache-2.0" }

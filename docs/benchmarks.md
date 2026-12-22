@@ -10,7 +10,9 @@
 
 ## Methodology
 
-All five canonical edge-AI workloads are defined as deterministic, `batch=1` PyTorch `nn.Module`s in `benchmarks/models.py` (`seed = 2026`). Both stacks execute the **exact same weights and inputs** on the same physical **Tenstorrent Blackhole p150b** (`12×10 = 120` usable Tensix tiles, `1.35 GHz` AICLK, 8 GDDR6 channels):
+> **Scope note (`v0.1.0`)**: The five workloads below evaluate **core single-stage submodules** (reduced spatial resolution or single flow-matching step whose live activations fit in per-tile L1 SRAM) rather than full multi-camera / multi-stage production checkpoints. The `tt-nn` Traced baseline uses standard `ttnn` APIs (ETH `12×10`, `BFP8`, `HiFi2`, trace capture) without hand-written `ttnn.generic_op` megakernels.
+
+All five canonical edge-AI submodules are defined as deterministic, `batch=1` PyTorch `nn.Module`s in `benchmarks/models.py` (`seed = 2026`). Both stacks execute the **exact same weights and inputs** on the same physical **Tenstorrent Blackhole p150b** (`12×10 = 120` usable Tensix tiles, `1.35 GHz` AICLK, 8 GDDR6 channels):
 
 - **`tt-nn` Traced** (`benchmarks/bench_ttnn.py`):
   - `tt-metal` pinned at commit `44d6650`, ETH dispatch (`12×10` grid), `BFP8` weights, `HiFi2`, `fp32_dest_acc_en=True`, `packer_l1_acc=True`.
