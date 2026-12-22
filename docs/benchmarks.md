@@ -41,11 +41,11 @@ All five canonical edge-AI submodules are defined as deterministic, `batch=1` Py
 
 | Model | `tt-nn` Traced Dev (us) | `tt-auturbo` Dev (us) | Dev Speedup | `tt-nn` Traced E2E (us) | `tt-auturbo` E2E (us) | E2E Speedup | `tt-nn` PCC | `tt-auturbo` PCC | Bit Diffs |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **YOLO-X** (`YOLOX-S`) | 347.40 | 367.19 | 0.95x | 534.68 | **373.03** | **1.43x** | 0.999904 | **0.999972** | **0** |
-| **BEVFormer** (`Small`) | 1,044.02 | 1,389.82 | 0.75x | 1,296.63 | 1,400.22 | 0.93x | 0.999955 | **0.999991** | **0** |
-| **METEOR 2** | 641.77 | **575.89** | **1.11x** | 837.63 | **581.86** | **1.44x** | 0.999902 | **0.999967** | **0** |
-| **Pi-0.5** (`311.5M`) | 6,278.11 | **4,153.22** | **1.51x** | 6,435.84 | **4,157.37** | **1.55x** | 0.999792 | **0.999916** | **0** |
-| **GR00T-N1.7** (`453.1M`) | 7,196.59 | **5,285.35** | **1.36x** | 7,354.03 | **5,289.97** | **1.39x** | 0.999699 | **0.999866** | **0** |
+| **YOLO-X** (`YOLOX-S`) | 347.40 | **342.68** | **1.01x** | 534.68 | **348.95** | **1.53x** | 0.999904 | **0.999972** | **0** |
+| **BEVFormer** (`Small`) | 1,044.02 | 1,318.01 | 0.79x | 1,296.63 | 1,327.35 | 0.98x | 0.999955 | **0.999991** | **0** |
+| **METEOR 2** | 641.77 | **489.75** | **1.31x** | 837.63 | **496.22** | **1.69x** | 0.999902 | **0.999967** | **0** |
+| **Pi-0.5** (`311.5M`) | 6,278.11 | **3,317.77** | **1.89x** | 6,435.84 | **3,322.16** | **1.94x** | 0.999792 | **0.999916** | **0** |
+| **GR00T-N1.7** (`453.1M`) | 7,196.59 | **4,538.37** | **1.59x** | 7,354.03 | **4,543.13** | **1.62x** | 0.999699 | **0.999866** | **0** |
 
 ---
 
@@ -53,11 +53,10 @@ All five canonical edge-AI submodules are defined as deterministic, `batch=1` Py
 
 1. **Large `>L1` VLAs (Pi-0.5, GR00T-N1.7)**:
    - Both models exceed Blackhole's `180 MiB` aggregate L1 capacity by 1.8x–2.6x.
-   - `tt-auturbo` pins early hot layers in L1 and streams the remaining layers via resident `NCRISC` on **NoC 0** (`DRAM READ`) with Kuhn-Munkres topology-preserving channel assignment (`62.75%` fewer directional NoC 0 response hops: `11.21 -> 4.18` hops) and per-tile nearest physical DRAM endpoints, while `BRISC` runs writes/mcasts/barriers on **NoC 1** (`NIU_CFG_0` bit 16 = 0) with zero NIU contention.
-   - Combined with zero-BAR0 Host DMA (`< 6 us` host overhead vs `158 us` in `tt-nn`), `tt-auturbo` delivers **1.39x–1.55x** end-to-end speedup (and `-485.5 us` / `-525.4 us` faster than `v0.1.0`) with **higher numerical PCC** than `tt-nn` Traced across both VLAs.
+   - `tt-auturbo` pins early hot layers in L1 and streams the remaining layers via resident `NCRISC` on **NoC 0** (`DRAM READ`) with Kuhn-Munkres topology-preserving channel assignment (`62.75%` fewer directional NoC 0 response hops: `11.21 -> 4.18` hops) and per-tile nearest physical DRAM endpoints, while `BRISC` runs 2-stage hierarchical row-col barriers (`119 -> 21` max serialized atomics) and writes/mcasts on **NoC 1** (`NIU_CFG_0` bit 16 = 0).
+   - Combining **Full-K-Quad `TTI_REPLAY`** (`TRISC1` 3-instruction inner loop), **native hardware `PACR` BF16 direct output** (`cfg(70u, 0x551u)` + `cfg(12u, 32u << 16)` eliminating uncached BRISC FP32->BF16 conversion loops), and zero-BAR0 Host DMA (`< 5 us` vs `158 us` in `tt-nn`), `tt-auturbo` reaches **1.62x–1.94x** E2E speedup over `tt-nn` Traced (`3.32 ms` / `301 Hz` on Pi-0.5, `4.54 ms` / `220 Hz` on GR00T-N1.7) with **higher numerical PCC** and `0` bit diffs.
 2. **Vision & Multi-Task Driving Backbones (YOLO-X, METEOR 2)**:
-   - Homogeneous FPU bias folding moves all BatchNorm-folded convolutions onto the 32-lane hardware SFPU (`SiLU` / `ReLU`) and zero-copy passthrough gathers.
-   - Coalesced 2D `(k_tile, row)` `IM2COL -> x_tiled` eliminates FP32 Im2Col materialization, keeping all `21/21` layers of METEOR 2 (`12.27M` params) and `18/18` layers of YOLO-X 100% L1-pinned for **1.46x** E2E speedups.
+   - Homogeneous FPU bias folding + Full-K-Quad `TTI_REPLAY` + hardware `PACR` BF16 direct handoff + Zero-Tile-0 row-local `BLOCK_2D` all-gather push METEOR 2 below `0.5 ms` (**`489.8 us` dev / `496.2 us` E2E = `2,015 Hz`**, **1.69x** E2E over `tt-nn`) and YOLO-X to **`342.7 us` dev / `349.0 us` E2E (`2,866 Hz`, `1.53x` E2E)**, beating `tt-nn` Traced on both device and E2E time.
 3. **BEVFormer (`8h × dh=32`, `seq=128`)**:
    - Homogeneous bias enables horizontal `Q/K/V` fusion and single-consumer `LayerNorm` folding (reducing 52 steps to 32 L1-pinned steps, `PCC = 0.999991`).
    - The remaining `~314 us` device gap vs `tt-nn` comes from two measured factors in the silicon profile: (a) 8-head `dh=32` `run_fpu_flash_attn` (`497 us` across 6 layers) assigns 15 tiles/head -> `bq = 9` rows padded to `nt = 16` (44% SrcB padding), and (b) replicating all 3 `Q/K/V` FP32 outputs (`384 KiB`) through Tile 0 before attention. Direct head-sharded `Q/K/V -> FlashAttention` (avoiding Tile-0 replication) is the natural next optimization in `v1.1`.

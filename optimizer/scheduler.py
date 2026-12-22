@@ -49,6 +49,7 @@ from ir.at_schedule import (
     TileShard,
     TriscDispatch,
 )
+from ir.layout import CollectiveKind, LayoutKind
 from optimizer.dram_mapper import compute_tile_dram_assignment
 from optimizer.l1_planner import (
     align_up,
@@ -56,7 +57,13 @@ from optimizer.l1_planner import (
     build_base_persistent_regions,
     plan_weights_and_handoff,
 )
-from optimizer.placement_dp import StepPlacement, solve_global_placements
+from optimizer.placement_dp import (
+    MULTI_GROUP_XT_MAX_BYTES,
+    StepPlacement,
+    is_native_bf16_out_eligible,
+    is_row_local_allgather_eligible,
+    solve_global_placements,
+)
 from targets.blackhole_p150.cost_model import (
     estimate_flash_attn_layer,
     estimate_fpu_flash_attn_layer,
@@ -995,6 +1002,7 @@ def schedule_graph(
     min_dram_ping_bytes = max(16384, max_slot_bytes)
 
     cur_weight_budget = l1_weight_budget
+    cur_xt_max_bytes = MULTI_GROUP_XT_MAX_BYTES
     for attempt in range(3):
         placements: List[StepPlacement] = solve_global_placements(
             steps=steps,
@@ -1004,6 +1012,7 @@ def schedule_graph(
             spec=spec,
             active_tiles=active_tiles,
             l1_weight_budget_per_tile=cur_weight_budget,
+            xt_max_bytes=cur_xt_max_bytes,
         )
 
         per_step_shards: List[List[Tuple[int, int, int]]] = []
@@ -1080,7 +1089,7 @@ def schedule_graph(
                     ):
                         nxt_nt_g = align_up(nxt_rows_g, 8)
                         xt_out_b = nxt_mg * (n_pad // 16) * nxt_nt_g * 32
-                        if xt_out_b <= 131072:
+                        if xt_out_b <= cur_xt_max_bytes:
                             step_out_to_xtiled[i] = True
                             step_next_mg[i] = nxt_mg
                             min_xt_bytes = max(min_xt_bytes, xt_out_b)
@@ -1092,7 +1101,7 @@ def schedule_graph(
                 if (m_log <= 64 and nxt_sp.m_groups == 1) or (nxt_sp.shared_pack and nxt_rows_g <= 64):
                     nxt_nt_g = align_up(nxt_rows_g, 8)
                     xt_out_b = nxt_mg * (n_pad // 16) * nxt_nt_g * 32
-                    if xt_out_b <= 131072:
+                    if xt_out_b <= cur_xt_max_bytes:
                         step_out_to_xtiled[i] = True
                         step_next_mg[i] = nxt_mg
                         min_xt_bytes = max(min_xt_bytes, xt_out_b)
@@ -1124,6 +1133,7 @@ def schedule_graph(
             if attempt == 2:
                 raise
             cur_weight_budget = 0
+            cur_xt_max_bytes = 131072
             continue
 
         spilled = any(not wa.l1_pinned for wa in weight_allocs)
@@ -1138,6 +1148,19 @@ def schedule_graph(
             continue
         break
     ping_a_reg = next((r for r in weight_regions if r.name == "dram_ping_a"), None)
+
+    # Finalize M2 distributed execution flags against settled out_to_xtiled and L1 pinning.
+    step_consumers_map: Dict[str, List[int]] = defaultdict(list)
+    for idx_c, st_c in enumerate(steps):
+        step_consumers_map[st_c.input_tensor].append(idx_c)
+        if st_c.src1_tensor is not None:
+            step_consumers_map[st_c.src1_tensor].append(idx_c)
+        if st_c.src2_tensor is not None:
+            step_consumers_map[st_c.src2_tensor].append(idx_c)
+        if st_c.residual_tensor is not None:
+            step_consumers_map[st_c.residual_tensor].append(idx_c)
+    graph_outputs_set = set(graph.outputs)
+    l1_pinned_flags = [wa.l1_pinned for wa in weight_allocs]
 
     layers: List[FusedLayerPlan] = []
     noc_transfers: List[NoCTransfer] = []
@@ -1302,69 +1325,171 @@ def schedule_graph(
 
         total_cyc += step_cyc
 
-        # Emit gather/broadcast barriers only for REPLICATED outputs; HEIGHT_SHARDED stays tile-local.
-        if active_tiles > 1 and sp.out_placement != "HEIGHT_SHARDED":
-            out_bytes_l1 = align_up(m_log * n_log * 4, spec.memory.l1_align_bytes)
-            noc_transfers.append(
-                NoCTransfer(
-                    transfer_id=f"s{i}_gather_write",
-                    step_idx=i,
-                    direction="WRITE",
-                    noc_id=spec.noc.write_noc,
-                    src_space="L1",
-                    dst_space="L1",
-                    addr=out_addr,
-                    size_bytes=out_bytes_l1,
-                    guard_kind="WR_ACK",
-                    bounded_wait=True,
-                    used_after=True,
-                )
+        row_local_ag_i = is_row_local_allgather_eligible(
+            step_idx=i,
+            steps=steps,
+            step_dims=step_dims,
+            placements=placements,
+            consumers_of=step_consumers_map,
+            graph_outputs=graph_outputs_set,
+            spec=spec,
+            active_tiles=active_tiles,
+            out_to_xtiled=step_out_to_xtiled[i],
+            next_m_groups=step_next_mg[i],
+            l1_pinned_flags=l1_pinned_flags,
+        )
+        native_bf16_i = (
+            is_native_bf16_out_eligible(
+                st=st,
+                m_logical=m_log,
+                m_groups=sp.m_groups,
+                next_m_groups=step_next_mg[i],
+                out_to_xtiled=step_out_to_xtiled[i],
             )
-            seq_counter += 1
-            b_gather = f"barrier_s{i}_gather"
-            barriers.append(
-                SyncBarrier(
-                    barrier_id=b_gather,
-                    step_idx=i,
-                    seq_id=seq_counter,
-                    participating_tiles=list(all_tiles_list),
-                    depends_on_barriers=[prev_barrier_id] if prev_barrier_id else [],
-                    bounded_wait=True,
-                )
+            and (sp.m_groups == 1 or wa.l1_pinned)
+        )
+        if row_local_ag_i:
+            dist_layout_i = LayoutKind.REPLICATED_ROW.value
+            collective_kind_i = CollectiveKind.ROW_ALLGATHER.value
+        elif sp.out_placement == "HEIGHT_SHARDED":
+            dist_layout_i = LayoutKind.SHARD_H.value
+            collective_kind_i = CollectiveKind.NONE.value
+        else:
+            dist_layout_i = LayoutKind.REPLICATED.value
+            collective_kind_i = (
+                CollectiveKind.TILE0_GATHER_MCAST.value if active_tiles > 1 else CollectiveKind.NONE.value
             )
-            prev_barrier_id = b_gather
 
-            if i + 1 < len(steps):
+        # Emit gather/broadcast barriers only for REPLICATED/REPLICATED_ROW outputs; HEIGHT_SHARDED stays tile-local.
+        if active_tiles > 1 and sp.out_placement != "HEIGHT_SHARDED":
+            if row_local_ag_i:
+                rows_g = (m_log + sp.m_groups - 1) // sp.m_groups
+                nt_g = align_up(rows_g, spec.compute.min_m_group_rows)
+                row_bytes = align_up((n_pad // spec.compute.tile_dim) * nt_g * 32, spec.memory.l1_align_bytes)
                 noc_transfers.append(
                     NoCTransfer(
-                        transfer_id=f"s{i}_bcast_mcast",
+                        transfer_id=f"s{i}_row_gather_write",
                         step_idx=i,
-                        direction="MCAST",
+                        direction="WRITE",
+                        noc_id=spec.noc.write_noc,
+                        src_space="L1",
+                        dst_space="L1",
+                        addr=scratch.compact_bf16_addr,
+                        size_bytes=row_bytes,
+                        guard_kind="WR_ACK",
+                        bounded_wait=True,
+                        used_after=True,
+                    )
+                )
+                seq_counter += 1
+                b_gather = f"barrier_s{i}_row_gather"
+                barriers.append(
+                    SyncBarrier(
+                        barrier_id=b_gather,
+                        step_idx=i,
+                        seq_id=seq_counter,
+                        participating_tiles=list(all_tiles_list),
+                        depends_on_barriers=[prev_barrier_id] if prev_barrier_id else [],
+                        bounded_wait=True,
+                        tile_mask=list(all_tiles_list),
+                    )
+                )
+                prev_barrier_id = b_gather
+
+                if i + 1 < len(steps):
+                    noc_transfers.append(
+                        NoCTransfer(
+                            transfer_id=f"s{i}_row_bcast_mcast",
+                            step_idx=i,
+                            direction="MCAST",
+                            noc_id=spec.noc.write_noc,
+                            src_space="L1",
+                            dst_space="L1",
+                            addr=scratch.x_tiled_addr,
+                            size_bytes=row_bytes,
+                            guard_kind="WR_ACK",
+                            linked_mcast=False,
+                            acked_mcast=True,
+                            bounded_wait=True,
+                            used_after=True,
+                        )
+                    )
+                    seq_counter += 1
+                    b_bcast = f"barrier_s{i}_row_bcast"
+                    barriers.append(
+                        SyncBarrier(
+                            barrier_id=b_bcast,
+                            step_idx=i,
+                            seq_id=seq_counter,
+                            participating_tiles=list(all_tiles_list),
+                            depends_on_barriers=[prev_barrier_id],
+                            bounded_wait=True,
+                            tile_mask=list(all_tiles_list),
+                        )
+                    )
+                    prev_barrier_id = b_bcast
+            else:
+                out_bytes_l1 = align_up(m_log * n_log * 4, spec.memory.l1_align_bytes)
+                noc_transfers.append(
+                    NoCTransfer(
+                        transfer_id=f"s{i}_gather_write",
+                        step_idx=i,
+                        direction="WRITE",
                         noc_id=spec.noc.write_noc,
                         src_space="L1",
                         dst_space="L1",
                         addr=out_addr,
                         size_bytes=out_bytes_l1,
                         guard_kind="WR_ACK",
-                        linked_mcast=False,
-                        acked_mcast=True,
                         bounded_wait=True,
                         used_after=True,
                     )
                 )
                 seq_counter += 1
-                b_bcast = f"barrier_s{i}_bcast"
+                b_gather = f"barrier_s{i}_gather"
                 barriers.append(
                     SyncBarrier(
-                        barrier_id=b_bcast,
+                        barrier_id=b_gather,
                         step_idx=i,
                         seq_id=seq_counter,
                         participating_tiles=list(all_tiles_list),
-                        depends_on_barriers=[prev_barrier_id],
+                        depends_on_barriers=[prev_barrier_id] if prev_barrier_id else [],
                         bounded_wait=True,
                     )
                 )
-                prev_barrier_id = b_bcast
+                prev_barrier_id = b_gather
+
+                if i + 1 < len(steps):
+                    noc_transfers.append(
+                        NoCTransfer(
+                            transfer_id=f"s{i}_bcast_mcast",
+                            step_idx=i,
+                            direction="MCAST",
+                            noc_id=spec.noc.write_noc,
+                            src_space="L1",
+                            dst_space="L1",
+                            addr=out_addr,
+                            size_bytes=out_bytes_l1,
+                            guard_kind="WR_ACK",
+                            linked_mcast=False,
+                            acked_mcast=True,
+                            bounded_wait=True,
+                            used_after=True,
+                        )
+                    )
+                    seq_counter += 1
+                    b_bcast = f"barrier_s{i}_bcast"
+                    barriers.append(
+                        SyncBarrier(
+                            barrier_id=b_bcast,
+                            step_idx=i,
+                            seq_id=seq_counter,
+                            participating_tiles=list(all_tiles_list),
+                            depends_on_barriers=[prev_barrier_id],
+                            bounded_wait=True,
+                        )
+                    )
+                    prev_barrier_id = b_bcast
 
         layers.append(
             FusedLayerPlan(
@@ -1445,11 +1570,17 @@ def schedule_graph(
                 bias_in_k=st.bias_in_k,
                 extra_bias_params=list(st.extra_bias_params),
                 next_bias_in_k=st.next_bias_in_k,
+                native_bf16_out=native_bf16_i,
+                row_local_allgather=row_local_ag_i,
+                dist_layout=dist_layout_i,
+                collective_kind=collective_kind_i,
             )
         )
 
     linear_layers = [lyr for lyr in layers if lyr.op_kind == "LINEAR_FUSED"]
     pinned_layers = sum(1 for lyr in linear_layers if lyr.l1_pinned)
+    native_bf16_pack_layers = sum(1 for lyr in layers if lyr.native_bf16_out)
+    row_local_allgather_layers = sum(1 for lyr in layers if lyr.row_local_allgather)
     max_scratch_end = max((r.end for r in scratch.regions), default=spec.l1_layout_defaults["scratch_base"])
     peak_scratch_used = max_scratch_end - spec.l1_layout_defaults["scratch_base"]
     persistent_used = sum(r.size for r in base_regions + weight_regions)
@@ -1460,6 +1591,8 @@ def schedule_graph(
         "active_tiles": active_tiles,
         "l1_pinned_layers": pinned_layers,
         "l1_pin_ratio": (pinned_layers / len(linear_layers)) if linear_layers else 1.0,
+        "native_bf16_pack_layers": native_bf16_pack_layers,
+        "row_local_allgather_layers": row_local_allgather_layers,
         "predicted_total_cycles": round(total_cyc, 1),
         "predicted_latency_us": round(spec.cycles_to_us(total_cyc), 2),
         "predicted_compute_cycles": round(total_compute_cyc, 1),

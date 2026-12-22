@@ -5,10 +5,14 @@
 //!   at-verify-rs --spec targets/blackhole_p150/spec.json --schedule model.atschedule.json [--graph model.atgraph.json] [--json]
 
 use at_verify_rs::kernel::{
-    self, L1Frame, NocOp, OverlayOp, Region, ShardSpan, StageCap, StaticLoopSpec, TargetSpecCore,
-    TriscStep, CAP_APPEND_SLICE, CAP_NONE, CAP_PING_PONG, CAP_RO, CAP_WO, GUARD_GLOBAL_LANDED,
-    GUARD_GLOBAL_LANDED_NOC0, GUARD_GLOBAL_LANDED_NOC1, GUARD_NONE, GUARD_OUTSTANDING_ID,
-    GUARD_WR_ACK, NOC_DIR_MCAST, NOC_DIR_READ, NOC_DIR_WRITE,
+    self, CollectiveEdge, L1Frame, NocOp, OverlayOp, Region, ShardSpan, SpatialHaloSpec, StageCap,
+    StaticLoopSpec, SubgridBarrier, Summa2DSpec, TargetSpecCore, TileMask, TriscStep, TriscStepV2,
+    AT_MAX_TILES, BH_BFP_K_TILE_MULT, BH_BFP_MAX_SUBSTRIP_K_TILES, BH_DST_HALF_MAX_ROWS,
+    BH_REPLAY_BUF_MAX, BH_SETADCXX_MAX_ROWS, BH_SETADCXX_ROW_MULT, CAP_APPEND_SLICE, CAP_NONE,
+    CAP_PING_PONG, CAP_RO, CAP_WO, COLLECTIVE_CH_CREDIT, COLLECTIVE_CH_NOC0, COLLECTIVE_CH_NOC1,
+    GUARD_GLOBAL_LANDED, GUARD_GLOBAL_LANDED_NOC0, GUARD_GLOBAL_LANDED_NOC1, GUARD_NONE,
+    GUARD_OUTSTANDING_ID, GUARD_WR_ACK, NOC_DIR_MCAST, NOC_DIR_READ, NOC_DIR_WRITE, PACK_FMT_BF16,
+    PACK_FMT_BFP4, PACK_FMT_BFP8, PACK_FMT_FP32,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -126,6 +130,113 @@ struct StaticLoopJson {
     l1_align_bytes: Option<serde_json::Value>,
 }
 
+#[derive(Debug, Deserialize, Clone)]
+struct SubgridBarrierJson {
+    #[serde(default)]
+    barrier_id: String,
+    #[serde(default)]
+    seq_id: serde_json::Value,
+    #[serde(default)]
+    tile_mask: Option<Vec<i64>>,
+    #[serde(default)]
+    mask_lo: Option<serde_json::Value>,
+    #[serde(default)]
+    mask_hi: Option<serde_json::Value>,
+    #[serde(default = "default_true")]
+    bounded_wait: bool,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct CollectiveEdgeJson {
+    src: i64,
+    dst: i64,
+    #[serde(default)]
+    noc_id: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct CollectiveDagJson {
+    num_nodes: i64,
+    #[serde(default)]
+    ranks: Vec<serde_json::Value>,
+    #[serde(default)]
+    edges: Vec<CollectiveEdgeJson>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct TriscStepV2Json {
+    #[serde(default)]
+    step_idx: i64,
+    #[serde(default)]
+    t0_trips: serde_json::Value,
+    #[serde(default)]
+    t1_trips: serde_json::Value,
+    #[serde(default)]
+    t2_trips: serde_json::Value,
+    #[serde(default)]
+    replay_len: serde_json::Value,
+    #[serde(default)]
+    substrip_k_tiles: serde_json::Value,
+    #[serde(default)]
+    nt_rows: serde_json::Value,
+    #[serde(default)]
+    dual_dst: bool,
+    #[serde(default)]
+    dst_rows_half0: serde_json::Value,
+    #[serde(default)]
+    dst_rows_half1: serde_json::Value,
+    #[serde(default)]
+    out_format: serde_json::Value,
+    #[serde(default = "default_true")]
+    single_cb_producer: bool,
+    #[serde(default = "default_true")]
+    bounded_wait: bool,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct Summa2DJson {
+    #[serde(default)]
+    layer_name: String,
+    #[serde(default)]
+    p_rows: serde_json::Value,
+    #[serde(default)]
+    p_cols: serde_json::Value,
+    #[serde(default)]
+    active_tiles: Option<serde_json::Value>,
+    #[serde(default)]
+    m_blocks: serde_json::Value,
+    #[serde(default)]
+    n_blocks: serde_json::Value,
+    #[serde(default)]
+    k_blocks: serde_json::Value,
+    #[serde(default)]
+    a_mcast_noc: serde_json::Value,
+    #[serde(default = "default_one_val")]
+    w_mcast_noc: serde_json::Value,
+    #[serde(default)]
+    l1_buf_bytes: serde_json::Value,
+    #[serde(default)]
+    l1_budget: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct SpatialHaloJson {
+    #[serde(default)]
+    layer_name: String,
+    #[serde(default)]
+    h_in: serde_json::Value,
+    #[serde(default)]
+    grid_rows: serde_json::Value,
+    #[serde(default)]
+    halo_top: serde_json::Value,
+    #[serde(default)]
+    halo_bottom: serde_json::Value,
+    #[serde(default)]
+    row_bytes: serde_json::Value,
+    #[serde(default)]
+    l1_budget: serde_json::Value,
+}
+
 fn default_one_val() -> serde_json::Value {
     serde_json::Value::from(1u64)
 }
@@ -165,6 +276,16 @@ struct ScheduleJson {
     stage_contracts: Vec<StageContractJson>,
     #[serde(default)]
     static_loops: Vec<StaticLoopJson>,
+    #[serde(default)]
+    subgrid_barriers: Vec<SubgridBarrierJson>,
+    #[serde(default)]
+    collective_dag: Option<CollectiveDagJson>,
+    #[serde(default)]
+    trisc_steps_v2: Vec<TriscStepV2Json>,
+    #[serde(default)]
+    summa_2d_plans: Vec<Summa2DJson>,
+    #[serde(default)]
+    spatial_halos: Vec<SpatialHaloJson>,
     #[serde(default)]
     summary: serde_json::Value,
 }
@@ -313,6 +434,8 @@ struct BarrierJson {
     depends_on_barriers: Vec<String>,
     #[serde(default = "default_true")]
     bounded_wait: bool,
+    #[serde(default)]
+    tile_mask: Option<Vec<i64>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -379,6 +502,46 @@ fn cap_code(v: &serde_json::Value) -> u8 {
             "WO" | "CAP_WO" => CAP_WO,
             "APPEND_SLICE" | "CAP_APPEND_SLICE" => CAP_APPEND_SLICE,
             "PING_PONG" | "CAP_PING_PONG" => CAP_PING_PONG,
+            _ => 255,
+        };
+    }
+    255
+}
+
+fn noc_channel_code(v: &serde_json::Value, default_if_null: u8) -> u8 {
+    if v.is_null() {
+        return default_if_null;
+    }
+    if let Some(n) = v.as_i64() {
+        if (0..=254).contains(&n) {
+            return n as u8;
+        }
+        return 255;
+    }
+    if let Some(s) = v.as_str() {
+        return match s.trim().to_ascii_uppercase().as_str() {
+            "0" | "NOC0" | "NOC_0" => COLLECTIVE_CH_NOC0,
+            "1" | "NOC1" | "NOC_1" => COLLECTIVE_CH_NOC1,
+            "2" | "CREDIT" | "SYNC" | "CREDIT_SYNC" => COLLECTIVE_CH_CREDIT,
+            _ => 255,
+        };
+    }
+    255
+}
+
+fn pack_fmt_code(v: &serde_json::Value) -> u8 {
+    if let Some(n) = v.as_i64() {
+        if (0..=254).contains(&n) {
+            return n as u8;
+        }
+        return 255;
+    }
+    if let Some(s) = v.as_str() {
+        return match s.trim().to_ascii_uppercase().as_str() {
+            "FP32" | "FLOAT32" => PACK_FMT_FP32,
+            "BF16" | "BFLOAT16" => PACK_FMT_BF16,
+            "BFP8" | "BFP8_B" => PACK_FMT_BFP8,
+            "BFP4" | "BFP4_B" => PACK_FMT_BFP4,
             _ => 255,
         };
     }
@@ -1153,6 +1316,93 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
             bounded_wait: td.bounded_wait,
         });
     }
+
+    // Optional M2 TriscStepV2 Blackhole microkernel hardware limits (top-level or summary.trisc_steps_v2).
+    let mut raw_triscs_v2: Vec<TriscStepV2Json> = sched.trisc_steps_v2.clone();
+    if let Some(arr) = sched.summary.get("trisc_steps_v2").and_then(|v| v.as_array()) {
+        for item in arr {
+            match serde_json::from_value::<TriscStepV2Json>(item.clone()) {
+                Ok(parsed) => raw_triscs_v2.push(parsed),
+                Err(e) => {
+                    fail!(2, "TRISC_V2_MALFORMED", format!("Malformed summary.trisc_steps_v2 entry: {}", e));
+                }
+            }
+        }
+    }
+    let mut core_triscs_v2: Vec<TriscStepV2> = Vec::with_capacity(raw_triscs_v2.len());
+    for (idx, st) in raw_triscs_v2.iter().enumerate() {
+        let step_lbl = if st.step_idx >= 0 { st.step_idx } else { idx as i64 };
+        let t0_res = parse_json_u64(&st.t0_trips, 0);
+        let t1_res = parse_json_u64(&st.t1_trips, 0);
+        let t2_res = parse_json_u64(&st.t2_trips, 0);
+        let rep_res = parse_json_u64(&st.replay_len, 0);
+        let k_res = parse_json_u64(&st.substrip_k_tiles, 0);
+        let nt_res = parse_json_u64(&st.nt_rows, 0);
+        let h0_res = parse_json_u64(&st.dst_rows_half0, 0);
+        let h1_res = parse_json_u64(&st.dst_rows_half1, 0);
+        let out_fmt = pack_fmt_code(&st.out_format);
+
+        let mut step_bad = false;
+        if t0_res.is_err()
+            || t1_res.is_err()
+            || t2_res.is_err()
+            || rep_res.is_err()
+            || k_res.is_err()
+            || nt_res.is_err()
+            || h0_res.is_err()
+            || h1_res.is_err()
+        {
+            step_bad = true;
+            fail!(2, "TRISC_V2_MALFORMED", format!("TriscStepV2 step {} has negative or out-of-range fields", step_lbl));
+        }
+        let t0 = t0_res.unwrap_or(0);
+        let t1 = t1_res.unwrap_or(0);
+        let t2 = t2_res.unwrap_or(0);
+        let replay_len = rep_res.unwrap_or(0);
+        let substrip_k = k_res.unwrap_or(0);
+        let nt_rows = nt_res.unwrap_or(0);
+        let dst_h0 = h0_res.unwrap_or(0);
+        let dst_h1 = h1_res.unwrap_or(0);
+
+        if core_spec.require_trisc_equal_trips && !(t0 == t1 && t1 == t2) {
+            fail!(2, "TRISC_TRIP_MISMATCH", format!("TriscStepV2 step {} trips differ: T0={}, T1={}, T2={}", step_lbl, t0, t1, t2));
+        }
+        if replay_len > BH_REPLAY_BUF_MAX {
+            fail!(2, "BH_REPLAY_BUF_OVERFLOW", format!("TriscStepV2 step {} replay_len={} exceeds 32-entry TTI_REPLAY buffer", step_lbl, replay_len));
+        }
+        if substrip_k == 0 || substrip_k > BH_BFP_MAX_SUBSTRIP_K_TILES || (substrip_k % BH_BFP_K_TILE_MULT) != 0 {
+            fail!(2, "BH_BFP_65536_DATUM_OVERFLOW", format!("TriscStepV2 step {} substrip_k_tiles={} violates Blackhole 65536-datum BFP limit (1..=256, mult 4)", step_lbl, substrip_k));
+        }
+        if nt_rows == 0 || nt_rows > BH_SETADCXX_MAX_ROWS || (nt_rows % BH_SETADCXX_ROW_MULT) != 0 {
+            fail!(2, "BH_SETADCXX_64ROW_OVERFLOW", format!("TriscStepV2 step {} nt_rows={} violates SETADCXX 64-row limit (1..=64, mult 8)", step_lbl, nt_rows));
+        }
+        if dst_h0 > BH_DST_HALF_MAX_ROWS || dst_h1 > BH_DST_HALF_MAX_ROWS {
+            fail!(2, "BH_DST_DOUBLE_BUF_OVERFLOW", format!("TriscStepV2 step {} DST halves ({}, {}) exceed 256-row half limit", step_lbl, dst_h0, dst_h1));
+        }
+        if !kernel::pack_format_valid(out_fmt) {
+            fail!(2, "BH_UNSUPPORTED_PACK_FMT", format!("TriscStepV2 step {} unsupported PACR out_format {:?}", step_lbl, st.out_format));
+        }
+        if core_spec.require_single_cb_producer && !st.single_cb_producer {
+            fail!(2, "CB_MULTIPLE_PRODUCERS", format!("TriscStepV2 step {} violates single CB producer rule", step_lbl));
+        }
+        if core_spec.require_bounded_waits && !st.bounded_wait {
+            fail!(2, "UNBOUNDED_TRISC_WAIT", format!("TriscStepV2 step {} lacks bounded wait", step_lbl));
+        }
+        core_triscs_v2.push(TriscStepV2 {
+            t0_trips: t0,
+            t1_trips: t1,
+            t2_trips: t2,
+            replay_len: if step_bad { BH_REPLAY_BUF_MAX + 1 } else { replay_len },
+            substrip_k_tiles: substrip_k,
+            nt_rows,
+            dual_dst: st.dual_dst,
+            dst_rows_half0: dst_h0,
+            dst_rows_half1: dst_h1,
+            out_format: out_fmt,
+            single_cb_producer: st.single_cb_producer,
+            bounded_wait: st.bounded_wait,
+        });
+    }
     if violations.len() == l2_v_before {
         passed.push("L2_BLACKHOLE_SILICON_HAZARD_AND_PROTOCOL_SOUNDNESS".to_string());
     }
@@ -1165,12 +1415,30 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
     let mut barrier_map: HashMap<String, i64> = HashMap::new();
     let mut barrier_deps: HashMap<String, Vec<String>> = HashMap::new();
     let mut core_barriers: Vec<u64> = Vec::with_capacity(sched.barriers.len());
+    let mut raw_subgrid_barriers: Vec<SubgridBarrierJson> = Vec::new();
     let mut prev_seq: i64 = 0;
 
     for b in &sched.barriers {
         if barrier_map.contains_key(&b.barrier_id) {
             fail!(3, "DUPLICATE_BARRIER_ID", format!("Duplicate barrier_id {:?}", b.barrier_id));
         }
+        barrier_map.insert(b.barrier_id.clone(), b.seq_id);
+        barrier_deps.insert(b.barrier_id.clone(), b.depends_on_barriers.clone());
+
+        if let Some(ref tm) = b.tile_mask {
+            if !tm.is_empty() {
+                raw_subgrid_barriers.push(SubgridBarrierJson {
+                    barrier_id: b.barrier_id.clone(),
+                    seq_id: serde_json::Value::from(b.seq_id),
+                    tile_mask: Some(tm.clone()),
+                    mask_lo: None,
+                    mask_hi: None,
+                    bounded_wait: b.bounded_wait,
+                });
+                continue;
+            }
+        }
+
         if b.seq_id <= prev_seq {
             fail!(
                 3,
@@ -1179,8 +1447,6 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
             );
         }
         prev_seq = b.seq_id;
-        barrier_map.insert(b.barrier_id.clone(), b.seq_id);
-        barrier_deps.insert(b.barrier_id.clone(), b.depends_on_barriers.clone());
         core_barriers.push(b.seq_id.max(0) as u64);
 
         let part_set: HashSet<i64> = b.participating_tiles.iter().copied().collect();
@@ -1219,6 +1485,201 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
             fail!(3, "BARRIER_GRAPH_CYCLE", format!("Cycle detected in barrier dependency graph at {:?}", bid));
         }
     }
+
+    // Optional M2 Subgrid Barriers over 128-bit TileMask (top-level, summary.subgrid_barriers, or BarrierJson.tile_mask).
+    raw_subgrid_barriers.extend(sched.subgrid_barriers.iter().cloned());
+    if let Some(arr) = sched.summary.get("subgrid_barriers").and_then(|v| v.as_array()) {
+        for item in arr {
+            match serde_json::from_value::<SubgridBarrierJson>(item.clone()) {
+                Ok(parsed) => raw_subgrid_barriers.push(parsed),
+                Err(e) => {
+                    fail!(3, "SUBGRID_BARRIER_MALFORMED", format!("Malformed summary.subgrid_barriers entry: {}", e));
+                }
+            }
+        }
+    }
+    let active_tiles_u64 = sched.active_tiles.max(0) as u64;
+    let active_mask = TileMask::from_active_tiles(active_tiles_u64);
+    let mut core_subgrid_barriers: Vec<SubgridBarrier> = Vec::with_capacity(raw_subgrid_barriers.len());
+    let mut subgrid_labels: Vec<String> = Vec::with_capacity(raw_subgrid_barriers.len());
+    for (idx, sb) in raw_subgrid_barriers.iter().enumerate() {
+        let label = if sb.barrier_id.is_empty() {
+            format!("subgrid_{}", idx)
+        } else {
+            sb.barrier_id.clone()
+        };
+        let mut entry_bad = false;
+        let seq = match parse_json_u64(&sb.seq_id, 0) {
+            Ok(v) if v >= 1 => v,
+            _ => {
+                entry_bad = true;
+                fail!(3, "SUBGRID_BARRIER_NONPOSITIVE_SEQ", format!("SubgridBarrier {} has non-positive or invalid seq_id={}", label, sb.seq_id));
+                0
+            }
+        };
+        let mut mask = TileMask::empty();
+        if let Some(ref tiles) = sb.tile_mask {
+            let mut oob = false;
+            for &t in tiles {
+                if t < 0 || (t as u64) >= AT_MAX_TILES || t >= sched.active_tiles {
+                    oob = true;
+                } else {
+                    mask = mask.union(TileMask::from_tile(t as u64));
+                }
+            }
+            if oob {
+                entry_bad = true;
+                fail!(3, "SUBGRID_BARRIER_OOB_TILE", format!("SubgridBarrier {} references tile outside active grid 0..{}", label, sched.active_tiles));
+            } else if !mask.is_non_empty() {
+                entry_bad = true;
+                fail!(3, "SUBGRID_BARRIER_EMPTY_MASK", format!("SubgridBarrier {} has empty tile_mask", label));
+            }
+        } else if sb.mask_lo.is_some() || sb.mask_hi.is_some() {
+            let lo_res = sb.mask_lo.as_ref().map_or(Ok(0), |v| parse_json_u64(v, 0));
+            let hi_res = sb.mask_hi.as_ref().map_or(Ok(0), |v| parse_json_u64(v, 0));
+            match (lo_res, hi_res) {
+                (Ok(lo), Ok(hi)) => {
+                    mask = TileMask { lo, hi };
+                    if !mask.is_non_empty() {
+                        entry_bad = true;
+                        fail!(3, "SUBGRID_BARRIER_EMPTY_MASK", format!("SubgridBarrier {} has empty 128-bit TileMask", label));
+                    } else if !mask.is_subset_of(active_mask) {
+                        entry_bad = true;
+                        fail!(3, "SUBGRID_BARRIER_OOB_TILE", format!("SubgridBarrier {} mask exceeds active grid 0..{}", label, sched.active_tiles));
+                    }
+                }
+                _ => {
+                    entry_bad = true;
+                    fail!(3, "SUBGRID_BARRIER_MALFORMED", format!("SubgridBarrier {} has invalid mask_lo/mask_hi", label));
+                }
+            }
+        } else {
+            entry_bad = true;
+            fail!(3, "SUBGRID_BARRIER_EMPTY_MASK", format!("SubgridBarrier {} missing tile_mask and mask_lo/mask_hi", label));
+        }
+        if core_spec.require_bounded_waits && !sb.bounded_wait {
+            entry_bad = true;
+            fail!(3, "SUBGRID_BARRIER_UNBOUNDED_WAIT", format!("SubgridBarrier {} lacks bounded wait", label));
+        }
+        core_subgrid_barriers.push(SubgridBarrier {
+            seq_id: if entry_bad { 0 } else { seq },
+            mask,
+            bounded_wait: sb.bounded_wait,
+        });
+        subgrid_labels.push(label);
+    }
+    for i in 0..core_subgrid_barriers.len() {
+        let a = &core_subgrid_barriers[i];
+        if a.seq_id == 0 {
+            continue;
+        }
+        for j in (i + 1)..core_subgrid_barriers.len() {
+            let b = &core_subgrid_barriers[j];
+            if b.seq_id == 0 {
+                continue;
+            }
+            if a.mask.intersects(b.mask) && a.seq_id >= b.seq_id {
+                fail!(
+                    3,
+                    "SUBGRID_BARRIER_SEQ_NON_MONOTONIC",
+                    format!(
+                        "Overlapping subgrid barriers {} (seq {}) and {} (seq {}) violate per-tile monotonicity",
+                        subgrid_labels[i], a.seq_id, subgrid_labels[j], b.seq_id
+                    ),
+                );
+            }
+        }
+    }
+
+    // Optional M2 O(|E|) Topological-Rank Collective Deadlock-Freedom Certificate (top-level or summary.collective_dag).
+    let mut core_dag_num_nodes: u32 = 0;
+    let mut core_dag_ranks: Vec<u64> = Vec::new();
+    let mut core_dag_edges: Vec<CollectiveEdge> = Vec::new();
+    let explicit_dag: Option<CollectiveDagJson> = if let Some(ref d) = sched.collective_dag {
+        Some(d.clone())
+    } else if let Some(dv) = sched.summary.get("collective_dag") {
+        if dv.is_null() {
+            None
+        } else {
+            match serde_json::from_value::<CollectiveDagJson>(dv.clone()) {
+                Ok(parsed) => Some(parsed),
+                Err(e) => {
+                    fail!(3, "COLLECTIVE_DAG_MALFORMED", format!("Malformed summary.collective_dag: {}", e));
+                    core_dag_num_nodes = 1;
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(dag) = explicit_dag {
+        if dag.num_nodes < 0 || dag.num_nodes > (u32::MAX as i64) {
+            fail!(3, "COLLECTIVE_DAG_MALFORMED", format!("Collective DAG has invalid num_nodes={}", dag.num_nodes));
+            core_dag_num_nodes = 1;
+        } else {
+            let n = dag.num_nodes as u32;
+            core_dag_num_nodes = n;
+            let mut ranks_ok = true;
+            for (ridx, rv) in dag.ranks.iter().enumerate() {
+                if rv.is_null() {
+                    ranks_ok = false;
+                    fail!(3, "COLLECTIVE_DAG_MALFORMED", format!("Collective DAG rank[{}] is null", ridx));
+                } else {
+                    match parse_json_u64(rv, 0) {
+                        Ok(r) => core_dag_ranks.push(r),
+                        Err(e) => {
+                            ranks_ok = false;
+                            fail!(3, "COLLECTIVE_DAG_MALFORMED", format!("Collective DAG rank[{}] invalid: {}", ridx, e));
+                        }
+                    }
+                }
+            }
+            if dag.ranks.len() != (n as usize) {
+                fail!(
+                    3,
+                    "COLLECTIVE_DAG_RANK_LEN_MISMATCH",
+                    format!("Collective DAG ranks.len()={} != num_nodes={}", dag.ranks.len(), n),
+                );
+            }
+            for (eidx, e) in dag.edges.iter().enumerate() {
+                let noc = noc_channel_code(&e.noc_id, 0);
+                let nodes_ok = e.src >= 0 && e.src < dag.num_nodes && e.dst >= 0 && e.dst < dag.num_nodes;
+                if !nodes_ok {
+                    fail!(
+                        3,
+                        "COLLECTIVE_DAG_NODE_OOB",
+                        format!("Collective DAG edge {} ({} -> {}) out of bounds for num_nodes={}", eidx, e.src, e.dst, n),
+                    );
+                }
+                if noc > COLLECTIVE_CH_CREDIT {
+                    fail!(
+                        3,
+                        "COLLECTIVE_DAG_INVALID_CHANNEL",
+                        format!("Collective DAG edge {} has invalid channel {:?}", eidx, e.noc_id),
+                    );
+                }
+                if nodes_ok && ranks_ok && core_dag_ranks.len() == (n as usize) {
+                    if core_dag_ranks[e.src as usize] >= core_dag_ranks[e.dst as usize] {
+                        fail!(
+                            3,
+                            "COLLECTIVE_DAG_RANK_NOT_INCREASING",
+                            format!(
+                                "Collective DAG edge {} ({} -> {} ch={}) violates strict rank increase: rank[{}]={} >= rank[{}]={}",
+                                eidx, e.src, e.dst, noc, e.src, core_dag_ranks[e.src as usize], e.dst, core_dag_ranks[e.dst as usize]
+                            ),
+                        );
+                    }
+                }
+                core_dag_edges.push(CollectiveEdge {
+                    src: if nodes_ok { e.src as u32 } else { n },
+                    dst: if nodes_ok { e.dst as u32 } else { n },
+                    noc_id: noc,
+                });
+            }
+        }
+    }
+
     if violations.len() == l3_v_before {
         passed.push("L3_KAHN_CROSS_TILE_DEADLOCK_FREEDOM".to_string());
     }
@@ -1379,27 +1840,239 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
             fail!(4, "GRAPH_IO_MISMATCH", "Schedule input/output tensor names diverge from ATGraph".to_string());
         }
     }
+
+    // Optional M2 SUMMA 2D exact grid partition & Dual-NoC isolation (top-level or summary.summa_2d_plans).
+    let mut raw_summa: Vec<Summa2DJson> = sched.summa_2d_plans.clone();
+    if let Some(arr) = sched.summary.get("summa_2d_plans").and_then(|v| v.as_array()) {
+        for item in arr {
+            match serde_json::from_value::<Summa2DJson>(item.clone()) {
+                Ok(parsed) => raw_summa.push(parsed),
+                Err(e) => {
+                    fail!(4, "SUMMA_2D_MALFORMED", format!("Malformed summary.summa_2d_plans entry: {}", e));
+                }
+            }
+        }
+    }
+    let mut core_summa_plans: Vec<Summa2DSpec> = Vec::with_capacity(raw_summa.len());
+    for (idx, sp) in raw_summa.iter().enumerate() {
+        let label = if sp.layer_name.is_empty() {
+            format!("summa_{}", idx)
+        } else {
+            sp.layer_name.clone()
+        };
+        let pr_res = parse_json_u64(&sp.p_rows, 0);
+        let pc_res = parse_json_u64(&sp.p_cols, 0);
+        let act_res = match &sp.active_tiles {
+            Some(v) => parse_json_u64(v, active_tiles_u64),
+            None => Ok(active_tiles_u64),
+        };
+        let mb_res = parse_json_u64(&sp.m_blocks, 0);
+        let nb_res = parse_json_u64(&sp.n_blocks, 0);
+        let kb_res = parse_json_u64(&sp.k_blocks, 0);
+        let buf_res = parse_json_u64(&sp.l1_buf_bytes, 0);
+        let bud_res = parse_json_u64(&sp.l1_budget, 0);
+        let a_noc = noc_channel_code(&sp.a_mcast_noc, 0);
+        let w_noc = noc_channel_code(&sp.w_mcast_noc, 1);
+
+        let mut plan_bad = false;
+        if pr_res.is_err()
+            || pc_res.is_err()
+            || act_res.is_err()
+            || mb_res.is_err()
+            || nb_res.is_err()
+            || kb_res.is_err()
+            || buf_res.is_err()
+            || bud_res.is_err()
+        {
+            plan_bad = true;
+            fail!(4, "SUMMA_2D_MALFORMED", format!("SUMMA 2D plan {} has negative or out-of-range fields", label));
+        }
+        let p_rows = pr_res.unwrap_or(0);
+        let p_cols = pc_res.unwrap_or(0);
+        let plan_active = act_res.unwrap_or(0);
+        let m_blocks = mb_res.unwrap_or(0);
+        let n_blocks = nb_res.unwrap_or(0);
+        let k_blocks = kb_res.unwrap_or(0);
+        let l1_buf = buf_res.unwrap_or(0);
+        let l1_budget = bud_res.unwrap_or(0);
+
+        if p_rows == 0 || p_cols == 0 || m_blocks == 0 || n_blocks == 0 || k_blocks == 0 {
+            fail!(
+                4,
+                "SUMMA_2D_INVALID_DIMS",
+                format!("SUMMA 2D plan {} requires positive p_rows/p_cols/m_blocks/n_blocks/k_blocks", label),
+            );
+        }
+        let grid_overflow = p_rows
+            .checked_mul(p_cols)
+            .map_or(true, |g| g > plan_active)
+            || plan_active > active_tiles_u64;
+        if grid_overflow {
+            plan_bad = true;
+            fail!(
+                4,
+                "SUMMA_2D_GRID_OVERFLOW",
+                format!(
+                    "SUMMA 2D plan {} grid {}x{} exceeds active_tiles={} (schedule active_tiles={})",
+                    label, p_rows, p_cols, plan_active, active_tiles_u64
+                ),
+            );
+        }
+        if a_noc != COLLECTIVE_CH_NOC0 || w_noc != COLLECTIVE_CH_NOC1 {
+            fail!(
+                4,
+                "BH_SUMMA_NOC_CONFLICT",
+                format!("SUMMA 2D plan {} requires Dual-NoC isolation a_mcast_noc=0 and w_mcast_noc=1 (got a={}, w={})", label, a_noc, w_noc),
+            );
+        }
+        if l1_buf > l1_budget {
+            fail!(
+                4,
+                "SUMMA_2D_L1_OVERFLOW",
+                format!("SUMMA 2D plan {} double-buffered L1 {} B > budget {} B", label, l1_buf, l1_budget),
+            );
+        }
+        core_summa_plans.push(Summa2DSpec {
+            p_rows: if plan_bad { 0 } else { p_rows },
+            p_cols,
+            active_tiles: plan_active,
+            m_blocks,
+            n_blocks,
+            k_blocks,
+            a_mcast_noc: a_noc,
+            w_mcast_noc: w_noc,
+            l1_buf_bytes: l1_buf,
+            l1_budget,
+        });
+    }
+
+    // Optional M2 Spatial Halo 2D 1-hop partition & L1 budget (top-level or summary.spatial_halos).
+    let mut raw_halos: Vec<SpatialHaloJson> = sched.spatial_halos.clone();
+    if let Some(arr) = sched.summary.get("spatial_halos").and_then(|v| v.as_array()) {
+        for item in arr {
+            match serde_json::from_value::<SpatialHaloJson>(item.clone()) {
+                Ok(parsed) => raw_halos.push(parsed),
+                Err(e) => {
+                    fail!(4, "SPATIAL_HALO_MALFORMED", format!("Malformed summary.spatial_halos entry: {}", e));
+                }
+            }
+        }
+    }
+    let mut core_spatial_halos: Vec<SpatialHaloSpec> = Vec::with_capacity(raw_halos.len());
+    for (idx, h) in raw_halos.iter().enumerate() {
+        let label = if h.layer_name.is_empty() {
+            format!("halo_{}", idx)
+        } else {
+            h.layer_name.clone()
+        };
+        let hin_res = parse_json_u64(&h.h_in, 0);
+        let gr_res = parse_json_u64(&h.grid_rows, 0);
+        let ht_res = parse_json_u64(&h.halo_top, 0);
+        let hb_res = parse_json_u64(&h.halo_bottom, 0);
+        let rb_res = parse_json_u64(&h.row_bytes, 0);
+        let bud_res = parse_json_u64(&h.l1_budget, 0);
+
+        let mut halo_bad = false;
+        if hin_res.is_err()
+            || gr_res.is_err()
+            || ht_res.is_err()
+            || hb_res.is_err()
+            || rb_res.is_err()
+            || bud_res.is_err()
+        {
+            halo_bad = true;
+            fail!(4, "SPATIAL_HALO_MALFORMED", format!("SpatialHalo {} has negative or out-of-range fields", label));
+        }
+        let h_in = hin_res.unwrap_or(0);
+        let grid_rows = gr_res.unwrap_or(0);
+        let halo_top = ht_res.unwrap_or(0);
+        let halo_bottom = hb_res.unwrap_or(0);
+        let row_bytes = rb_res.unwrap_or(0);
+        let l1_budget = bud_res.unwrap_or(0);
+
+        if grid_rows == 0 || h_in < grid_rows {
+            fail!(
+                4,
+                "SPATIAL_HALO_INVALID_GRID",
+                format!("SpatialHalo {} requires grid_rows >= 1 and h_in ({}) >= grid_rows ({})", label, h_in, grid_rows),
+            );
+        }
+        if row_bytes == 0 || (row_bytes % 16) != 0 {
+            fail!(
+                4,
+                "SPATIAL_HALO_ROW_UNALIGNED",
+                format!("SpatialHalo {} row_bytes={} must be positive and 16-byte aligned", label, row_bytes),
+            );
+        }
+        if grid_rows >= 1 && h_in >= grid_rows {
+            let min_local = h_in / grid_rows;
+            let rem = h_in % grid_rows;
+            let max_local_opt = if rem == 0 {
+                Some(min_local)
+            } else {
+                min_local.checked_add(1)
+            };
+            if halo_top > min_local || halo_bottom > min_local {
+                fail!(
+                    4,
+                    "SPATIAL_HALO_EXCEEDS_NEIGHBOR",
+                    format!(
+                        "SpatialHalo {} halo ({}, {}) exceeds 1-hop min_local_rows={} (h_in={}, grid_rows={})",
+                        label, halo_top, halo_bottom, min_local, h_in, grid_rows
+                    ),
+                );
+            }
+            let l1_ovf = max_local_opt
+                .and_then(|ml| ml.checked_add(halo_top))
+                .and_then(|v| v.checked_add(halo_bottom))
+                .and_then(|rows| rows.checked_mul(row_bytes))
+                .map_or(true, |bytes| bytes > l1_budget);
+            if l1_ovf {
+                fail!(
+                    4,
+                    "SPATIAL_HALO_L1_OVERFLOW",
+                    format!("SpatialHalo {} padded strip exceeds l1_budget={} B", label, l1_budget),
+                );
+            }
+        }
+        core_spatial_halos.push(SpatialHaloSpec {
+            h_in,
+            grid_rows: if halo_bad { 0 } else { grid_rows },
+            halo_top,
+            halo_bottom,
+            row_bytes,
+            l1_budget,
+        });
+    }
+
     if violations.len() == l4_v_before {
         passed.push("L4_TENSOR_SEMANTIC_EQUIVALENCE".to_string());
     }
 
-    // Double-check against the Kani+Verus-proved v0.2 core decision kernel.
+    // Double-check against the Kani+Verus-proved v0.3 core decision kernel.
     let core_shard_refs: Vec<(u64, &[ShardSpan])> = core_shard_plans_owned
         .iter()
         .map(|(exp, vec)| (*exp, vec.as_slice()))
         .collect();
-    let core_ok = kernel::verify_core_schedule_v2(
+    let core_ok = kernel::verify_core_schedule_v3(
         &core_spec,
         &core_frame,
         sched.batch_size.max(0) as u64,
-        sched.active_tiles.max(0) as u64,
+        active_tiles_u64,
         &core_regions,
         &core_stage_caps,
         &core_static_loops,
         &core_nocs,
         &core_triscs,
+        &core_triscs_v2,
         &core_overlays,
         &core_barriers,
+        &core_subgrid_barriers,
+        core_dag_num_nodes,
+        &core_dag_ranks,
+        &core_dag_edges,
+        &core_summa_plans,
+        &core_spatial_halos,
         &core_shard_refs,
     );
     if !core_ok && violations.is_empty() {

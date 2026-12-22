@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Resident TRISC0 (Unpack) / TRISC1 (Math) / TRISC2 (Pack) Tensix FPU engine for tt-auturbo.
 // Compiled with -DTT_TRISC_INDEX=0,1,2; resident at [0x16E000, 0x17C000).
-// Executes exact Blackhole 16-row strip MVMUL (BF16/BFP8/BFP4, LoFi..HiFi4, FP32 output).
+// Executes exact Blackhole 16-row strip MVMUL (BF16/BFP8/BFP4, LoFi..HiFi4, FP32/BF16 output).
 
 #include <stddef.h>
 #include <stdint.h>
@@ -120,8 +120,8 @@ static inline AuturboStripDesc load_strip_desc() {
     wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1);
 }
 
-static inline void strip_unpack_one(uint32_t x_addr, uint32_t w_l1, uint32_t k_tiles,
-                                    uint32_t x_tile_bytes, uint32_t w_fmt) {
+[[gnu::noinline, gnu::optimize("O2")]] static void strip_unpack_one(uint32_t x_addr, uint32_t w_l1, uint32_t k_tiles,
+                                                                     uint32_t x_tile_bytes, uint32_t w_fmt) {
     const uint32_t w_face_bytes = (w_fmt == AT_FMT_BF16) ? 512u : ((w_fmt == AT_FMT_BFP8) ? 272u : 144u);
     for (uint32_t kb = 0u; kb < k_tiles; kb += 256u) {
         const uint32_t kc = (k_tiles - kb < 256u) ? (k_tiles - kb) : 256u;
@@ -146,9 +146,10 @@ static inline void strip_unpack_one(uint32_t x_addr, uint32_t w_l1, uint32_t k_t
             for (uint32_t lk = 0u; lk < k_end; lk += 4u) {
                 tensix_instruction(TT_OP_SETADC(1u, 0u, 2u, (k0 + lk) >> 2));
                 TTI_UNPACR(0u, 0u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
-                for (uint32_t j = 0u; j < 4u; ++j) {
-                    TTI_UNPACR(1u, 4u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
-                }
+                TTI_UNPACR(1u, 4u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
+                TTI_UNPACR(1u, 4u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
+                TTI_UNPACR(1u, 4u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
+                TTI_UNPACR(1u, 4u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
             }
         }
     }
@@ -176,8 +177,18 @@ static void run_strip_trisc0(const AuturboStripDesc &sd) {
 
 #elif TT_TRISC_INDEX == 1
 
-static inline void strip_math_k_loop(uint32_t g8, uint32_t d_last, uint32_t k_tiles, uint32_t phases) {
-    for (uint32_t q = 0u; q < (k_tiles >> 2); ++q) {
+[[gnu::noinline, gnu::optimize("O2")]] static void strip_math_k_loop(uint32_t g8, uint32_t d_last, uint32_t k_tiles,
+                                                                      uint32_t phases, bool use_quad_replay,
+                                                                      uint32_t quad_insns) {
+    const uint32_t nq = k_tiles >> 2;
+    if (use_quad_replay) {
+        const uint32_t replay_word = TT_OP_REPLAY(0u, quad_insns, 0u, 0u);
+        for (uint32_t q = 0u; q < nq; ++q) {
+            tensix_instruction(replay_word);
+        }
+        return;
+    }
+    for (uint32_t q = 0u; q < nq; ++q) {
         for (uint32_t j = 0u; j < 4u; ++j) {
             for (uint32_t ph = 0u; ph + 1u < phases; ++ph) {
                 if (g8 > 1u) {
@@ -198,11 +209,28 @@ static void run_strip_trisc1(const AuturboStripDesc &sd) {
     const uint32_t g8 = (sd.nt + 7u) >> 3;
     const uint32_t d_last = (g8 - 1u) * 8u;
     const uint32_t b4 = g8 << 1;
+    const uint32_t quad_insns = 4u * sd.phases * g8;
+    const bool use_quad_replay = (quad_insns > 0u && quad_insns <= 32u);
     const bool is_gu = (sd.sfpu_act == AT_ACT_SWIGLU_GU || sd.sfpu_act == AT_ACT_GEGLU_GU ||
                         sd.sfpu_act >= AT_ACT_CUSTOM_DUAL_BASE);
     TTI_SETC16(1u, 0u);
     TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 15u);
-    if (g8 > 1u) {
+    if (use_quad_replay) {
+        tensix_instruction(TT_OP_REPLAY(0u, quad_insns, 0u, 1u));
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            for (uint32_t ph = 0u; ph + 1u < sd.phases; ++ph) {
+                for (uint32_t i = 0u; i + 1u < g8; ++i) {
+                    tensix_instruction(TT_OP_MVMUL(0u, 0u, 3u, i * 8u));
+                }
+                tensix_instruction(TT_OP_MVMUL(0u, 0u, 4u, d_last));
+            }
+            for (uint32_t i = 0u; i + 1u < g8; ++i) {
+                tensix_instruction(TT_OP_MVMUL(0u, 0u, 3u, i * 8u));
+            }
+            const bool last_j = (j == 3u);
+            tensix_instruction(TT_OP_MVMUL(last_j ? 3u : 2u, 0u, last_j ? 7u : 6u, d_last));
+        }
+    } else if (g8 > 1u) {
         const uint32_t cnt = g8 - 1u;
         tensix_instruction(TT_OP_REPLAY(0u, cnt, 0u, 1u));
         for (uint32_t i = 0u; i < cnt; ++i) {
@@ -226,7 +254,7 @@ static void run_strip_trisc1(const AuturboStripDesc &sd) {
         for (uint32_t s = 0u; s < sd.n_strips; ++s) {
             diag().bc[1] = s;
             tensix_instruction(TT_OP_SETC16(1u, s * stride_rows));
-            strip_math_k_loop(g8, d_last, sd.k_tiles, sd.phases);
+            strip_math_k_loop(g8, d_last, sd.k_tiles, sd.phases, use_quad_replay, quad_insns);
         }
 
         TTI_STALLWAIT(STALL_SFPU, WAIT_FPU);
@@ -260,12 +288,12 @@ static void run_strip_trisc1(const AuturboStripDesc &sd) {
             // Gate strip -> DST half 0 (rows 0..nt-1)
             tensix_instruction(TT_OP_SETC16(1u, 0u));
             tensix_instruction(TT_OP_ZEROACC(2u, 0u, 0u, 0u, 0u));
-            strip_math_k_loop(g8, d_last, sd.k_tiles, sd.phases);
+            strip_math_k_loop(g8, d_last, sd.k_tiles, sd.phases, use_quad_replay, quad_insns);
 
             // Up strip -> DST half 1 (rows 256..256+nt-1)
             tensix_instruction(TT_OP_SETC16(1u, 256u));
             tensix_instruction(TT_OP_ZEROACC(2u, 0u, 0u, 0u, 1u));
-            strip_math_k_loop(g8, d_last, sd.k_tiles, sd.phases);
+            strip_math_k_loop(g8, d_last, sd.k_tiles, sd.phases, use_quad_replay, quad_insns);
 
             // Hardware 32-lane SFPU: DST[0..nt-1] = act(DST[0..nt-1]) * DST[256..256+nt-1]
             TTI_STALLWAIT(STALL_SFPU, WAIT_FPU);
@@ -299,7 +327,7 @@ static void run_strip_trisc1(const AuturboStripDesc &sd) {
         tensix_instruction(TT_OP_SEMGET(AT_SEM_EMPTY));
         tensix_instruction(TT_OP_SETC16(1u, d_off));
         tensix_instruction(TT_OP_ZEROACC(2u, 0u, 0u, 0u, half));
-        strip_math_k_loop(g8, d_last, sd.k_tiles, sd.phases);
+        strip_math_k_loop(g8, d_last, sd.k_tiles, sd.phases, use_quad_replay, quad_insns);
         if (sd.sfpu_act != AT_ACT_NONE || sd.sfpu_scale_bits != 0u) {
             TTI_STALLWAIT(STALL_SFPU, WAIT_FPU);
             TTI_SETC16(1u, 0u);
@@ -332,7 +360,8 @@ static void run_strip_trisc1(const AuturboStripDesc &sd) {
 static void run_strip_trisc2(const AuturboStripDesc &sd) {
     const uint32_t g8 = (sd.nt + 7u) >> 3;
     const uint32_t b4 = g8 << 1;
-    const uint32_t strip_out_b = g8 * 512u; // FP32 output: g8 * 8 rows * 16 cols * 4 B
+    const bool out_bf16 = (sd.out_format == AT_FMT_BF16);
+    const uint32_t strip_out_b = out_bf16 ? (g8 * 256u) : (g8 * 512u);
 
     TTI_SETC16(37u, 0u);
     TTI_SETC16(38u, 0x0004u);

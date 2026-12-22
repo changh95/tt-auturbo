@@ -10,10 +10,13 @@ before AT-Emit generates firmware:
   Level 2: Blackhole silicon hazard & Dual-NoC protocol soundness (NoC 0 DRAM READ /
            NoC 1 DRAM WRITE separation, per-NoC Design (A) GLOBAL_LANDED_NOC0/1 read
            barriers, SYS-1419 tail-safe 16 KiB bulk chunking, overlay RISCV_IC_INVALIDATE,
-           single CB producer, equal TRISC0/1/2 trips, bounded waits, no unacked linked MCAST)
+           single CB producer, equal TRISC0/1/2 trips, bounded waits, no unacked linked MCAST,
+           and TriscStepV2 HW limits: TTI_REPLAY<=32, 65536-datum BFP, SETADCXX<=64, DST halves, PACR fmt)
   Level 3: Cross-tile deadlock freedom (Kahn monotonic barrier DAG acyclicity + full
-           tile participation + O(1) StaticLoop barrier monotonicity)
+           tile participation + 128-bit TileMask subgrid barriers + O(|E|) topological-rank
+           collective DAG acyclicity + O(1) StaticLoop barrier monotonicity)
   Level 4: Logical tensor semantic equivalence (tile padding, disjoint/complete sharding,
+           SUMMA 2D exact grid + Dual-NoC A/W isolation, Spatial Halo 2D 1-hop bounds,
            fused op coverage against ATGraph)
 """
 
@@ -31,6 +34,24 @@ CAP_RO = 1
 CAP_WO = 2
 CAP_APPEND_SLICE = 3
 CAP_PING_PONG = 4
+
+AT_MAX_TILES = 128
+
+COLLECTIVE_CH_NOC0 = 0
+COLLECTIVE_CH_NOC1 = 1
+COLLECTIVE_CH_CREDIT = 2
+
+BH_REPLAY_BUF_MAX = 32
+BH_BFP_MAX_SUBSTRIP_K_TILES = 256
+BH_BFP_K_TILE_MULT = 4
+BH_SETADCXX_MAX_ROWS = 64
+BH_SETADCXX_ROW_MULT = 8
+BH_DST_HALF_MAX_ROWS = 256
+
+PACK_FMT_FP32 = 0
+PACK_FMT_BF16 = 5
+PACK_FMT_BFP8 = 6
+PACK_FMT_BFP4 = 7
 
 _U32_MAX = (1 << 32) - 1
 _U64_MAX = (1 << 64) - 1
@@ -72,6 +93,129 @@ class StaticLoopSpec:
     barrier_seq_delta: int
     ping_pong: bool
     l1_align_bytes: int
+
+
+@dataclass(frozen=True)
+class TileMask:
+    """128-bit active tile bitmask representing tiles 0..127 (AT_MAX_TILES=128)."""
+
+    lo: int
+    hi: int
+
+    @classmethod
+    def empty(cls) -> "TileMask":
+        """Return the empty 128-bit tile mask."""
+        return cls(0, 0)
+
+    @classmethod
+    def from_tile(cls, tile_idx: int) -> "TileMask":
+        """Return a mask with a single tile bit set (0..127)."""
+        if 0 <= tile_idx < 64:
+            return cls(1 << tile_idx, 0)
+        if 64 <= tile_idx < AT_MAX_TILES:
+            return cls(0, 1 << (tile_idx - 64))
+        return cls(0, 0)
+
+    @classmethod
+    def from_active_tiles(cls, n: int) -> "TileMask":
+        """Return a mask with the lowest ``n`` tile bits set (clamped to 0..128)."""
+        if n <= 0:
+            return cls(0, 0)
+        if n < 64:
+            return cls((1 << n) - 1, 0)
+        if n == 64:
+            return cls(_U64_MAX, 0)
+        if n < AT_MAX_TILES:
+            return cls(_U64_MAX, (1 << (n - 64)) - 1)
+        return cls(_U64_MAX, _U64_MAX)
+
+    def is_non_empty(self) -> bool:
+        """Return True iff at least one tile bit is set."""
+        return (self.lo | self.hi) != 0
+
+    def is_subset_of(self, other: "TileMask") -> bool:
+        """Return True iff every tile bit in ``self`` is also set in ``other``."""
+        return (self.lo & (~other.lo & _U64_MAX)) == 0 and (self.hi & (~other.hi & _U64_MAX)) == 0
+
+    def intersects(self, other: "TileMask") -> bool:
+        """Return True iff ``self`` and ``other`` share at least one tile bit."""
+        return ((self.lo & other.lo) | (self.hi & other.hi)) != 0
+
+    def contains_tile(self, tile_idx: int) -> bool:
+        """Return True iff ``tile_idx`` is set in this mask."""
+        if 0 <= tile_idx < 64:
+            return ((self.lo >> tile_idx) & 1) != 0
+        if 64 <= tile_idx < AT_MAX_TILES:
+            return ((self.hi >> (tile_idx - 64)) & 1) != 0
+        return False
+
+    def union(self, other: "TileMask") -> "TileMask":
+        """Return bitwise union of two 128-bit tile masks."""
+        return TileMask((self.lo | other.lo) & _U64_MAX, (self.hi | other.hi) & _U64_MAX)
+
+
+@dataclass(frozen=True)
+class SubgridBarrier:
+    """Partial / subgrid synchronization barrier scoped to a 128-bit TileMask."""
+
+    seq_id: int
+    mask: TileMask
+    bounded_wait: bool = True
+
+
+@dataclass(frozen=True)
+class CollectiveEdge:
+    """Directed collective dependency edge across NoC0 (0), NoC1 (1), or Credit/Sync (2)."""
+
+    src: int
+    dst: int
+    noc_id: int = 0
+
+
+@dataclass(frozen=True)
+class TriscStepV2:
+    """Blackhole v0.3 (M2) TRISC microkernel hardware-limit step descriptor."""
+
+    t0_trips: int
+    t1_trips: int
+    t2_trips: int
+    replay_len: int
+    substrip_k_tiles: int
+    nt_rows: int
+    dual_dst: bool
+    dst_rows_half0: int
+    dst_rows_half1: int
+    out_format: int
+    single_cb_producer: bool = True
+    bounded_wait: bool = True
+
+
+@dataclass(frozen=True)
+class Summa2DSpec:
+    """2D SUMMA distributed matmul grid and Dual-NoC A/W multicast specification."""
+
+    p_rows: int
+    p_cols: int
+    active_tiles: int
+    m_blocks: int
+    n_blocks: int
+    k_blocks: int
+    a_mcast_noc: int
+    w_mcast_noc: int
+    l1_buf_bytes: int
+    l1_budget: int
+
+
+@dataclass(frozen=True)
+class SpatialHaloSpec:
+    """1-hop 2D spatial halo strip partition and L1 budget specification."""
+
+    h_in: int
+    grid_rows: int
+    halo_top: int
+    halo_bottom: int
+    row_bytes: int
+    l1_budget: int
 
 
 @dataclass
@@ -143,6 +287,46 @@ def _cap_code(val: Any) -> int:
             "CAP_APPEND_SLICE": CAP_APPEND_SLICE,
             "PING_PONG": CAP_PING_PONG,
             "CAP_PING_PONG": CAP_PING_PONG,
+        }
+        return mapping.get(val.strip().upper(), 255)
+    return 255
+
+
+def _noc_channel_code(val: Any, default_if_none: int = 0) -> int:
+    if val is None:
+        return default_if_none
+    if _is_int(val):
+        return int(val) if 0 <= val <= 254 else 255
+    if isinstance(val, str):
+        mapping = {
+            "0": COLLECTIVE_CH_NOC0,
+            "NOC0": COLLECTIVE_CH_NOC0,
+            "NOC_0": COLLECTIVE_CH_NOC0,
+            "1": COLLECTIVE_CH_NOC1,
+            "NOC1": COLLECTIVE_CH_NOC1,
+            "NOC_1": COLLECTIVE_CH_NOC1,
+            "2": COLLECTIVE_CH_CREDIT,
+            "CREDIT": COLLECTIVE_CH_CREDIT,
+            "SYNC": COLLECTIVE_CH_CREDIT,
+            "CREDIT_SYNC": COLLECTIVE_CH_CREDIT,
+        }
+        return mapping.get(val.strip().upper(), 255)
+    return 255
+
+
+def _pack_fmt_code(val: Any) -> int:
+    if _is_int(val):
+        return int(val) if 0 <= val <= 254 else 255
+    if isinstance(val, str):
+        mapping = {
+            "FP32": PACK_FMT_FP32,
+            "FLOAT32": PACK_FMT_FP32,
+            "BF16": PACK_FMT_BF16,
+            "BFLOAT16": PACK_FMT_BF16,
+            "BFP8": PACK_FMT_BFP8,
+            "BFP8_B": PACK_FMT_BFP8,
+            "BFP4": PACK_FMT_BFP4,
+            "BFP4_B": PACK_FMT_BFP4,
         }
         return mapping.get(val.strip().upper(), 255)
     return 255
@@ -320,6 +504,127 @@ def check_dram_bulk_chunks_safe(size: int, max_bulk: int, min_req: int, align: i
         and (max_bulk % align) == 0
         and (min_req % align) == 0
     )
+
+
+def check_subgrid_barriers_safe(
+    barriers: Sequence[SubgridBarrier],
+    active_mask: TileMask,
+    require_bounded: bool = True,
+) -> bool:
+    """Check partial / subgrid barrier soundness over 128-bit TileMask."""
+    n = len(barriers)
+    for i in range(n):
+        b = barriers[i]
+        if b.seq_id <= 0 or b.seq_id > _U64_MAX:
+            return False
+        if not b.mask.is_non_empty():
+            return False
+        if not b.mask.is_subset_of(active_mask):
+            return False
+        if require_bounded and not b.bounded_wait:
+            return False
+        for j in range(i + 1, n):
+            bj = barriers[j]
+            if b.mask.intersects(bj.mask) and b.seq_id >= bj.seq_id:
+                return False
+    return True
+
+
+def check_collective_dag_acyclic(
+    num_nodes: int,
+    ranks: Sequence[int],
+    edges: Sequence[CollectiveEdge],
+) -> bool:
+    """Strict O(|E|) topological-rank collective deadlock-freedom certificate."""
+    if num_nodes < 0 or num_nodes > _U32_MAX or len(ranks) != num_nodes:
+        return False
+    for r in ranks:
+        if (not _is_int(r)) or r < 0 or r > _U64_MAX:
+            return False
+    for e in edges:
+        if e.src < 0 or e.src >= num_nodes or e.dst < 0 or e.dst >= num_nodes:
+            return False
+        if e.noc_id < 0 or e.noc_id > COLLECTIVE_CH_CREDIT:
+            return False
+        if ranks[e.src] >= ranks[e.dst]:
+            return False
+    return True
+
+
+def pack_format_valid(fmt: int) -> bool:
+    """Return True iff ``fmt`` is a supported Blackhole PACR format (0, 5, 6, 7)."""
+    return fmt in (PACK_FMT_FP32, PACK_FMT_BF16, PACK_FMT_BFP8, PACK_FMT_BFP4)
+
+
+def check_trisc_step_v2_safe(spec: TargetSpec, st: TriscStepV2) -> bool:
+    """Check Blackhole v0.3 (M2) TriscStepV2 microkernel hardware limits."""
+    hz = spec.hazards
+    if hz.require_trisc_equal_trips and not (st.t0_trips == st.t1_trips == st.t2_trips):
+        return False
+    if st.replay_len < 0 or st.replay_len > BH_REPLAY_BUF_MAX:
+        return False
+    if (
+        st.substrip_k_tiles < 1
+        or st.substrip_k_tiles > BH_BFP_MAX_SUBSTRIP_K_TILES
+        or (st.substrip_k_tiles % BH_BFP_K_TILE_MULT) != 0
+    ):
+        return False
+    if (
+        st.nt_rows < 1
+        or st.nt_rows > BH_SETADCXX_MAX_ROWS
+        or (st.nt_rows % BH_SETADCXX_ROW_MULT) != 0
+    ):
+        return False
+    if (
+        st.dst_rows_half0 < 0
+        or st.dst_rows_half0 > BH_DST_HALF_MAX_ROWS
+        or st.dst_rows_half1 < 0
+        or st.dst_rows_half1 > BH_DST_HALF_MAX_ROWS
+    ):
+        return False
+    if not pack_format_valid(st.out_format):
+        return False
+    if hz.require_single_cb_producer and not st.single_cb_producer:
+        return False
+    if hz.require_bounded_waits and not st.bounded_wait:
+        return False
+    return True
+
+
+def check_summa_2d_safe(s: Summa2DSpec) -> bool:
+    """Check 2D SUMMA grid ownership, Dual-NoC A/W isolation, and L1 fit."""
+    if s.p_rows < 1 or s.p_cols < 1 or s.active_tiles < 0:
+        return False
+    grid_tiles = s.p_rows * s.p_cols
+    if grid_tiles > _U64_MAX or grid_tiles > s.active_tiles:
+        return False
+    if s.m_blocks < 1 or s.n_blocks < 1 or s.k_blocks < 1:
+        return False
+    if s.a_mcast_noc != COLLECTIVE_CH_NOC0 or s.w_mcast_noc != COLLECTIVE_CH_NOC1:
+        return False
+    if s.l1_buf_bytes < 0 or s.l1_budget < 0 or s.l1_buf_bytes > _U64_MAX or s.l1_budget > _U64_MAX:
+        return False
+    return s.l1_buf_bytes <= s.l1_budget
+
+
+def check_spatial_halo_safe(s: SpatialHaloSpec) -> bool:
+    """Check 1-hop 2D spatial halo strip partition and 16-byte aligned L1 fit."""
+    if s.grid_rows < 1 or s.h_in < s.grid_rows or s.halo_top < 0 or s.halo_bottom < 0:
+        return False
+    if s.row_bytes <= 0 or (s.row_bytes % 16) != 0 or s.l1_budget < 0:
+        return False
+    min_local = s.h_in // s.grid_rows
+    rem = s.h_in % s.grid_rows
+    max_local = min_local if rem == 0 else min_local + 1
+    if s.halo_top > min_local or s.halo_bottom > min_local:
+        return False
+    total_rows = max_local + s.halo_top + s.halo_bottom
+    if total_rows > _U64_MAX:
+        return False
+    strip_bytes = total_rows * s.row_bytes
+    if strip_bytes > _U64_MAX:
+        return False
+    return strip_bytes <= s.l1_budget
 
 
 def verify_schedule(
@@ -786,6 +1091,73 @@ def verify_schedule_python(
         if hz.require_bounded_waits and not td.bounded_wait:
             fail(2, "UNBOUNDED_TRISC_WAIT", f"Step {td.step_idx} TRISC dispatch lacks bounded wait")
 
+    # Optional M2 TriscStepV2 Blackhole microkernel hardware limits (top-level or summary.trisc_steps_v2).
+    raw_triscs_v2: List[Any] = []
+    attr_triscs_v2 = getattr(schedule, "trisc_steps_v2", None)
+    if attr_triscs_v2:
+        raw_triscs_v2.extend(attr_triscs_v2)
+    if isinstance(schedule.summary, dict) and isinstance(schedule.summary.get("trisc_steps_v2"), list):
+        raw_triscs_v2.extend(schedule.summary["trisc_steps_v2"])
+
+    for idx, item in enumerate(raw_triscs_v2):
+        if not isinstance(item, (dict, TriscStepV2)) and not hasattr(item, "replay_len"):
+            fail(2, "TRISC_V2_MALFORMED", f"Malformed trisc_steps_v2 entry: {item!r}")
+            continue
+        step_idx_raw = _get_field(item, "step_idx", idx)
+        step_lbl = step_idx_raw if (_is_int(step_idx_raw) and step_idx_raw >= 0) else idx
+        t0 = _parse_u64(_get_field(item, "t0_trips", 0), 0)
+        t1 = _parse_u64(_get_field(item, "t1_trips", 0), 0)
+        t2 = _parse_u64(_get_field(item, "t2_trips", 0), 0)
+        replay_len = _parse_u64(_get_field(item, "replay_len", 0), 0)
+        substrip_k = _parse_u64(_get_field(item, "substrip_k_tiles", 0), 0)
+        nt_rows = _parse_u64(_get_field(item, "nt_rows", 0), 0)
+        dst_h0 = _parse_u64(_get_field(item, "dst_rows_half0", 0), 0)
+        dst_h1 = _parse_u64(_get_field(item, "dst_rows_half1", 0), 0)
+        out_fmt_raw = _get_field(item, "out_format", None)
+        out_fmt = _pack_fmt_code(out_fmt_raw)
+        single_cb = bool(_get_field(item, "single_cb_producer", True))
+        bounded = bool(_get_field(item, "bounded_wait", True))
+
+        if any(v is None for v in (t0, t1, t2, replay_len, substrip_k, nt_rows, dst_h0, dst_h1)):
+            fail(2, "TRISC_V2_MALFORMED", f"TriscStepV2 step {step_lbl} has negative or out-of-range fields")
+        t0_u = t0 if t0 is not None else 0
+        t1_u = t1 if t1 is not None else 0
+        t2_u = t2 if t2 is not None else 0
+        rep_u = replay_len if replay_len is not None else 0
+        k_u = substrip_k if substrip_k is not None else 0
+        nt_u = nt_rows if nt_rows is not None else 0
+        h0_u = dst_h0 if dst_h0 is not None else 0
+        h1_u = dst_h1 if dst_h1 is not None else 0
+
+        if hz.require_trisc_equal_trips and not (t0_u == t1_u == t2_u):
+            fail(2, "TRISC_TRIP_MISMATCH", f"TriscStepV2 step {step_lbl} trips differ: T0={t0_u}, T1={t1_u}, T2={t2_u}")
+        if rep_u > BH_REPLAY_BUF_MAX:
+            fail(2, "BH_REPLAY_BUF_OVERFLOW", f"TriscStepV2 step {step_lbl} replay_len={rep_u} exceeds 32-entry TTI_REPLAY buffer")
+        if k_u == 0 or k_u > BH_BFP_MAX_SUBSTRIP_K_TILES or (k_u % BH_BFP_K_TILE_MULT) != 0:
+            fail(
+                2,
+                "BH_BFP_65536_DATUM_OVERFLOW",
+                f"TriscStepV2 step {step_lbl} substrip_k_tiles={k_u} violates Blackhole 65536-datum BFP limit (1..=256, mult 4)",
+            )
+        if nt_u == 0 or nt_u > BH_SETADCXX_MAX_ROWS or (nt_u % BH_SETADCXX_ROW_MULT) != 0:
+            fail(
+                2,
+                "BH_SETADCXX_64ROW_OVERFLOW",
+                f"TriscStepV2 step {step_lbl} nt_rows={nt_u} violates SETADCXX 64-row limit (1..=64, mult 8)",
+            )
+        if h0_u > BH_DST_HALF_MAX_ROWS or h1_u > BH_DST_HALF_MAX_ROWS:
+            fail(
+                2,
+                "BH_DST_DOUBLE_BUF_OVERFLOW",
+                f"TriscStepV2 step {step_lbl} DST halves ({h0_u}, {h1_u}) exceed 256-row half limit",
+            )
+        if not pack_format_valid(out_fmt):
+            fail(2, "BH_UNSUPPORTED_PACK_FMT", f"TriscStepV2 step {step_lbl} unsupported PACR out_format {out_fmt_raw!r}")
+        if hz.require_single_cb_producer and not single_cb:
+            fail(2, "CB_MULTIPLE_PRODUCERS", f"TriscStepV2 step {step_lbl} violates single CB producer rule")
+        if hz.require_bounded_waits and not bounded:
+            fail(2, "UNBOUNDED_TRISC_WAIT", f"TriscStepV2 step {step_lbl} lacks bounded wait")
+
     if len(violations) == l2_v_before:
         passed.append("L2_BLACKHOLE_SILICON_HAZARD_AND_PROTOCOL_SOUNDNESS")
 
@@ -796,11 +1168,27 @@ def verify_schedule_python(
     expected_tiles = set(range(schedule.active_tiles))
     barrier_map: Dict[str, int] = {}
     barrier_deps: Dict[str, List[str]] = {}
+    raw_subgrids: List[Any] = []
     prev_seq = 0
 
     for b in schedule.barriers:
         if b.barrier_id in barrier_map:
             fail(3, "DUPLICATE_BARRIER_ID", f"Duplicate barrier_id {b.barrier_id!r}")
+        barrier_map[b.barrier_id] = b.seq_id
+        barrier_deps[b.barrier_id] = list(b.depends_on_barriers)
+
+        tm = getattr(b, "tile_mask", None)
+        if isinstance(tm, list) and len(tm) > 0:
+            raw_subgrids.append(
+                {
+                    "barrier_id": b.barrier_id,
+                    "seq_id": b.seq_id,
+                    "tile_mask": list(tm),
+                    "bounded_wait": b.bounded_wait,
+                }
+            )
+            continue
+
         if b.seq_id <= prev_seq:
             fail(
                 3,
@@ -808,8 +1196,6 @@ def verify_schedule_python(
                 f"Barrier {b.barrier_id!r} seq_id={b.seq_id} <= previous {prev_seq} (violates Kahn monotonicity)",
             )
         prev_seq = b.seq_id
-        barrier_map[b.barrier_id] = b.seq_id
-        barrier_deps[b.barrier_id] = list(b.depends_on_barriers)
 
         if set(b.participating_tiles) != expected_tiles:
             fail(
@@ -852,6 +1238,173 @@ def verify_schedule_python(
     for bid in barrier_deps:
         if bid not in visited and dfs(bid):
             fail(3, "BARRIER_GRAPH_CYCLE", f"Cycle detected in barrier dependency graph at {bid!r}")
+
+    # Optional M2 Subgrid Barriers over 128-bit TileMask.
+    attr_subgrids = getattr(schedule, "subgrid_barriers", None)
+    if attr_subgrids:
+        raw_subgrids.extend(attr_subgrids)
+    if isinstance(schedule.summary, dict) and isinstance(schedule.summary.get("subgrid_barriers"), list):
+        raw_subgrids.extend(schedule.summary["subgrid_barriers"])
+
+    active_mask = TileMask.from_active_tiles(max(0, schedule.active_tiles))
+    parsed_subgrids: List[Tuple[str, SubgridBarrier]] = []
+    for idx, item in enumerate(raw_subgrids):
+        if not isinstance(item, (dict, SubgridBarrier)) and not hasattr(item, "seq_id"):
+            fail(3, "SUBGRID_BARRIER_MALFORMED", f"Malformed subgrid_barriers entry: {item!r}")
+            continue
+        label = str(_get_field(item, "barrier_id", "") or f"subgrid_{idx}")
+        entry_bad = False
+        seq_raw = _get_field(item, "seq_id", None)
+        seq = _parse_u64(seq_raw, 0) if seq_raw is not None else None
+        if seq is None or seq < 1:
+            entry_bad = True
+            fail(3, "SUBGRID_BARRIER_NONPOSITIVE_SEQ", f"SubgridBarrier {label} has non-positive or invalid seq_id={seq_raw!r}")
+            seq_u = 0
+        else:
+            seq_u = seq
+
+        mask = TileMask.empty()
+        if isinstance(item, SubgridBarrier):
+            mask = item.mask
+            if not mask.is_non_empty():
+                entry_bad = True
+                fail(3, "SUBGRID_BARRIER_EMPTY_MASK", f"SubgridBarrier {label} has empty 128-bit TileMask")
+            elif not mask.is_subset_of(active_mask):
+                entry_bad = True
+                fail(3, "SUBGRID_BARRIER_OOB_TILE", f"SubgridBarrier {label} mask exceeds active grid 0..{schedule.active_tiles}")
+        else:
+            tile_mask_raw = _get_field(item, "tile_mask", None)
+            mask_lo_raw = _get_field(item, "mask_lo", None)
+            mask_hi_raw = _get_field(item, "mask_hi", None)
+            if tile_mask_raw is not None:
+                if not isinstance(tile_mask_raw, list) or not all(_is_int(t) for t in tile_mask_raw):
+                    entry_bad = True
+                    fail(3, "SUBGRID_BARRIER_MALFORMED", f"SubgridBarrier {label} has malformed tile_mask")
+                else:
+                    oob = False
+                    for t in tile_mask_raw:
+                        if t < 0 or t >= AT_MAX_TILES or t >= schedule.active_tiles:
+                            oob = True
+                        else:
+                            mask = mask.union(TileMask.from_tile(t))
+                    if oob:
+                        entry_bad = True
+                        fail(3, "SUBGRID_BARRIER_OOB_TILE", f"SubgridBarrier {label} references tile outside active grid 0..{schedule.active_tiles}")
+                    elif not mask.is_non_empty():
+                        entry_bad = True
+                        fail(3, "SUBGRID_BARRIER_EMPTY_MASK", f"SubgridBarrier {label} has empty tile_mask")
+            elif mask_lo_raw is not None or mask_hi_raw is not None:
+                lo = _parse_u64(mask_lo_raw, 0)
+                hi = _parse_u64(mask_hi_raw, 0)
+                if lo is None or hi is None:
+                    entry_bad = True
+                    fail(3, "SUBGRID_BARRIER_MALFORMED", f"SubgridBarrier {label} has invalid mask_lo/mask_hi")
+                else:
+                    mask = TileMask(lo, hi)
+                    if not mask.is_non_empty():
+                        entry_bad = True
+                        fail(3, "SUBGRID_BARRIER_EMPTY_MASK", f"SubgridBarrier {label} has empty 128-bit TileMask")
+                    elif not mask.is_subset_of(active_mask):
+                        entry_bad = True
+                        fail(3, "SUBGRID_BARRIER_OOB_TILE", f"SubgridBarrier {label} mask exceeds active grid 0..{schedule.active_tiles}")
+            else:
+                entry_bad = True
+                fail(3, "SUBGRID_BARRIER_EMPTY_MASK", f"SubgridBarrier {label} missing tile_mask and mask_lo/mask_hi")
+
+        bounded = bool(_get_field(item, "bounded_wait", True))
+        if hz.require_bounded_waits and not bounded:
+            entry_bad = True
+            fail(3, "SUBGRID_BARRIER_UNBOUNDED_WAIT", f"SubgridBarrier {label} lacks bounded wait")
+
+        parsed_subgrids.append((label, SubgridBarrier(0 if entry_bad else seq_u, mask, bounded)))
+
+    for i in range(len(parsed_subgrids)):
+        lbl_a, a = parsed_subgrids[i]
+        if a.seq_id == 0:
+            continue
+        for j in range(i + 1, len(parsed_subgrids)):
+            lbl_b, b = parsed_subgrids[j]
+            if b.seq_id == 0:
+                continue
+            if a.mask.intersects(b.mask) and a.seq_id >= b.seq_id:
+                fail(
+                    3,
+                    "SUBGRID_BARRIER_SEQ_NON_MONOTONIC",
+                    f"Overlapping subgrid barriers {lbl_a} (seq {a.seq_id}) and {lbl_b} (seq {b.seq_id}) violate per-tile monotonicity",
+                )
+
+    # Optional M2 O(|E|) Topological-Rank Collective Deadlock-Freedom Certificate.
+    raw_dag = getattr(schedule, "collective_dag", None)
+    if raw_dag is None and isinstance(schedule.summary, dict):
+        raw_dag = schedule.summary.get("collective_dag")
+    if raw_dag is not None:
+        if not isinstance(raw_dag, dict):
+            fail(3, "COLLECTIVE_DAG_MALFORMED", f"Malformed collective_dag: {raw_dag!r}")
+        else:
+            num_nodes_raw = raw_dag.get("num_nodes")
+            ranks_raw = raw_dag.get("ranks", [])
+            edges_raw = raw_dag.get("edges", [])
+            if (
+                not _is_int(num_nodes_raw)
+                or num_nodes_raw < 0
+                or num_nodes_raw > _U32_MAX
+                or not isinstance(ranks_raw, list)
+                or not isinstance(edges_raw, list)
+            ):
+                fail(3, "COLLECTIVE_DAG_MALFORMED", f"Malformed collective_dag header/lists: {raw_dag!r}")
+            else:
+                n_nodes = int(num_nodes_raw)
+                parsed_ranks: List[int] = []
+                ranks_ok = True
+                for ridx, rv in enumerate(ranks_raw):
+                    if rv is None:
+                        ranks_ok = False
+                        fail(3, "COLLECTIVE_DAG_MALFORMED", f"Collective DAG rank[{ridx}] is null")
+                    else:
+                        ru = _parse_u64(rv, 0)
+                        if ru is None:
+                            ranks_ok = False
+                            fail(3, "COLLECTIVE_DAG_MALFORMED", f"Collective DAG rank[{ridx}] invalid: {rv!r}")
+                        else:
+                            parsed_ranks.append(ru)
+                if len(ranks_raw) != n_nodes:
+                    fail(
+                        3,
+                        "COLLECTIVE_DAG_RANK_LEN_MISMATCH",
+                        f"Collective DAG ranks.len()={len(ranks_raw)} != num_nodes={n_nodes}",
+                    )
+                for eidx, e in enumerate(edges_raw):
+                    if not isinstance(e, (dict, CollectiveEdge)):
+                        fail(3, "COLLECTIVE_DAG_MALFORMED", f"Collective DAG edge {eidx} malformed")
+                        continue
+                    src = _get_field(e, "src", None)
+                    dst = _get_field(e, "dst", None)
+                    noc_raw = _get_field(e, "noc_id", 0)
+                    if not _is_int(src) or not _is_int(dst):
+                        fail(3, "COLLECTIVE_DAG_MALFORMED", f"Collective DAG edge {eidx} non-integer src/dst")
+                        continue
+                    noc = _noc_channel_code(noc_raw, 0)
+                    nodes_ok = 0 <= src < n_nodes and 0 <= dst < n_nodes
+                    if not nodes_ok:
+                        fail(
+                            3,
+                            "COLLECTIVE_DAG_NODE_OOB",
+                            f"Collective DAG edge {eidx} ({src} -> {dst}) out of bounds for num_nodes={n_nodes}",
+                        )
+                    if noc > COLLECTIVE_CH_CREDIT:
+                        fail(
+                            3,
+                            "COLLECTIVE_DAG_INVALID_CHANNEL",
+                            f"Collective DAG edge {eidx} has invalid channel {noc_raw!r}",
+                        )
+                    if nodes_ok and ranks_ok and len(parsed_ranks) == n_nodes:
+                        if parsed_ranks[src] >= parsed_ranks[dst]:
+                            fail(
+                                3,
+                                "COLLECTIVE_DAG_RANK_NOT_INCREASING",
+                                f"Collective DAG edge {eidx} ({src} -> {dst} ch={noc}) violates strict rank increase: "
+                                f"rank[{src}]={parsed_ranks[src]} >= rank[{dst}]={parsed_ranks[dst]}",
+                            )
 
     if len(violations) == l3_v_before:
         passed.append("L3_KAHN_CROSS_TILE_DEADLOCK_FREEDOM")
@@ -947,6 +1500,7 @@ def verify_schedule_python(
                     covered.append((sh.strip_start, sh.strip_start + sh.strip_count))
             covered.sort()
             cursor = 0
+            gap_or_overlap = False
             for lo, hi in covered:
                 if lo != cursor:
                     fail(
@@ -954,9 +1508,10 @@ def verify_schedule_python(
                         "SHARD_PARTITION_GAP_OR_OVERLAP",
                         f"Layer {lyr.name} mg={mg} shards fail exact partition at strip {cursor} (got [{lo}, {hi}))",
                     )
+                    gap_or_overlap = True
                     break
                 cursor = hi
-            if cursor != expected_strips:
+            if not gap_or_overlap and cursor != expected_strips:
                 fail(
                     4,
                     "SHARD_INCOMPLETE_COVERAGE",
@@ -974,6 +1529,109 @@ def verify_schedule_python(
             )
         if schedule.input_tensor != graph.inputs[0] or schedule.output_tensor != graph.outputs[0]:
             fail(4, "GRAPH_IO_MISMATCH", "Schedule input/output tensor names diverge from ATGraph")
+
+    # Optional M2 SUMMA 2D exact grid partition & Dual-NoC isolation (top-level or summary.summa_2d_plans).
+    raw_summa: List[Any] = []
+    attr_summa = getattr(schedule, "summa_2d_plans", None)
+    if attr_summa:
+        raw_summa.extend(attr_summa)
+    if isinstance(schedule.summary, dict) and isinstance(schedule.summary.get("summa_2d_plans"), list):
+        raw_summa.extend(schedule.summary["summa_2d_plans"])
+
+    sched_active_u = max(0, schedule.active_tiles)
+    for idx, item in enumerate(raw_summa):
+        if not isinstance(item, (dict, Summa2DSpec)) and not hasattr(item, "p_rows"):
+            fail(4, "SUMMA_2D_MALFORMED", f"Malformed summa_2d_plans entry: {item!r}")
+            continue
+        label = str(_get_field(item, "layer_name", "") or f"summa_{idx}")
+        p_rows = _parse_u64(_get_field(item, "p_rows", 0), 0)
+        p_cols = _parse_u64(_get_field(item, "p_cols", 0), 0)
+        act_raw = _get_field(item, "active_tiles", None)
+        plan_active = _parse_u64(act_raw, sched_active_u) if act_raw is not None else sched_active_u
+        m_blocks = _parse_u64(_get_field(item, "m_blocks", 0), 0)
+        n_blocks = _parse_u64(_get_field(item, "n_blocks", 0), 0)
+        k_blocks = _parse_u64(_get_field(item, "k_blocks", 0), 0)
+        l1_buf = _parse_u64(_get_field(item, "l1_buf_bytes", 0), 0)
+        l1_budget = _parse_u64(_get_field(item, "l1_budget", 0), 0)
+        a_noc = _noc_channel_code(_get_field(item, "a_mcast_noc", 0), 0)
+        w_noc = _noc_channel_code(_get_field(item, "w_mcast_noc", 1), 1)
+
+        if any(v is None for v in (p_rows, p_cols, plan_active, m_blocks, n_blocks, k_blocks, l1_buf, l1_budget)):
+            fail(4, "SUMMA_2D_MALFORMED", f"SUMMA 2D plan {label} has negative or out-of-range fields")
+        pr_u = p_rows if p_rows is not None else 0
+        pc_u = p_cols if p_cols is not None else 0
+        pa_u = plan_active if plan_active is not None else 0
+        mb_u = m_blocks if m_blocks is not None else 0
+        nb_u = n_blocks if n_blocks is not None else 0
+        kb_u = k_blocks if k_blocks is not None else 0
+        buf_u = l1_buf if l1_buf is not None else 0
+        bud_u = l1_budget if l1_budget is not None else 0
+
+        if pr_u == 0 or pc_u == 0 or mb_u == 0 or nb_u == 0 or kb_u == 0:
+            fail(4, "SUMMA_2D_INVALID_DIMS", f"SUMMA 2D plan {label} requires positive p_rows/p_cols/m_blocks/n_blocks/k_blocks")
+        grid_tiles = pr_u * pc_u
+        if grid_tiles > _U64_MAX or grid_tiles > pa_u or pa_u > sched_active_u:
+            fail(
+                4,
+                "SUMMA_2D_GRID_OVERFLOW",
+                f"SUMMA 2D plan {label} grid {pr_u}x{pc_u} exceeds active_tiles={pa_u} (schedule active_tiles={sched_active_u})",
+            )
+        if a_noc != COLLECTIVE_CH_NOC0 or w_noc != COLLECTIVE_CH_NOC1:
+            fail(
+                4,
+                "BH_SUMMA_NOC_CONFLICT",
+                f"SUMMA 2D plan {label} requires Dual-NoC isolation a_mcast_noc=0 and w_mcast_noc=1 (got a={a_noc}, w={w_noc})",
+            )
+        if buf_u > bud_u:
+            fail(4, "SUMMA_2D_L1_OVERFLOW", f"SUMMA 2D plan {label} double-buffered L1 {buf_u} B > budget {bud_u} B")
+
+    # Optional M2 Spatial Halo 2D 1-hop partition & L1 budget (top-level or summary.spatial_halos).
+    raw_halos: List[Any] = []
+    attr_halos = getattr(schedule, "spatial_halos", None)
+    if attr_halos:
+        raw_halos.extend(attr_halos)
+    if isinstance(schedule.summary, dict) and isinstance(schedule.summary.get("spatial_halos"), list):
+        raw_halos.extend(schedule.summary["spatial_halos"])
+
+    for idx, item in enumerate(raw_halos):
+        if not isinstance(item, (dict, SpatialHaloSpec)) and not hasattr(item, "h_in"):
+            fail(4, "SPATIAL_HALO_MALFORMED", f"Malformed spatial_halos entry: {item!r}")
+            continue
+        label = str(_get_field(item, "layer_name", "") or f"halo_{idx}")
+        h_in = _parse_u64(_get_field(item, "h_in", 0), 0)
+        grid_rows = _parse_u64(_get_field(item, "grid_rows", 0), 0)
+        halo_top = _parse_u64(_get_field(item, "halo_top", 0), 0)
+        halo_bottom = _parse_u64(_get_field(item, "halo_bottom", 0), 0)
+        row_bytes = _parse_u64(_get_field(item, "row_bytes", 0), 0)
+        l1_budget = _parse_u64(_get_field(item, "l1_budget", 0), 0)
+
+        if any(v is None for v in (h_in, grid_rows, halo_top, halo_bottom, row_bytes, l1_budget)):
+            fail(4, "SPATIAL_HALO_MALFORMED", f"SpatialHalo {label} has negative or out-of-range fields")
+        hin_u = h_in if h_in is not None else 0
+        gr_u = grid_rows if grid_rows is not None else 0
+        ht_u = halo_top if halo_top is not None else 0
+        hb_u = halo_bottom if halo_bottom is not None else 0
+        rb_u = row_bytes if row_bytes is not None else 0
+        bud_u = l1_budget if l1_budget is not None else 0
+
+        if gr_u == 0 or hin_u < gr_u:
+            fail(4, "SPATIAL_HALO_INVALID_GRID", f"SpatialHalo {label} requires grid_rows >= 1 and h_in ({hin_u}) >= grid_rows ({gr_u})")
+        if rb_u == 0 or (rb_u % 16) != 0:
+            fail(4, "SPATIAL_HALO_ROW_UNALIGNED", f"SpatialHalo {label} row_bytes={rb_u} must be positive and 16-byte aligned")
+        if gr_u >= 1 and hin_u >= gr_u:
+            min_local = hin_u // gr_u
+            rem = hin_u % gr_u
+            max_local = min_local if rem == 0 else min_local + 1
+            if ht_u > min_local or hb_u > min_local:
+                fail(
+                    4,
+                    "SPATIAL_HALO_EXCEEDS_NEIGHBOR",
+                    f"SpatialHalo {label} halo ({ht_u}, {hb_u}) exceeds 1-hop min_local_rows={min_local} (h_in={hin_u}, grid_rows={gr_u})",
+                )
+            total_rows = max_local + ht_u + hb_u
+            strip_bytes = total_rows * rb_u
+            if total_rows > _U64_MAX or strip_bytes > _U64_MAX or strip_bytes > bud_u:
+                fail(4, "SPATIAL_HALO_L1_OVERFLOW", f"SpatialHalo {label} padded strip exceeds l1_budget={bud_u} B")
 
     if len(violations) == l4_v_before:
         passed.append("L4_TENSOR_SEMANTIC_EQUIVALENCE")

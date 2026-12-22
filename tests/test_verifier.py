@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Stage 4 AT-Verify planted-bug mutation tests (40 Blackhole v0.1 + v0.2 M1 safety invariants).
+"""Stage 4 AT-Verify planted-bug mutation tests (58 Blackhole v0.1 + v0.2 M1 + v0.3 M2 safety invariants).
 
 Every planted bug must be rejected by BOTH the primary Kani+Verus-proved Rust
 ``at-verify-rs`` binary and the pure-Python parity validator with identical verdicts.
@@ -20,14 +20,32 @@ from verifier.at_verify import (
     CAP_NONE,
     CAP_PING_PONG,
     CAP_RO,
+    COLLECTIVE_CH_CREDIT,
+    COLLECTIVE_CH_NOC0,
+    COLLECTIVE_CH_NOC1,
+    PACK_FMT_BF16,
+    PACK_FMT_BFP4,
+    PACK_FMT_BFP8,
+    PACK_FMT_FP32,
+    CollectiveEdge,
     L1Frame,
+    SpatialHaloSpec,
     StageCap,
     StaticLoopSpec,
+    SubgridBarrier,
+    Summa2DSpec,
+    TileMask,
+    TriscStepV2,
+    check_collective_dag_acyclic,
     check_dram_bulk_chunks_safe,
     check_l1_frame_valid,
     check_regions_sweep_safe,
+    check_spatial_halo_safe,
     check_stage_contracts_safe,
     check_static_loop_safe,
+    check_subgrid_barriers_safe,
+    check_summa_2d_safe,
+    check_trisc_step_v2_safe,
     dram_tail_safe_chunk,
     verify_schedule,
     verify_schedule_python,
@@ -334,6 +352,190 @@ def _mut_dram_bulk_unaligned(s: ATSchedule) -> None:
     )
 
 
+# -----------------------------------------------------------------------------
+# M2 (v0.3) planted-bug mutations (18 new formal invariants)
+# -----------------------------------------------------------------------------
+
+
+def _valid_trisc_v2_dict() -> dict:
+    return {
+        "step_idx": 0,
+        "t0_trips": 8,
+        "t1_trips": 8,
+        "t2_trips": 8,
+        "replay_len": 32,
+        "substrip_k_tiles": 256,
+        "nt_rows": 64,
+        "dual_dst": True,
+        "dst_rows_half0": 256,
+        "dst_rows_half1": 256,
+        "out_format": PACK_FMT_BFP8,
+        "single_cb_producer": True,
+        "bounded_wait": True,
+    }
+
+
+def _mut_subgrid_barrier_empty_mask(s: ATSchedule) -> None:
+    s.summary["subgrid_barriers"] = [
+        {"barrier_id": "sg_empty", "seq_id": 1, "tile_mask": [], "bounded_wait": True}
+    ]
+
+
+def _mut_subgrid_barrier_oob_tile(s: ATSchedule) -> None:
+    s.summary["subgrid_barriers"] = [
+        {"barrier_id": "sg_oob", "seq_id": 1, "tile_mask": [0, s.active_tiles], "bounded_wait": True}
+    ]
+
+
+def _mut_subgrid_barrier_overlap_non_mono(s: ATSchedule) -> None:
+    s.summary["subgrid_barriers"] = [
+        {"barrier_id": "sg_a", "seq_id": 2, "tile_mask": [0, 1], "bounded_wait": True},
+        {"barrier_id": "sg_b", "seq_id": 2, "tile_mask": [1, 2], "bounded_wait": True},
+    ]
+
+
+def _mut_subgrid_barrier_unbounded_wait(s: ATSchedule) -> None:
+    s.summary["subgrid_barriers"] = [
+        {"barrier_id": "sg_unb", "seq_id": 1, "tile_mask": [0, 1], "bounded_wait": False}
+    ]
+
+
+def _mut_collective_dag_cycle(s: ATSchedule) -> None:
+    s.summary["collective_dag"] = {
+        "num_nodes": 3,
+        "ranks": [0, 1, 2],
+        "edges": [
+            {"src": 0, "dst": 1, "noc_id": COLLECTIVE_CH_NOC0},
+            {"src": 1, "dst": 2, "noc_id": COLLECTIVE_CH_NOC1},
+            {"src": 2, "dst": 0, "noc_id": COLLECTIVE_CH_CREDIT},
+        ],
+    }
+
+
+def _mut_collective_dag_invalid_channel(s: ATSchedule) -> None:
+    s.summary["collective_dag"] = {
+        "num_nodes": 2,
+        "ranks": [0, 1],
+        "edges": [{"src": 0, "dst": 1, "noc_id": 3}],
+    }
+
+
+def _mut_collective_dag_node_oob(s: ATSchedule) -> None:
+    s.summary["collective_dag"] = {
+        "num_nodes": 2,
+        "ranks": [0, 1],
+        "edges": [{"src": 0, "dst": 2, "noc_id": 0}],
+    }
+
+
+def _mut_collective_dag_rank_len_mismatch(s: ATSchedule) -> None:
+    s.summary["collective_dag"] = {
+        "num_nodes": 3,
+        "ranks": [0, 1],
+        "edges": [{"src": 0, "dst": 1, "noc_id": 0}],
+    }
+
+
+def _mut_bh_replay_buf_overflow(s: ATSchedule) -> None:
+    st = _valid_trisc_v2_dict()
+    st["replay_len"] = 33
+    s.summary["trisc_steps_v2"] = [st]
+
+
+def _mut_bh_bfp_65536_datum_overflow(s: ATSchedule) -> None:
+    st = _valid_trisc_v2_dict()
+    st["substrip_k_tiles"] = 260
+    s.summary["trisc_steps_v2"] = [st]
+
+
+def _mut_bh_bfp_substrip_not_mult4(s: ATSchedule) -> None:
+    st = _valid_trisc_v2_dict()
+    st["substrip_k_tiles"] = 6
+    s.summary["trisc_steps_v2"] = [st]
+
+
+def _mut_bh_setadcxx_64row_overflow(s: ATSchedule) -> None:
+    st = _valid_trisc_v2_dict()
+    st["nt_rows"] = 72
+    s.summary["trisc_steps_v2"] = [st]
+
+
+def _mut_bh_dst_double_buf_overflow(s: ATSchedule) -> None:
+    st = _valid_trisc_v2_dict()
+    st["dst_rows_half1"] = 257
+    s.summary["trisc_steps_v2"] = [st]
+
+
+def _mut_bh_unsupported_pack_fmt(s: ATSchedule) -> None:
+    st = _valid_trisc_v2_dict()
+    st["out_format"] = 3
+    s.summary["trisc_steps_v2"] = [st]
+
+
+def _mut_bh_summa_noc_conflict(s: ATSchedule) -> None:
+    s.summary["summa_2d_plans"] = [
+        {
+            "layer_name": "summa_conflict",
+            "p_rows": 2,
+            "p_cols": 2,
+            "active_tiles": s.active_tiles,
+            "m_blocks": 4,
+            "n_blocks": 4,
+            "k_blocks": 8,
+            "a_mcast_noc": 0,
+            "w_mcast_noc": 0,
+            "l1_buf_bytes": 16384,
+            "l1_budget": 65536,
+        }
+    ]
+
+
+def _mut_summa_2d_grid_overflow(s: ATSchedule) -> None:
+    s.summary["summa_2d_plans"] = [
+        {
+            "layer_name": "summa_grid_ovf",
+            "p_rows": 2,
+            "p_cols": 3,
+            "active_tiles": s.active_tiles,
+            "m_blocks": 4,
+            "n_blocks": 4,
+            "k_blocks": 8,
+            "a_mcast_noc": 0,
+            "w_mcast_noc": 1,
+            "l1_buf_bytes": 16384,
+            "l1_budget": 65536,
+        }
+    ]
+
+
+def _mut_spatial_halo_exceeds_neighbor(s: ATSchedule) -> None:
+    s.summary["spatial_halos"] = [
+        {
+            "layer_name": "conv_halo_2hop",
+            "h_in": 8,
+            "grid_rows": 4,
+            "halo_top": 3,
+            "halo_bottom": 1,
+            "row_bytes": 512,
+            "l1_budget": 65536,
+        }
+    ]
+
+
+def _mut_spatial_halo_l1_overflow(s: ATSchedule) -> None:
+    s.summary["spatial_halos"] = [
+        {
+            "layer_name": "conv_halo_l1_ovf",
+            "h_in": 10,
+            "grid_rows": 4,
+            "halo_top": 1,
+            "halo_bottom": 2,
+            "row_bytes": 512,
+            "l1_budget": 3056,
+        }
+    ]
+
+
 MUTATIONS: List[Tuple[str, Callable[[ATSchedule], None], Optional[str]]] = [
     ("L1_OOB", _mut_l1_oob, "L1_OUT_OF_BOUNDS"),
     ("L1_UNALIGNED", _mut_l1_unaligned, "L1_UNALIGNED"),
@@ -376,6 +578,25 @@ MUTATIONS: List[Tuple[str, Callable[[ATSchedule], None], Optional[str]]] = [
     ("BH_DRAM_READ_WRONG_NOC1", _mut_dram_read_wrong_noc1, "BH_DRAM_READ_WRONG_NOC"),
     ("BH_DRAM_WRITE_WRONG_NOC0", _mut_dram_write_wrong_noc0, "BH_DRAM_WRITE_WRONG_NOC"),
     ("BH_DRAM_BULK_UNALIGNED", _mut_dram_bulk_unaligned, "NOC_DRAM_BULK_UNSAFE"),
+    # M2 (v0.3) mutations
+    ("SUBGRID_BARRIER_EMPTY_MASK", _mut_subgrid_barrier_empty_mask, "SUBGRID_BARRIER_EMPTY_MASK"),
+    ("SUBGRID_BARRIER_OOB_TILE", _mut_subgrid_barrier_oob_tile, "SUBGRID_BARRIER_OOB_TILE"),
+    ("SUBGRID_BARRIER_OVERLAP_NON_MONO", _mut_subgrid_barrier_overlap_non_mono, "SUBGRID_BARRIER_SEQ_NON_MONOTONIC"),
+    ("SUBGRID_BARRIER_UNBOUNDED_WAIT", _mut_subgrid_barrier_unbounded_wait, "SUBGRID_BARRIER_UNBOUNDED_WAIT"),
+    ("COLLECTIVE_DAG_CYCLE", _mut_collective_dag_cycle, "COLLECTIVE_DAG_RANK_NOT_INCREASING"),
+    ("COLLECTIVE_DAG_INVALID_CHANNEL", _mut_collective_dag_invalid_channel, "COLLECTIVE_DAG_INVALID_CHANNEL"),
+    ("COLLECTIVE_DAG_NODE_OOB", _mut_collective_dag_node_oob, "COLLECTIVE_DAG_NODE_OOB"),
+    ("COLLECTIVE_DAG_RANK_LEN_MISMATCH", _mut_collective_dag_rank_len_mismatch, "COLLECTIVE_DAG_RANK_LEN_MISMATCH"),
+    ("BH_REPLAY_BUF_OVERFLOW", _mut_bh_replay_buf_overflow, "BH_REPLAY_BUF_OVERFLOW"),
+    ("BH_BFP_65536_DATUM_OVERFLOW", _mut_bh_bfp_65536_datum_overflow, "BH_BFP_65536_DATUM_OVERFLOW"),
+    ("BH_BFP_SUBSTRIP_NOT_MULT4", _mut_bh_bfp_substrip_not_mult4, "BH_BFP_65536_DATUM_OVERFLOW"),
+    ("BH_SETADCXX_64ROW_OVERFLOW", _mut_bh_setadcxx_64row_overflow, "BH_SETADCXX_64ROW_OVERFLOW"),
+    ("BH_DST_DOUBLE_BUF_OVERFLOW", _mut_bh_dst_double_buf_overflow, "BH_DST_DOUBLE_BUF_OVERFLOW"),
+    ("BH_UNSUPPORTED_PACK_FMT", _mut_bh_unsupported_pack_fmt, "BH_UNSUPPORTED_PACK_FMT"),
+    ("BH_SUMMA_NOC_CONFLICT", _mut_bh_summa_noc_conflict, "BH_SUMMA_NOC_CONFLICT"),
+    ("SUMMA_2D_GRID_OVERFLOW", _mut_summa_2d_grid_overflow, "SUMMA_2D_GRID_OVERFLOW"),
+    ("SPATIAL_HALO_EXCEEDS_NEIGHBOR", _mut_spatial_halo_exceeds_neighbor, "SPATIAL_HALO_EXCEEDS_NEIGHBOR"),
+    ("SPATIAL_HALO_L1_OVERFLOW", _mut_spatial_halo_l1_overflow, "SPATIAL_HALO_L1_OVERFLOW"),
 ]
 
 
@@ -487,6 +708,200 @@ def test_python_kernel_helpers_match_m1_theorems() -> None:
     assert chunks == [14336, 3072]
 
 
+def test_v03_m2_valid_schedule_accepted_by_both_engines() -> None:
+    """Valid v0.3 schedule with subgrid barriers, collective DAG, TriscStepV2, SUMMA 2D, and Spatial Halo passes both engines."""
+    spec = get_target("blackhole_p150")
+    graph, sched = _build_valid_fixture()
+
+    # Disjoint row subgrids [0,1] and [2,3] concurrently share seq_id=1, followed by full-grid [0,1,2,3] at seq_id=2.
+    sched.summary["subgrid_barriers"] = [
+        {"barrier_id": "row0_sync", "seq_id": 1, "tile_mask": [0, 1], "bounded_wait": True},
+        {"barrier_id": "row1_sync", "seq_id": 1, "tile_mask": [2, 3], "bounded_wait": True},
+        {"barrier_id": "grid_sync", "seq_id": 2, "tile_mask": [0, 1, 2, 3], "bounded_wait": True},
+    ]
+    # Acyclic multi-channel collective DAG across NoC0, NoC1, and Credit/Sync.
+    sched.summary["collective_dag"] = {
+        "num_nodes": 4,
+        "ranks": [0, 10, 20, 30],
+        "edges": [
+            {"src": 0, "dst": 1, "noc_id": COLLECTIVE_CH_NOC0},
+            {"src": 1, "dst": 2, "noc_id": COLLECTIVE_CH_NOC1},
+            {"src": 2, "dst": 3, "noc_id": COLLECTIVE_CH_CREDIT},
+            {"src": 0, "dst": 3, "noc_id": COLLECTIVE_CH_NOC0},
+        ],
+    }
+    # Boundary-exact TriscStepV2 specs across all 4 supported PACR formats.
+    sched.summary["trisc_steps_v2"] = [
+        {**_valid_trisc_v2_dict(), "step_idx": 0, "out_format": PACK_FMT_FP32},
+        {**_valid_trisc_v2_dict(), "step_idx": 1, "out_format": PACK_FMT_BF16},
+        {**_valid_trisc_v2_dict(), "step_idx": 2, "out_format": PACK_FMT_BFP8},
+        {**_valid_trisc_v2_dict(), "step_idx": 3, "out_format": PACK_FMT_BFP4},
+    ]
+    sched.summary["summa_2d_plans"] = [
+        {
+            "layer_name": "summa_2x2",
+            "p_rows": 2,
+            "p_cols": 2,
+            "active_tiles": 4,
+            "m_blocks": 4,
+            "n_blocks": 4,
+            "k_blocks": 8,
+            "a_mcast_noc": COLLECTIVE_CH_NOC0,
+            "w_mcast_noc": COLLECTIVE_CH_NOC1,
+            "l1_buf_bytes": 65536,
+            "l1_budget": 131072,
+        }
+    ]
+    sched.summary["spatial_halos"] = [
+        {
+            "layer_name": "conv3x3_halo",
+            "h_in": 10,
+            "grid_rows": 4,
+            "halo_top": 1,
+            "halo_bottom": 2,
+            "row_bytes": 512,
+            "l1_budget": 3072,
+        }
+    ]
+
+    v_rs = verify_schedule(sched, spec, graph, prefer_rust=True)
+    v_py = verify_schedule_python(sched, spec, graph)
+    assert v_rs.accepted and "at-verify-rs" in v_rs.engine, v_rs.summary()
+    assert v_py.accepted, v_py.summary()
+
+
+def test_python_kernel_helpers_match_m2_theorems() -> None:
+    """Direct unit check on Python M2 parity helpers (128-bit TileMask, collective DAG, TriscStepV2, SUMMA 2D, SpatialHalo)."""
+    spec = get_target("blackhole_p150")
+
+    # 120-tile Blackhole 128-bit TileMask with 10 concurrent 12-tile row barriers sharing seq_id=1.
+    active_120 = TileMask.from_active_tiles(120)
+    assert active_120.is_non_empty()
+    assert active_120.contains_tile(0) and active_120.contains_tile(63)
+    assert active_120.contains_tile(64) and active_120.contains_tile(119)
+    assert not active_120.contains_tile(120)
+
+    row_barriers = []
+    for r in range(10):
+        m = TileMask.empty()
+        for c in range(12):
+            m = m.union(TileMask.from_tile(r * 12 + c))
+        row_barriers.append(SubgridBarrier(seq_id=1, mask=m, bounded_wait=True))
+    row_barriers.append(SubgridBarrier(seq_id=2, mask=active_120, bounded_wait=True))
+    assert check_subgrid_barriers_safe(row_barriers, active_120, True)
+    assert not check_subgrid_barriers_safe(
+        [SubgridBarrier(1, TileMask.from_tile(120), True)],
+        active_120,
+        True,
+    )
+
+    # Collective DAG O(|E|) topological rank certificate.
+    assert check_collective_dag_acyclic(
+        3,
+        [1, 2, 3],
+        [CollectiveEdge(0, 1, COLLECTIVE_CH_NOC0), CollectiveEdge(1, 2, COLLECTIVE_CH_NOC1)],
+    )
+    assert not check_collective_dag_acyclic(
+        3,
+        [1, 2, 3],
+        [CollectiveEdge(0, 1, 0), CollectiveEdge(1, 2, 1), CollectiveEdge(2, 0, 2)],
+    )
+
+    # TriscStepV2 Blackhole limits.
+    ok_step = TriscStepV2(4, 4, 4, 32, 256, 64, True, 256, 256, PACK_FMT_BF16, True, True)
+    assert check_trisc_step_v2_safe(spec, ok_step)
+    assert not check_trisc_step_v2_safe(spec, TriscStepV2(4, 4, 4, 33, 256, 64, True, 256, 256, PACK_FMT_BF16, True, True))
+    assert not check_trisc_step_v2_safe(spec, TriscStepV2(4, 4, 4, 32, 260, 64, True, 256, 256, PACK_FMT_BF16, True, True))
+    assert not check_trisc_step_v2_safe(spec, TriscStepV2(4, 4, 4, 32, 256, 72, True, 256, 256, PACK_FMT_BF16, True, True))
+    assert not check_trisc_step_v2_safe(spec, TriscStepV2(4, 4, 4, 32, 256, 64, True, 257, 256, PACK_FMT_BF16, True, True))
+    assert not check_trisc_step_v2_safe(spec, TriscStepV2(4, 4, 4, 32, 256, 64, True, 256, 256, 3, True, True))
+
+    # SUMMA 2D and Spatial Halo 2D.
+    assert check_summa_2d_safe(Summa2DSpec(10, 12, 120, 4, 8, 16, 0, 1, 65536, 131072))
+    assert not check_summa_2d_safe(Summa2DSpec(10, 12, 120, 4, 8, 16, 0, 0, 65536, 131072))
+    assert check_spatial_halo_safe(SpatialHaloSpec(10, 4, 1, 2, 512, 3072))
+    assert not check_spatial_halo_safe(SpatialHaloSpec(10, 4, 3, 1, 512, 65536))
+
+
+def test_barrier_json_optional_tile_mask_subgrid_parity(tmp_path) -> None:
+    """Optional tile_mask on BarrierJson routes to subgrid barrier verification in both Rust CLI and Python."""
+    import json
+    import subprocess
+    from pathlib import Path
+
+    spec = get_target("blackhole_p150")
+    _, base = _build_valid_fixture()
+    bin_path = rust_verifier_bin(auto_build=False)
+    assert bin_path is not None
+    spec_path = Path(__file__).resolve().parent.parent / "targets" / "blackhole_p150" / "spec.json"
+
+    # Case 1: Disjoint tile_mask entries in schedule.barriers sharing seq_id=1 must be ACCEPTED.
+    d_ok = base.to_dict()
+    d_ok["barriers"].append(
+        {
+            "barrier_id": "sg_row0",
+            "step_idx": 0,
+            "seq_id": 1,
+            "participating_tiles": [0, 1],
+            "depends_on_barriers": [],
+            "bounded_wait": True,
+            "tile_mask": [0, 1],
+        }
+    )
+    d_ok["barriers"].append(
+        {
+            "barrier_id": "sg_row1",
+            "step_idx": 0,
+            "seq_id": 1,
+            "participating_tiles": [2, 3],
+            "depends_on_barriers": [],
+            "bounded_wait": True,
+            "tile_mask": [2, 3],
+        }
+    )
+    ok_path = tmp_path / "ok_subgrid.atschedule.json"
+    ok_path.write_text(json.dumps(d_ok), encoding="utf-8")
+    res_ok = subprocess.run(
+        [str(bin_path), "--spec", str(spec_path), "--schedule", str(ok_path), "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    data_ok = json.loads(res_ok.stdout)
+    assert res_ok.returncode == 0 and data_ok["accepted"], res_ok.stdout
+
+    # Verify identical Python behavior when tile_mask attribute is attached on SyncBarrier.
+    s_ok = copy.deepcopy(base)
+    b0 = SyncBarrier("sg_row0", 0, 1, [0, 1])
+    b1 = SyncBarrier("sg_row1", 0, 1, [2, 3])
+    setattr(b0, "tile_mask", [0, 1])
+    setattr(b1, "tile_mask", [2, 3])
+    s_ok.barriers.extend([b0, b1])
+    v_py_ok = verify_schedule_python(s_ok, spec)
+    assert v_py_ok.accepted, v_py_ok.summary()
+
+    # Case 2: Overlapping tile_mask entries sharing seq_id=1 must be REJECTED with SUBGRID_BARRIER_SEQ_NON_MONOTONIC.
+    d_bad = copy.deepcopy(d_ok)
+    d_bad["barriers"][-1]["tile_mask"] = [1, 2]
+    bad_path = tmp_path / "bad_subgrid.atschedule.json"
+    bad_path.write_text(json.dumps(d_bad), encoding="utf-8")
+    res_bad = subprocess.run(
+        [str(bin_path), "--spec", str(spec_path), "--schedule", str(bad_path), "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    data_bad = json.loads(res_bad.stdout)
+    assert res_bad.returncode != 0 and not data_bad["accepted"]
+    assert "SUBGRID_BARRIER_SEQ_NON_MONOTONIC" in {v["rule"] for v in data_bad["violations"]}
+
+    s_bad = copy.deepcopy(s_ok)
+    setattr(s_bad.barriers[-1], "tile_mask", [1, 2])
+    v_py_bad = verify_schedule_python(s_bad, spec)
+    assert not v_py_bad.accepted
+    assert "SUBGRID_BARRIER_SEQ_NON_MONOTONIC" in {v.rule for v in v_py_bad.violations}
+
+
 @pytest.mark.parametrize("name,mut_fn,expected_rule", MUTATIONS, ids=[m[0] for m in MUTATIONS])
 def test_planted_bug_rejected(
     name: str,
@@ -503,8 +918,9 @@ def test_planted_bug_rejected(
     v_py = verify_schedule_python(mutated, spec, graph)
     assert not v_rs.accepted, f"Rust at-verify-rs falsely accepted {name}"
     assert not v_py.accepted, f"Python fallback falsely accepted {name}"
+    rs_rules = {v.rule for v in v_rs.violations}
+    py_rules = {v.rule for v in v_py.violations}
+    assert rs_rules == py_rules, f"Rust/Python rule parity mismatch for {name}: rs={rs_rules} py={py_rules}"
     if expected_rule is not None:
-        rs_rules = {v.rule for v in v_rs.violations}
-        py_rules = {v.rule for v in v_py.violations}
         assert expected_rule in rs_rules, f"Rust missing expected rule {expected_rule} for {name}: {rs_rules}"
         assert expected_rule in py_rules, f"Python missing expected rule {expected_rule} for {name}: {py_rules}"

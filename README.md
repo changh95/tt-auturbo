@@ -12,7 +12,7 @@
 
 - **Offline Compilation**: Compiles PyTorch (`torch.export`) and ONNX models into one persistent program.
 - **Automatic Optimization**: Fuses operators, plans L1 SRAM lifetimes, selects 1D/2D sharding, and streams large weights from DRAM.
-- **Formal Verification**: Checks every schedule with `at-verify-rs`. Verus (107 proofs) and Kani (19 harnesses) verify this Rust checker.
+- **Formal Verification**: Checks every schedule with `at-verify-rs`. Verus (223 proofs) and Kani (28 harnesses) verify this Rust checker.
 - **Bit-Exact Testing**: Builds a C++ host proxy with every binary to check simulator and hardware outputs bit for bit.
 - **Target Abstraction**: Isolates chip parameters under `targets/` to support future Tenstorrent hardware.
 
@@ -26,11 +26,11 @@ These v0.1 benchmarks measure core single-stage submodules (reduced spatial inpu
 
 | Submodule Workload | Params | `tt-nn` Traced (Dev / E2E) | `tt-auturbo` (Dev / E2E) | E2E Speedup | Rate | PCC vs FP32 |
 |---|---:|---:|---:|---:|---:|---:|
-| **YOLO-X** (Stages 2–5, `16×16`) | 3.85M | 347.4 / 534.7 us | 367.2 / **373.0 us** | **1.43x** | **2,681 Hz** | 0.99997 |
-| **BEVFormer** (6L Block, `seq=128`) | 3.16M | 1,044.0 / 1,296.6 us | 1,389.8 / 1,400.2 us | 0.93x | **714 Hz** | 0.99999 |
-| **METEOR 2** (Backbone+Heads, `16×16`) | 12.27M | 641.8 / 837.6 us | **575.9** / **581.9 us** | **1.44x** | **1,719 Hz** | 0.99997 |
-| **Pi-0.5** (18L Expert, 1-step `H=16`) | 311.53M | 6,278.1 / 6,435.8 us | **4,153.2** / **4,157.4 us** | **1.55x** | **241 Hz** | 0.99992 |
-| **GR00T-N1.7** (16L DiT, 1-step `H=16`) | 453.13M | 7,196.6 / 7,354.0 us | **5,285.4** / **5,290.0 us** | **1.39x** | **189 Hz** | 0.99987 |
+| **YOLO-X** (Stages 2–5, `16×16`) | 3.85M | 347.4 / 534.7 us | **342.7** / **349.0 us** | **1.53x** | **2,866 Hz** | 0.99997 |
+| **BEVFormer** (6L Block, `seq=128`) | 3.16M | 1,044.0 / 1,296.6 us | 1,318.0 / 1,327.4 us | 0.98x | **753 Hz** | 0.99999 |
+| **METEOR 2** (Backbone+Heads, `16×16`) | 12.27M | 641.8 / 837.6 us | **489.8** / **496.2 us** | **1.69x** | **2,015 Hz** | 0.99997 |
+| **Pi-0.5** (18L Expert, 1-step `H=16`) | 311.53M | 6,278.1 / 6,435.8 us | **3,317.8** / **3,322.2 us** | **1.94x** | **301 Hz** | 0.99992 |
+| **GR00T-N1.7** (16L DiT, 1-step `H=16`) | 453.13M | 7,196.6 / 7,354.0 us | **4,538.4** / **4,543.1 us** | **1.62x** | **220 Hz** | 0.99987 |
 
 See [docs/benchmarks.md](docs/benchmarks.md) for workload scope, model definitions, and reproduction steps.
 

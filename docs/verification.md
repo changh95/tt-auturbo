@@ -6,11 +6,11 @@
 
 | Component | Path | Purpose |
 |---|---|---|
-| Core Rust Kernel + Kani Proofs | `verifier/at_verify_rs/src/kernel.rs` | Zero-dependency checked-arithmetic core verifier + 19 `#[kani::proof]` harnesses + 10 unit tests |
-| Verus Deductive Proofs | `verifier/at_verify_rs/src/verus_proofs.rs` | Unbounded `∀` Z3 soundness proofs & Blackhole metatheorems (`107 verified, 0 errors`) |
-| Native Rust CLI (`~6 ms`) | `verifier/at_verify_rs/src/main.rs` | Level 1–4 JSON schedule & `ATGraph` validator + mandatory `verify_core_schedule_v2` double-check |
+| Core Rust Kernel + Kani Proofs | `verifier/at_verify_rs/src/kernel.rs` | Zero-dependency checked-arithmetic core verifier + 28 `#[kani::proof]` harnesses + 15 unit tests |
+| Verus Deductive Proofs | `verifier/at_verify_rs/src/verus_proofs.rs` | Unbounded `∀` Z3 soundness proofs & Blackhole metatheorems (`223 verified, 0 errors`) |
+| Native Rust CLI (`~6 ms`) | `verifier/at_verify_rs/src/main.rs` | Level 1–4 JSON schedule & `ATGraph` validator + mandatory `verify_core_schedule_v3` double-check |
 | Python Bridge & Proof Runner | `verifier/rust_verify.py`, `verifier/at_verify.py` | Subprocess bridge, `--build` / `--prove` CLI, pure-Python parity fallback |
-| Planted-Bug Mutation Suite | `tests/test_verifier.py` | 40 planted Blackhole bug tests (43 total tests) asserted against both Rust and Python engines |
+| Planted-Bug Mutation Suite | `tests/test_verifier.py` | 58 planted Blackhole bug tests (64 total tests) asserted against both Rust and Python engines |
 
 ---
 
@@ -21,7 +21,7 @@ To eliminate any specification-versus-implementation gap, Stage 4 executes a sin
 ### 1. Verus Deductive Verification (Z3 SMT — Unbounded `∀`)
 
 - Source: `verifier/at_verify_rs/src/verus_proofs.rs`
-- Result: **`107 verified, 0 errors`** (zero axioms, zero `assume` statements, zero `admit`/`external_body`)
+- Result: **`223 verified, 0 errors`** (zero axioms, zero `assume` statements, zero `admit`/`external_body`)
 - Proves unbounded soundness for arbitrary schedule sizes and addresses (`check_* == true ==> spec_*_safe(...)`), plus universal Blackhole p150 safety metatheorems covering:
   1. `thm_disjoint_sym` & `thm_sweep_line_sound_and_complete`: Symmetry of half-open L1 interval disjointness and exact biconditional equivalence between the `O(R log R)` sweep-line checker and pairwise disjointness.
   2. `thm_bh_rejects_arc_scratch_clobber` & 5-band `L1Frame`: Non-firmware allocations never overlap ARC scratch `[0x10, 0x20)`, and monotonic aligned 5-band L1 partitions stay strictly disjoint.
@@ -29,15 +29,15 @@ To eliminate any specification-versus-implementation gap, Stage 4 executes a sin
   4. `thm_bh_rejects_small_dram_sys1419` & `thm_sys1419_tail_chunk_all_safe`: Any DRAM transfer `< 2,048 B` is rejected, and strong induction proves the tail-safe `16 KiB` bulk chunker (`14,336 B` penultimate split) produces zero sub-2 KiB tail chunks for all valid sizes.
   5. `thm_bh_rejects_linked_or_unacked_mcast`: Any linked or unacknowledged NoC multicast is rejected.
   6. `thm_bh_rejects_uninvalidated_overlay`: Any runtime code overlay without `RISCV_IC_INVALIDATE` is rejected.
-  7. `thm_trisc_mismatch_rejected`: Any TRISC0/1/2 loop trip mismatch or dual-producer circular buffer is rejected.
-  8. `thm_kahn_barrier_acyclic`: Strictly monotonic barrier sequence IDs imply acyclicity and deadlock freedom.
-  9. `thm_stage_contracts_zero_cross_stage_write_alias`: Cross-stage `StageContract` capability framing (`NONE`/`RO`/`WO`/`APPEND_SLICE`/`PING_PONG`) guarantees zero out-of-bounds or aliased writes.
-  10. `thm_static_loop_inductive_soundness`: Strict `O(1)` `StaticLoop` check proves bounds, alignment, non-aliasing, and barrier monotonicity by induction over all `k in 0..trip_count` for arbitrary `trip_count`.
+  7. `thm_trisc_mismatch_rejected` & `TriscStepV2`: Rejects TRISC0/1/2 trip mismatches, dual CB producers, `TTI_REPLAY > 32`, `substrip_k_tiles > 256` (65,536-datum BFP limit), `SETADCXX > 64` rows, DST half-0/half-1 overflow, and unsupported PACR formats.
+  8. `thm_kahn_barrier_acyclic`, 128-bit `TileMask` subgrid barriers, & `thm_topo_rank_forbids_cycles`: Proves global/subgrid per-tile strict monotonicity and proves by induction on path length that `O(|E|)` topological-rank certificates forbid cycles of any length across NoC0/NoC1/credit channels.
+  9. `thm_stage_contracts_zero_cross_stage_write_alias` & `thm_static_loop_inductive_soundness`: Proves zero cross-stage write aliasing and strict `O(1)` inductive safety over arbitrary `trip_count`.
+  10. `thm_summa_2d_disjoint_grid_ownership` & `thm_spatial_halo_1hop_neighbor_and_l1_bounds`: Proves injective 2D-SUMMA grid ownership with NoC0 A / NoC1 W isolation and 1-hop spatial halo neighbor/L1 safety.
 
 ### 2. Kani Bounded Model Checking (CBMC + CaDiCaL SAT/SMT)
 
 - Source: `verifier/at_verify_rs/src/kernel.rs` (`#[cfg(kani)] mod kani_proofs`)
-- Result: **`19/19` harnesses `VERIFICATION:- SUCCESSFUL`**, 0 failures
+- Result: **`28/28` harnesses `VERIFICATION:- SUCCESSFUL`**, 0 failures
 - Verifies directly on the compiled production Rust code (`src/kernel.rs`):
   - Absence of integer overflow, panic, or out-of-bounds indexing.
   - End-to-end soundness of `verify_core_schedule` across symbolic regions, NoC ops, TRISC dispatches, overlays, monotonic barriers, and sorted shard partitions.

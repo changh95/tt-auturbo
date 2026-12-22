@@ -22,6 +22,24 @@ pub const CAP_WO: u8 = 2;
 pub const CAP_APPEND_SLICE: u8 = 3;
 pub const CAP_PING_PONG: u8 = 4;
 
+pub const AT_MAX_TILES: u64 = 128;
+
+pub const COLLECTIVE_CH_NOC0: u8 = 0;
+pub const COLLECTIVE_CH_NOC1: u8 = 1;
+pub const COLLECTIVE_CH_CREDIT: u8 = 2;
+
+pub const BH_REPLAY_BUF_MAX: u64 = 32;
+pub const BH_BFP_MAX_SUBSTRIP_K_TILES: u64 = 256;
+pub const BH_BFP_K_TILE_MULT: u64 = 4;
+pub const BH_SETADCXX_MAX_ROWS: u64 = 64;
+pub const BH_SETADCXX_ROW_MULT: u64 = 8;
+pub const BH_DST_HALF_MAX_ROWS: u64 = 256;
+
+pub const PACK_FMT_FP32: u8 = 0;
+pub const PACK_FMT_BF16: u8 = 5;
+pub const PACK_FMT_BFP8: u8 = 6;
+pub const PACK_FMT_BFP4: u8 = 7;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TargetSpecCore {
     pub usable_tiles: u64,
@@ -168,6 +186,136 @@ pub struct OverlayOp {
 pub struct ShardSpan {
     pub strip_start: u64,
     pub strip_count: u64,
+}
+
+/// 128-bit active tile bitmask representing tiles 0..127 (Blackhole 120 usable tiles, AT_MAX_TILES=128).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileMask {
+    pub lo: u64,
+    pub hi: u64,
+}
+
+impl TileMask {
+    #[inline]
+    pub const fn empty() -> Self {
+        Self { lo: 0, hi: 0 }
+    }
+
+    #[inline]
+    pub const fn from_tile(tile_idx: u64) -> Self {
+        if tile_idx < 64 {
+            Self { lo: 1u64 << tile_idx, hi: 0 }
+        } else if tile_idx < AT_MAX_TILES {
+            Self { lo: 0, hi: 1u64 << (tile_idx - 64) }
+        } else {
+            Self { lo: 0, hi: 0 }
+        }
+    }
+
+    #[inline]
+    pub const fn from_active_tiles(n: u64) -> Self {
+        if n == 0 {
+            Self { lo: 0, hi: 0 }
+        } else if n < 64 {
+            Self { lo: (1u64 << n) - 1, hi: 0 }
+        } else if n == 64 {
+            Self { lo: u64::MAX, hi: 0 }
+        } else if n < AT_MAX_TILES {
+            Self { lo: u64::MAX, hi: (1u64 << (n - 64)) - 1 }
+        } else {
+            Self { lo: u64::MAX, hi: u64::MAX }
+        }
+    }
+
+    #[inline]
+    pub const fn is_non_empty(&self) -> bool {
+        (self.lo | self.hi) != 0
+    }
+
+    #[inline]
+    pub const fn is_subset_of(&self, other: TileMask) -> bool {
+        (self.lo & !other.lo) == 0 && (self.hi & !other.hi) == 0
+    }
+
+    #[inline]
+    pub const fn intersects(&self, other: TileMask) -> bool {
+        ((self.lo & other.lo) | (self.hi & other.hi)) != 0
+    }
+
+    #[inline]
+    pub const fn contains_tile(&self, tile_idx: u64) -> bool {
+        if tile_idx < 64 {
+            ((self.lo >> tile_idx) & 1u64) != 0
+        } else if tile_idx < AT_MAX_TILES {
+            ((self.hi >> (tile_idx - 64)) & 1u64) != 0
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub const fn union(&self, other: TileMask) -> Self {
+        Self { lo: self.lo | other.lo, hi: self.hi | other.hi }
+    }
+}
+
+/// Partial / subgrid synchronization barrier scoped to a 128-bit `TileMask`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubgridBarrier {
+    pub seq_id: u64,
+    pub mask: TileMask,
+    pub bounded_wait: bool,
+}
+
+/// Directed channel dependency edge across NoC0 (0), NoC1 (1), or Credit/Sync (2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CollectiveEdge {
+    pub src: u32,
+    pub dst: u32,
+    pub noc_id: u8,
+}
+
+/// Blackhole v0.3 (M2) TRISC microkernel hardware-limit step descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TriscStepV2 {
+    pub t0_trips: u64,
+    pub t1_trips: u64,
+    pub t2_trips: u64,
+    pub replay_len: u64,
+    pub substrip_k_tiles: u64,
+    pub nt_rows: u64,
+    pub dual_dst: bool,
+    pub dst_rows_half0: u64,
+    pub dst_rows_half1: u64,
+    pub out_format: u8,
+    pub single_cb_producer: bool,
+    pub bounded_wait: bool,
+}
+
+/// 2D SUMMA distributed matmul grid and Dual-NoC A/W multicast specification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Summa2DSpec {
+    pub p_rows: u64,
+    pub p_cols: u64,
+    pub active_tiles: u64,
+    pub m_blocks: u64,
+    pub n_blocks: u64,
+    pub k_blocks: u64,
+    pub a_mcast_noc: u8,
+    pub w_mcast_noc: u8,
+    pub l1_buf_bytes: u64,
+    pub l1_budget: u64,
+}
+
+/// 1-hop 2D spatial halo strip partition specification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpatialHaloSpec {
+    pub h_in: u64,
+    pub grid_rows: u64,
+    pub halo_top: u64,
+    pub halo_bottom: u64,
+    pub row_bytes: u64,
+    pub l1_budget: u64,
 }
 
 /// True iff half-open ranges [a0, a1) and [b0, b1) overlap.
@@ -811,6 +959,271 @@ pub fn verify_core_schedule_v2(
     )
 }
 
+/// Level 3 (M2): Partial / subgrid barrier soundness checker over 128-bit `TileMask`.
+/// Every barrier must be non-empty, positive in `seq_id`, a subset of `active_mask`,
+/// bounded (when required), and strictly monotonic across EVERY overlapping tile pair.
+/// Disjoint subgrids (e.g., 10 concurrent row barriers) may share the same `seq_id`.
+pub fn check_subgrid_barriers_safe(
+    barriers: &[SubgridBarrier],
+    active_mask: TileMask,
+    require_bounded: bool,
+) -> bool {
+    let n = barriers.len();
+    let mut i = 0;
+    while i < n {
+        let b = &barriers[i];
+        if b.seq_id == 0 {
+            return false;
+        }
+        if !b.mask.is_non_empty() {
+            return false;
+        }
+        if !b.mask.is_subset_of(active_mask) {
+            return false;
+        }
+        if require_bounded && !b.bounded_wait {
+            return false;
+        }
+        let mut j = i + 1;
+        while j < n {
+            let bj = &barriers[j];
+            if b.mask.intersects(bj.mask) && b.seq_id >= bj.seq_id {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Level 3 (M2): Strict O(|E|) topological-rank collective deadlock-freedom certificate.
+/// Checks `ranks.len() == num_nodes`, in-bounds edge endpoints, valid channel (`0=NoC0,
+/// 1=NoC1, 2=Credit/Sync`), and `ranks[src] < ranks[dst]` for every edge.
+pub fn check_collective_dag_acyclic(
+    num_nodes: u32,
+    ranks: &[u64],
+    edges: &[CollectiveEdge],
+) -> bool {
+    if ranks.len() != (num_nodes as usize) {
+        return false;
+    }
+    let mut i = 0;
+    while i < edges.len() {
+        let e = &edges[i];
+        if e.src >= num_nodes || e.dst >= num_nodes {
+            return false;
+        }
+        if e.noc_id > COLLECTIVE_CH_CREDIT {
+            return false;
+        }
+        if ranks[e.src as usize] >= ranks[e.dst as usize] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// True iff `fmt` is a supported Blackhole hardware PACR output format (`0=FP32, 5=BF16, 6=BFP8, 7=BFP4`).
+#[inline]
+pub const fn pack_format_valid(fmt: u8) -> bool {
+    fmt == PACK_FMT_FP32
+        || fmt == PACK_FMT_BF16
+        || fmt == PACK_FMT_BFP8
+        || fmt == PACK_FMT_BFP4
+}
+
+/// Level 2 (M2): Blackhole microkernel hardware limits checker (`TriscStepV2`).
+/// Enforces equal T0/T1/T2 trips, 32-entry `TTI_REPLAY` buffer limit, 65,536-datum BFP unpacker
+/// substrip limit (`1..=256`, multiple of 4), 64-row `SETADCXX` limit (`1..=64`, multiple of 8),
+/// non-aliasing DST double-buffering (`half0 <= 256`, `half1 <= 256`), valid PACR format,
+/// single CB producer, and bounded wait.
+#[inline]
+pub const fn check_trisc_step_v2_safe(spec: &TargetSpecCore, st: &TriscStepV2) -> bool {
+    if spec.require_trisc_equal_trips && !(st.t0_trips == st.t1_trips && st.t1_trips == st.t2_trips) {
+        return false;
+    }
+    if st.replay_len > BH_REPLAY_BUF_MAX {
+        return false;
+    }
+    if st.substrip_k_tiles == 0
+        || st.substrip_k_tiles > BH_BFP_MAX_SUBSTRIP_K_TILES
+        || (st.substrip_k_tiles % BH_BFP_K_TILE_MULT) != 0
+    {
+        return false;
+    }
+    if st.nt_rows == 0
+        || st.nt_rows > BH_SETADCXX_MAX_ROWS
+        || (st.nt_rows % BH_SETADCXX_ROW_MULT) != 0
+    {
+        return false;
+    }
+    if st.dst_rows_half0 > BH_DST_HALF_MAX_ROWS || st.dst_rows_half1 > BH_DST_HALF_MAX_ROWS {
+        return false;
+    }
+    if !pack_format_valid(st.out_format) {
+        return false;
+    }
+    if spec.require_single_cb_producer && !st.single_cb_producer {
+        return false;
+    }
+    if spec.require_bounded_waits && !st.bounded_wait {
+        return false;
+    }
+    true
+}
+
+pub fn check_trisc_v2_safe(spec: &TargetSpecCore, steps: &[TriscStepV2]) -> bool {
+    let mut i = 0;
+    while i < steps.len() {
+        if !check_trisc_step_v2_safe(spec, &steps[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Level 4 (M2): 2D SUMMA grid ownership, Dual-NoC A/W multicast isolation, and L1 fit checker.
+#[inline]
+pub const fn check_summa_2d_safe(s: &Summa2DSpec) -> bool {
+    if s.p_rows == 0 || s.p_cols == 0 {
+        return false;
+    }
+    let grid_tiles = match s.p_rows.checked_mul(s.p_cols) {
+        Some(v) => v,
+        None => return false,
+    };
+    if grid_tiles > s.active_tiles {
+        return false;
+    }
+    if s.m_blocks == 0 || s.n_blocks == 0 || s.k_blocks == 0 {
+        return false;
+    }
+    if s.a_mcast_noc != COLLECTIVE_CH_NOC0 || s.w_mcast_noc != COLLECTIVE_CH_NOC1 {
+        return false;
+    }
+    s.l1_buf_bytes <= s.l1_budget
+}
+
+pub fn check_summa_2d_plans_safe(plans: &[Summa2DSpec]) -> bool {
+    let mut i = 0;
+    while i < plans.len() {
+        if !check_summa_2d_safe(&plans[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Level 4 (M2): 1-hop 2D spatial halo strip partition and L1 budget soundness checker.
+#[inline]
+pub const fn check_spatial_halo_safe(s: &SpatialHaloSpec) -> bool {
+    if s.grid_rows == 0 || s.h_in < s.grid_rows {
+        return false;
+    }
+    if s.row_bytes == 0 || (s.row_bytes % 16) != 0 {
+        return false;
+    }
+    let min_local_rows = s.h_in / s.grid_rows;
+    let rem = s.h_in % s.grid_rows;
+    let max_local_rows = if rem == 0 {
+        min_local_rows
+    } else {
+        match min_local_rows.checked_add(1) {
+            Some(v) => v,
+            None => return false,
+        }
+    };
+    if s.halo_top > min_local_rows || s.halo_bottom > min_local_rows {
+        return false;
+    }
+    let with_top = match max_local_rows.checked_add(s.halo_top) {
+        Some(v) => v,
+        None => return false,
+    };
+    let total_strip_rows = match with_top.checked_add(s.halo_bottom) {
+        Some(v) => v,
+        None => return false,
+    };
+    let strip_bytes = match total_strip_rows.checked_mul(s.row_bytes) {
+        Some(v) => v,
+        None => return false,
+    };
+    strip_bytes <= s.l1_budget
+}
+
+pub fn check_spatial_halos_safe(halos: &[SpatialHaloSpec]) -> bool {
+    let mut i = 0;
+    while i < halos.len() {
+        if !check_spatial_halo_safe(&halos[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// End-to-end v0.3 (M2) core verification combining all v0.1 + v0.2 (M1) + v0.3 (M2) invariants.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_core_schedule_v3(
+    spec: &TargetSpecCore,
+    frame: &L1Frame,
+    batch_size: u64,
+    active_tiles: u64,
+    regions: &[Region],
+    stage_caps: &[StageCap],
+    static_loops: &[StaticLoopSpec],
+    noc_ops: &[NocOp],
+    trisc_steps: &[TriscStep],
+    trisc_steps_v2: &[TriscStepV2],
+    overlays: &[OverlayOp],
+    barrier_seqs: &[u64],
+    subgrid_barriers: &[SubgridBarrier],
+    dag_num_nodes: u32,
+    dag_ranks: &[u64],
+    dag_edges: &[CollectiveEdge],
+    summa_plans: &[Summa2DSpec],
+    spatial_halos: &[SpatialHaloSpec],
+    shard_plans: &[(u64, &[ShardSpan])],
+) -> bool {
+    if !verify_core_schedule_v2(
+        spec,
+        frame,
+        batch_size,
+        active_tiles,
+        regions,
+        stage_caps,
+        static_loops,
+        noc_ops,
+        trisc_steps,
+        overlays,
+        barrier_seqs,
+        shard_plans,
+    ) {
+        return false;
+    }
+    let active_mask = TileMask::from_active_tiles(active_tiles);
+    if !check_subgrid_barriers_safe(subgrid_barriers, active_mask, spec.require_bounded_waits) {
+        return false;
+    }
+    if !check_collective_dag_acyclic(dag_num_nodes, dag_ranks, dag_edges) {
+        return false;
+    }
+    if !check_trisc_v2_safe(spec, trisc_steps_v2) {
+        return false;
+    }
+    if !check_summa_2d_plans_safe(summa_plans) {
+        return false;
+    }
+    if !check_spatial_halos_safe(spatial_halos) {
+        return false;
+    }
+    true
+}
+
 // =============================================================================
 // Kani Bounded Model Checking Proof Harnesses (CBMC + SAT/SMT)
 // Run via: cargo kani
@@ -902,6 +1315,46 @@ pub mod kani_proofs {
         ShardSpan {
             strip_start: kani::any(),
             strip_count: kani::any(),
+        }
+    }
+
+    fn any_tile_mask() -> TileMask {
+        TileMask {
+            lo: kani::any(),
+            hi: kani::any(),
+        }
+    }
+
+    fn any_subgrid_barrier() -> SubgridBarrier {
+        SubgridBarrier {
+            seq_id: kani::any(),
+            mask: any_tile_mask(),
+            bounded_wait: kani::any(),
+        }
+    }
+
+    fn any_collective_edge() -> CollectiveEdge {
+        CollectiveEdge {
+            src: kani::any(),
+            dst: kani::any(),
+            noc_id: kani::any(),
+        }
+    }
+
+    fn any_trisc_step_v2() -> TriscStepV2 {
+        TriscStepV2 {
+            t0_trips: kani::any(),
+            t1_trips: kani::any(),
+            t2_trips: kani::any(),
+            replay_len: kani::any(),
+            substrip_k_tiles: kani::any(),
+            nt_rows: kani::any(),
+            dual_dst: kani::any(),
+            dst_rows_half0: kani::any(),
+            dst_rows_half1: kani::any(),
+            out_format: kani::any(),
+            single_cb_producer: kani::any(),
+            bounded_wait: kani::any(),
         }
     }
 
@@ -1277,6 +1730,313 @@ pub mod kani_proofs {
                 && self.l1_end <= spec.l1_bytes
         }
     }
+
+    #[kani::proof]
+    pub fn proof_tile_mask_subset_and_active_bounds() {
+        let n: u64 = kani::any();
+        let t: u64 = kani::any();
+        kani::assume(n <= AT_MAX_TILES && t < AT_MAX_TILES);
+        let active = TileMask::from_active_tiles(n);
+        assert_eq!(active.contains_tile(t), t < n);
+
+        let a = any_tile_mask();
+        let b = any_tile_mask();
+        if a.is_subset_of(b) && a.contains_tile(t) {
+            assert!(b.contains_tile(t));
+        }
+        if a.contains_tile(t) && b.contains_tile(t) {
+            assert!(a.intersects(b));
+        }
+    }
+
+    #[kani::proof]
+    pub fn proof_subgrid_barriers_per_tile_strict_mono_and_oob_3() {
+        let active_tiles: u64 = kani::any();
+        kani::assume(active_tiles <= 120);
+        let active_mask = TileMask::from_active_tiles(active_tiles);
+        let bars = [
+            any_subgrid_barrier(),
+            any_subgrid_barrier(),
+            any_subgrid_barrier(),
+        ];
+        if check_subgrid_barriers_safe(&bars, active_mask, true) {
+            let i: usize = kani::any();
+            let j: usize = kani::any();
+            let t: u64 = kani::any();
+            kani::assume(i < 3 && j < 3 && t < AT_MAX_TILES);
+            assert!(bars[i].seq_id > 0);
+            assert!(bars[i].mask.is_non_empty());
+            assert!(bars[i].bounded_wait);
+            if bars[i].mask.contains_tile(t) {
+                assert!(t < active_tiles);
+            }
+            if i < j && bars[i].mask.contains_tile(t) && bars[j].mask.contains_tile(t) {
+                assert!(bars[i].seq_id < bars[j].seq_id);
+            }
+        }
+    }
+
+    #[kani::proof]
+    pub fn proof_collective_dag_acyclic_forbids_cycles_4() {
+        let ranks: [u64; 4] = kani::any();
+        let edges = [
+            any_collective_edge(),
+            any_collective_edge(),
+            any_collective_edge(),
+            any_collective_edge(),
+        ];
+        if check_collective_dag_acyclic(4, &ranks, &edges) {
+            let i0: usize = kani::any();
+            let i1: usize = kani::any();
+            let i2: usize = kani::any();
+            let i3: usize = kani::any();
+            kani::assume(i0 < 4 && i1 < 4 && i2 < 4 && i3 < 4);
+            let e0 = edges[i0];
+            let e1 = edges[i1];
+            let e2 = edges[i2];
+            let e3 = edges[i3];
+            assert!(e0.src < 4 && e0.dst < 4 && e0.noc_id <= COLLECTIVE_CH_CREDIT);
+            // No 1-cycle (self-loop)
+            assert_ne!(e0.src, e0.dst);
+            // No 2-cycle
+            if e0.dst == e1.src {
+                assert_ne!(e1.dst, e0.src);
+            }
+            // No 3-cycle
+            if e0.dst == e1.src && e1.dst == e2.src {
+                assert_ne!(e2.dst, e0.src);
+            }
+            // No 4-cycle
+            if e0.dst == e1.src && e1.dst == e2.src && e2.dst == e3.src {
+                assert_ne!(e3.dst, e0.src);
+            }
+        }
+    }
+
+    #[kani::proof]
+    pub fn proof_trisc_step_v2_blackhole_limits_soundness() {
+        let spec = TargetSpecCore::blackhole_p150();
+        let st = any_trisc_step_v2();
+        if check_trisc_step_v2_safe(&spec, &st) {
+            assert_eq!(st.t0_trips, st.t1_trips);
+            assert_eq!(st.t1_trips, st.t2_trips);
+            assert!(st.replay_len <= BH_REPLAY_BUF_MAX);
+            assert!(st.substrip_k_tiles >= 1 && st.substrip_k_tiles <= BH_BFP_MAX_SUBSTRIP_K_TILES);
+            assert_eq!(st.substrip_k_tiles % BH_BFP_K_TILE_MULT, 0);
+            assert!(st.substrip_k_tiles * 256 <= 65536);
+            assert!(st.nt_rows >= 1 && st.nt_rows <= BH_SETADCXX_MAX_ROWS);
+            assert_eq!(st.nt_rows % BH_SETADCXX_ROW_MULT, 0);
+            assert!(st.dst_rows_half0 <= BH_DST_HALF_MAX_ROWS);
+            assert!(st.dst_rows_half1 <= BH_DST_HALF_MAX_ROWS);
+            assert!(ranges_disjoint(0, st.dst_rows_half0, 256, 256 + st.dst_rows_half1));
+            assert!(256 + st.dst_rows_half1 <= 512);
+            assert!(pack_format_valid(st.out_format));
+            assert!(st.single_cb_producer);
+            assert!(st.bounded_wait);
+        }
+    }
+
+    #[kani::proof]
+    pub fn proof_trisc_step_v2_rejects_each_hw_overflow() {
+        let spec = TargetSpecCore::blackhole_p150();
+        let st = any_trisc_step_v2();
+        kani::assume(
+            st.replay_len > BH_REPLAY_BUF_MAX
+                || st.substrip_k_tiles == 0
+                || st.substrip_k_tiles > BH_BFP_MAX_SUBSTRIP_K_TILES
+                || (st.substrip_k_tiles % BH_BFP_K_TILE_MULT) != 0
+                || st.nt_rows == 0
+                || st.nt_rows > BH_SETADCXX_MAX_ROWS
+                || (st.nt_rows % BH_SETADCXX_ROW_MULT) != 0
+                || st.dst_rows_half0 > BH_DST_HALF_MAX_ROWS
+                || st.dst_rows_half1 > BH_DST_HALF_MAX_ROWS
+                || !pack_format_valid(st.out_format),
+        );
+        assert!(!check_trisc_step_v2_safe(&spec, &st));
+    }
+
+    #[kani::proof]
+    pub fn proof_summa_2d_disjoint_grid_and_dual_noc_isolation() {
+        // Bounded grid dimensions keep CBMC SAT solving sub-second (unbounded u64 proved in Verus).
+        let s = Summa2DSpec {
+            p_rows: (kani::any::<u8>() & 0x0F) as u64,
+            p_cols: (kani::any::<u8>() & 0x0F) as u64,
+            active_tiles: kani::any::<u8>() as u64,
+            m_blocks: kani::any::<u16>() as u64,
+            n_blocks: kani::any::<u16>() as u64,
+            k_blocks: kani::any::<u16>() as u64,
+            a_mcast_noc: kani::any(),
+            w_mcast_noc: kani::any(),
+            l1_buf_bytes: kani::any::<u32>() as u64,
+            l1_budget: kani::any::<u32>() as u64,
+        };
+        if check_summa_2d_safe(&s) {
+            let r1 = (kani::any::<u8>() & 0x0F) as u64;
+            let c1 = (kani::any::<u8>() & 0x0F) as u64;
+            let r2 = (kani::any::<u8>() & 0x0F) as u64;
+            let c2 = (kani::any::<u8>() & 0x0F) as u64;
+            kani::assume(r1 < s.p_rows && c1 < s.p_cols && r2 < s.p_rows && c2 < s.p_cols);
+            let t1 = r1 * s.p_cols + c1;
+            let t2 = r2 * s.p_cols + c2;
+            assert!(t1 < s.active_tiles && t2 < s.active_tiles);
+            if r1 != r2 || c1 != c2 {
+                assert_ne!(t1, t2);
+            }
+            assert_eq!(s.a_mcast_noc, COLLECTIVE_CH_NOC0);
+            assert_eq!(s.w_mcast_noc, COLLECTIVE_CH_NOC1);
+            assert_ne!(s.a_mcast_noc, s.w_mcast_noc);
+            assert!(s.l1_buf_bytes <= s.l1_budget);
+        }
+    }
+
+    #[kani::proof]
+    pub fn proof_spatial_halo_1hop_neighbor_and_l1_fit() {
+        // Bounded 7-bit spatial dimensions keep CBMC division circuit sub-second (unbounded proved in Verus).
+        let s = SpatialHaloSpec {
+            h_in: (kani::any::<u8>() & 0x7F) as u64,
+            grid_rows: (kani::any::<u8>() & 0x0F) as u64,
+            halo_top: (kani::any::<u8>() & 0x0F) as u64,
+            halo_bottom: (kani::any::<u8>() & 0x0F) as u64,
+            row_bytes: ((kani::any::<u8>() & 0x3F) as u64) * 16,
+            l1_budget: kani::any::<u32>() as u64,
+        };
+        if check_spatial_halo_safe(&s) {
+            let q = s.h_in / s.grid_rows;
+            let rem = s.h_in % s.grid_rows;
+            let r = (kani::any::<u8>() & 0x0F) as u64;
+            kani::assume(r < s.grid_rows);
+            let row_start = |idx: u64| -> u64 {
+                if idx < rem {
+                    idx * (q + 1)
+                } else {
+                    rem * (q + 1) + (idx - rem) * q
+                }
+            };
+            let row_count = |idx: u64| -> u64 {
+                if idx < rem { q + 1 } else { q }
+            };
+            let st = row_start(r);
+            let cnt = row_count(r);
+            let en = st + cnt;
+            assert!(en <= s.h_in);
+            if r > 0 {
+                let prev_st = row_start(r - 1);
+                assert!(st >= s.halo_top);
+                assert!(st - s.halo_top >= prev_st);
+            }
+            if r + 1 < s.grid_rows {
+                let next_en = row_start(r + 1) + row_count(r + 1);
+                assert!(en + s.halo_bottom <= next_en);
+                assert!(en + s.halo_bottom <= s.h_in);
+            }
+            assert!((cnt + s.halo_top + s.halo_bottom) * s.row_bytes <= s.l1_budget);
+            assert_eq!(s.row_bytes % 16, 0);
+        }
+    }
+
+    #[kani::proof]
+    pub fn proof_spatial_halo_rejects_neighbor_exceed_or_unaligned() {
+        let s = SpatialHaloSpec {
+            h_in: (kani::any::<u8>() & 0x7F) as u64,
+            grid_rows: (kani::any::<u8>() & 0x0F) as u64,
+            halo_top: (kani::any::<u8>() & 0x1F) as u64,
+            halo_bottom: (kani::any::<u8>() & 0x1F) as u64,
+            row_bytes: kani::any::<u16>() as u64,
+            l1_budget: kani::any::<u32>() as u64,
+        };
+        let bad_grid = s.grid_rows == 0 || s.h_in < s.grid_rows;
+        let bad_align = s.row_bytes == 0 || (s.row_bytes % 16) != 0;
+        let bad_halo = !bad_grid && (s.halo_top > s.h_in / s.grid_rows || s.halo_bottom > s.h_in / s.grid_rows);
+        kani::assume(bad_grid || bad_align || bad_halo);
+        assert!(!check_spatial_halo_safe(&s));
+    }
+
+    #[kani::proof]
+    pub fn proof_verify_core_schedule_v3_end_to_end() {
+        let spec = TargetSpecCore::blackhole_p150();
+        let frame = any_l1_frame();
+        let batch_size: u64 = kani::any();
+        let active_tiles: u64 = kani::any();
+        let regs = [any_region(), any_region()];
+        let caps = [any_stage_cap()];
+        let loops = [StaticLoopSpec {
+            trip_count: (kani::any::<u8>() & 0x0F) as u64,
+            base_offset: (kani::any::<u16>() as u64) * 16,
+            step_stride: ((kani::any::<u8>() & 0x3F) as u64) * 16,
+            step_bytes: ((kani::any::<u8>() & 0x3F) as u64) * 16,
+            slot_capacity: kani::any::<u32>() as u64,
+            barrier_seq_start: kani::any::<u32>() as u64,
+            barrier_seq_delta: (kani::any::<u8>() & 0x0F) as u64,
+            ping_pong: kani::any(),
+            l1_align_bytes: 16,
+        }];
+        let nocs = [any_noc_op()];
+        let triscs = [any_trisc_step()];
+        let triscs_v2 = [any_trisc_step_v2()];
+        let ovs = [any_overlay_op()];
+        let bars: [u64; 2] = kani::any();
+        let subgrids = [any_subgrid_barrier(), any_subgrid_barrier()];
+        let dag_ranks: [u64; 3] = kani::any();
+        let dag_edges = [any_collective_edge(), any_collective_edge()];
+        let summa = [Summa2DSpec {
+            p_rows: (kani::any::<u8>() & 0x0F) as u64,
+            p_cols: (kani::any::<u8>() & 0x0F) as u64,
+            active_tiles: kani::any::<u8>() as u64,
+            m_blocks: kani::any::<u16>() as u64,
+            n_blocks: kani::any::<u16>() as u64,
+            k_blocks: kani::any::<u16>() as u64,
+            a_mcast_noc: kani::any(),
+            w_mcast_noc: kani::any(),
+            l1_buf_bytes: kani::any::<u32>() as u64,
+            l1_budget: kani::any::<u32>() as u64,
+        }];
+        let halos = [SpatialHaloSpec {
+            h_in: (kani::any::<u8>() & 0x7F) as u64,
+            grid_rows: (kani::any::<u8>() & 0x0F) as u64,
+            halo_top: (kani::any::<u8>() & 0x0F) as u64,
+            halo_bottom: (kani::any::<u8>() & 0x0F) as u64,
+            row_bytes: ((kani::any::<u8>() & 0x3F) as u64) * 16,
+            l1_budget: kani::any::<u32>() as u64,
+        }];
+        let spans = [any_shard_span(), any_shard_span()];
+        let expected: u64 = kani::any();
+        let plans = [(expected, spans.as_slice())];
+
+        if verify_core_schedule_v3(
+            &spec,
+            &frame,
+            batch_size,
+            active_tiles,
+            &regs,
+            &caps,
+            &loops,
+            &nocs,
+            &triscs,
+            &triscs_v2,
+            &ovs,
+            &bars,
+            &subgrids,
+            3,
+            &dag_ranks,
+            &dag_edges,
+            &summa,
+            &halos,
+            &plans,
+        ) {
+            assert_eq!(batch_size, 1);
+            assert!(active_tiles >= 1 && active_tiles <= 120);
+            assert!(triscs_v2[0].replay_len <= 32);
+            assert!(triscs_v2[0].dst_rows_half0 <= 256 && triscs_v2[0].dst_rows_half1 <= 256);
+            assert!(pack_format_valid(triscs_v2[0].out_format));
+            assert_eq!(summa[0].a_mcast_noc, 0);
+            assert_eq!(summa[0].w_mcast_noc, 1);
+            assert!(halos[0].grid_rows >= 1 && halos[0].h_in >= halos[0].grid_rows);
+            if subgrids[0].mask.intersects(subgrids[1].mask) {
+                assert!(subgrids[0].seq_id < subgrids[1].seq_id);
+            }
+            assert_ne!(dag_edges[0].src, dag_edges[0].dst);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1509,6 +2269,219 @@ mod tests {
         assert!(!check_shards_cover_sorted(
             8,
             &[ShardSpan { strip_start: 0, strip_count: 3 }, ShardSpan { strip_start: 4, strip_count: 4 }]
+        ));
+    }
+
+    #[test]
+    fn validates_tile_mask_and_subgrid_barriers() {
+        let active_120 = TileMask::from_active_tiles(120);
+        assert!(active_120.is_non_empty());
+        assert!(active_120.contains_tile(0));
+        assert!(active_120.contains_tile(63));
+        assert!(active_120.contains_tile(64));
+        assert!(active_120.contains_tile(119));
+        assert!(!active_120.contains_tile(120));
+        assert!(!active_120.contains_tile(127));
+
+        // 10 independent 12-tile row subgrid barriers sharing seq_id=1 concurrently,
+        // followed by a full-grid barrier at seq_id=2.
+        let mut bars = Vec::new();
+        for row in 0..10u64 {
+            let mut m = TileMask::empty();
+            for col in 0..12u64 {
+                m = m.union(TileMask::from_tile(row * 12 + col));
+            }
+            bars.push(SubgridBarrier { seq_id: 1, mask: m, bounded_wait: true });
+        }
+        bars.push(SubgridBarrier { seq_id: 2, mask: active_120, bounded_wait: true });
+        assert!(check_subgrid_barriers_safe(&bars, active_120, true));
+
+        // Overlapping tiles with non-monotonic seq_id must fail.
+        let overlap_bad = [
+            SubgridBarrier { seq_id: 2, mask: TileMask::from_tile(0).union(TileMask::from_tile(1)), bounded_wait: true },
+            SubgridBarrier { seq_id: 2, mask: TileMask::from_tile(1).union(TileMask::from_tile(2)), bounded_wait: true },
+        ];
+        assert!(!check_subgrid_barriers_safe(&overlap_bad, active_120, true));
+
+        // Out-of-grid tile (tile 120 when active_tiles=120) must fail.
+        let oob_bad = [SubgridBarrier { seq_id: 1, mask: TileMask::from_tile(120), bounded_wait: true }];
+        assert!(!check_subgrid_barriers_safe(&oob_bad, active_120, true));
+
+        // Empty mask or unbounded wait must fail.
+        let empty_bad = [SubgridBarrier { seq_id: 1, mask: TileMask::empty(), bounded_wait: true }];
+        assert!(!check_subgrid_barriers_safe(&empty_bad, active_120, true));
+        let unb_bad = [SubgridBarrier { seq_id: 1, mask: TileMask::from_tile(0), bounded_wait: false }];
+        assert!(!check_subgrid_barriers_safe(&unb_bad, active_120, true));
+    }
+
+    #[test]
+    fn validates_collective_dag_topo_rank_acyclic() {
+        let ranks = [10, 20, 30, 40];
+        let ok_edges = [
+            CollectiveEdge { src: 0, dst: 1, noc_id: COLLECTIVE_CH_NOC0 },
+            CollectiveEdge { src: 1, dst: 2, noc_id: COLLECTIVE_CH_NOC1 },
+            CollectiveEdge { src: 2, dst: 3, noc_id: COLLECTIVE_CH_CREDIT },
+            CollectiveEdge { src: 0, dst: 3, noc_id: COLLECTIVE_CH_NOC0 },
+        ];
+        assert!(check_collective_dag_acyclic(4, &ranks, &ok_edges));
+
+        // Cycle / non-increasing rank rejected.
+        let bad_cycle = [
+            CollectiveEdge { src: 0, dst: 1, noc_id: COLLECTIVE_CH_NOC0 },
+            CollectiveEdge { src: 1, dst: 2, noc_id: COLLECTIVE_CH_NOC1 },
+            CollectiveEdge { src: 2, dst: 0, noc_id: COLLECTIVE_CH_CREDIT },
+        ];
+        assert!(!check_collective_dag_acyclic(4, &ranks, &bad_cycle));
+
+        // Invalid channel (> 2) rejected.
+        let bad_ch = [CollectiveEdge { src: 0, dst: 1, noc_id: 3 }];
+        assert!(!check_collective_dag_acyclic(4, &ranks, &bad_ch));
+
+        // Out-of-bounds node or rank length mismatch rejected.
+        let bad_node = [CollectiveEdge { src: 0, dst: 4, noc_id: 0 }];
+        assert!(!check_collective_dag_acyclic(4, &ranks, &bad_node));
+        assert!(!check_collective_dag_acyclic(5, &ranks, &ok_edges));
+    }
+
+    #[test]
+    fn validates_trisc_step_v2_blackhole_limits() {
+        let spec = TargetSpecCore::blackhole_p150();
+        let ok = TriscStepV2 {
+            t0_trips: 8,
+            t1_trips: 8,
+            t2_trips: 8,
+            replay_len: 32,
+            substrip_k_tiles: 256,
+            nt_rows: 64,
+            dual_dst: true,
+            dst_rows_half0: 256,
+            dst_rows_half1: 256,
+            out_format: PACK_FMT_BFP8,
+            single_cb_producer: true,
+            bounded_wait: true,
+        };
+        assert!(check_trisc_step_v2_safe(&spec, &ok));
+        assert!(check_trisc_step_v2_safe(&spec, &TriscStepV2 { out_format: PACK_FMT_FP32, ..ok }));
+        assert!(check_trisc_step_v2_safe(&spec, &TriscStepV2 { out_format: PACK_FMT_BF16, ..ok }));
+        assert!(check_trisc_step_v2_safe(&spec, &TriscStepV2 { out_format: PACK_FMT_BFP4, ..ok }));
+
+        assert!(!check_trisc_step_v2_safe(&spec, &TriscStepV2 { replay_len: 33, ..ok }));
+        assert!(!check_trisc_step_v2_safe(&spec, &TriscStepV2 { substrip_k_tiles: 0, ..ok }));
+        assert!(!check_trisc_step_v2_safe(&spec, &TriscStepV2 { substrip_k_tiles: 260, ..ok }));
+        assert!(!check_trisc_step_v2_safe(&spec, &TriscStepV2 { substrip_k_tiles: 6, ..ok }));
+        assert!(!check_trisc_step_v2_safe(&spec, &TriscStepV2 { nt_rows: 0, ..ok }));
+        assert!(!check_trisc_step_v2_safe(&spec, &TriscStepV2 { nt_rows: 72, ..ok }));
+        assert!(!check_trisc_step_v2_safe(&spec, &TriscStepV2 { nt_rows: 12, ..ok }));
+        assert!(!check_trisc_step_v2_safe(&spec, &TriscStepV2 { dst_rows_half0: 257, ..ok }));
+        assert!(!check_trisc_step_v2_safe(&spec, &TriscStepV2 { dst_rows_half1: 257, ..ok }));
+        assert!(!check_trisc_step_v2_safe(&spec, &TriscStepV2 { out_format: 3, ..ok }));
+        assert!(!check_trisc_step_v2_safe(&spec, &TriscStepV2 { t2_trips: 7, ..ok }));
+        assert!(!check_trisc_step_v2_safe(&spec, &TriscStepV2 { single_cb_producer: false, ..ok }));
+        assert!(!check_trisc_step_v2_safe(&spec, &TriscStepV2 { bounded_wait: false, ..ok }));
+    }
+
+    #[test]
+    fn validates_summa_2d_and_spatial_halo_partition() {
+        let summa_ok = Summa2DSpec {
+            p_rows: 10,
+            p_cols: 12,
+            active_tiles: 120,
+            m_blocks: 4,
+            n_blocks: 8,
+            k_blocks: 16,
+            a_mcast_noc: COLLECTIVE_CH_NOC0,
+            w_mcast_noc: COLLECTIVE_CH_NOC1,
+            l1_buf_bytes: 262_144,
+            l1_budget: 524_288,
+        };
+        assert!(check_summa_2d_safe(&summa_ok));
+        assert!(!check_summa_2d_safe(&Summa2DSpec { p_rows: 11, ..summa_ok }));
+        assert!(!check_summa_2d_safe(&Summa2DSpec { p_rows: u64::MAX, p_cols: 2, ..summa_ok }));
+        assert!(!check_summa_2d_safe(&Summa2DSpec { w_mcast_noc: 0, ..summa_ok }));
+        assert!(!check_summa_2d_safe(&Summa2DSpec { a_mcast_noc: 1, ..summa_ok }));
+        assert!(!check_summa_2d_safe(&Summa2DSpec { l1_buf_bytes: 524_289, ..summa_ok }));
+        assert!(!check_summa_2d_safe(&Summa2DSpec { k_blocks: 0, ..summa_ok }));
+
+        // 10 rows over 4 grid_rows -> min_local_rows=2, max_local_rows=3, total_strip=3+1+2=6 rows * 512 B = 3072 B.
+        let halo_ok = SpatialHaloSpec {
+            h_in: 10,
+            grid_rows: 4,
+            halo_top: 1,
+            halo_bottom: 2,
+            row_bytes: 512,
+            l1_budget: 3072,
+        };
+        assert!(check_spatial_halo_safe(&halo_ok));
+        assert!(!check_spatial_halo_safe(&SpatialHaloSpec { halo_top: 3, ..halo_ok }));
+        assert!(!check_spatial_halo_safe(&SpatialHaloSpec { halo_bottom: 3, ..halo_ok }));
+        assert!(!check_spatial_halo_safe(&SpatialHaloSpec { l1_budget: 3056, ..halo_ok }));
+        assert!(!check_spatial_halo_safe(&SpatialHaloSpec { row_bytes: 516, ..halo_ok }));
+        assert!(!check_spatial_halo_safe(&SpatialHaloSpec { h_in: 3, ..halo_ok }));
+        assert!(!check_spatial_halo_safe(&SpatialHaloSpec { grid_rows: 0, ..halo_ok }));
+    }
+
+    #[test]
+    fn validates_verify_core_schedule_v3_end_to_end() {
+        let spec = TargetSpecCore::blackhole_p150();
+        let frame = L1Frame::blackhole_p150();
+        let regs = [
+            Region { addr: 0x03_0000, size: 4096, life_start: 0, life_end: 2, persistent: false, is_firmware: false },
+            Region { addr: 0x04_0000, size: 4096, life_start: 0, life_end: 2, persistent: false, is_firmware: false },
+        ];
+        let caps = [
+            StageCap { stage_idx: 0, slot_id: 0, cap: CAP_WO, slice_offset: 0, slice_len: 2048, slot_capacity: 4096 },
+        ];
+        let loops = [StaticLoopSpec {
+            trip_count: 10,
+            base_offset: 0,
+            step_stride: 0,
+            step_bytes: 1024,
+            slot_capacity: 2048,
+            barrier_seq_start: 1,
+            barrier_seq_delta: 2,
+            ping_pong: true,
+            l1_align_bytes: 16,
+        }];
+        let nocs = [NocOp {
+            direction: NOC_DIR_READ, noc_id: 0, is_dram_src: true, is_dram_dst: false, size_bytes: 4096,
+            guard_kind: GUARD_GLOBAL_LANDED_NOC0, linked_mcast: false, acked_mcast: true, bounded_wait: true, used_after: true,
+        }];
+        let triscs = [TriscStep { t0_trips: 4, t1_trips: 4, t2_trips: 4, single_cb_producer: true, bounded_wait: true }];
+        let triscs_v2 = [TriscStepV2 {
+            t0_trips: 4, t1_trips: 4, t2_trips: 4, replay_len: 16, substrip_k_tiles: 128, nt_rows: 32,
+            dual_dst: true, dst_rows_half0: 128, dst_rows_half1: 128, out_format: PACK_FMT_BF16,
+            single_cb_producer: true, bounded_wait: true,
+        }];
+        let ovs = [OverlayOp { slot_addr: 0x01_0000, size_bytes: 4096, icache_invalidated: true }];
+        let bars = [1, 2];
+        let subgrids = [
+            SubgridBarrier { seq_id: 1, mask: TileMask::from_tile(0).union(TileMask::from_tile(1)), bounded_wait: true },
+            SubgridBarrier { seq_id: 1, mask: TileMask::from_tile(2).union(TileMask::from_tile(3)), bounded_wait: true },
+        ];
+        let dag_ranks = [0, 1, 2];
+        let dag_edges = [
+            CollectiveEdge { src: 0, dst: 1, noc_id: 0 },
+            CollectiveEdge { src: 1, dst: 2, noc_id: 1 },
+        ];
+        let summa = [Summa2DSpec {
+            p_rows: 2, p_cols: 2, active_tiles: 4, m_blocks: 2, n_blocks: 2, k_blocks: 4,
+            a_mcast_noc: 0, w_mcast_noc: 1, l1_buf_bytes: 4096, l1_budget: 8192,
+        }];
+        let halos = [SpatialHaloSpec {
+            h_in: 16, grid_rows: 4, halo_top: 1, halo_bottom: 1, row_bytes: 256, l1_budget: 4096,
+        }];
+        let spans = [ShardSpan { strip_start: 0, strip_count: 4 }];
+        let plans = [(4, spans.as_slice())];
+
+        assert!(verify_core_schedule_v3(
+            &spec, &frame, 1, 4, &regs, &caps, &loops, &nocs, &triscs, &triscs_v2, &ovs, &bars,
+            &subgrids, 3, &dag_ranks, &dag_edges, &summa, &halos, &plans,
+        ));
+        // Mutating replay_len to 33 must fail v3 verification.
+        let bad_v2 = [TriscStepV2 { replay_len: 33, ..triscs_v2[0] }];
+        assert!(!verify_core_schedule_v3(
+            &spec, &frame, 1, 4, &regs, &caps, &loops, &nocs, &triscs, &bad_v2, &ovs, &bars,
+            &subgrids, 3, &dag_ranks, &dag_edges, &summa, &halos, &plans,
         ));
     }
 }

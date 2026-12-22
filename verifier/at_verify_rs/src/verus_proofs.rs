@@ -2,7 +2,7 @@
 //! Verus Deductive Formal Verification (Z3 SMT) for tt-auturbo Stage 4 (`at-verify-rs`).
 //!
 //! Proves unbounded (∀) soundness of the executable Rust verification kernel
-//! (`check_* == true ==> spec_*_safe(...)`) and universal Blackhole p150 v0.2 (M1)
+//! (`check_* == true ==> spec_*_safe(...)`) and universal Blackhole p150 v0.3 (M2)
 //! silicon safety metatheorems with zero axioms, zero assumes, zero admits, and zero external_body:
 //!   - 5-band L1Frame monotonicity & pairwise band disjointness
 //!   - O(R log R) sweep-line soundness, completeness, and permutation equivalence
@@ -10,6 +10,10 @@
 //!   - O(1) StaticLoop mathematical induction over arbitrary trip_count (10..10^9+)
 //!   - Dual-NoC (NoC 0 Read / NoC 1 Write) protocol & per-NoC Design (A) read guards
 //!   - SYS-1419 tail-safe 16 KiB bulk DRAM chunking termination & safety theorem
+//!   - 128-bit TileMask subgrid barriers (per-tile strict monotonicity & zero OOB tiles)
+//!   - O(|E|) topological-rank collective DAG Graph-Theoretic Acyclicity Theorem
+//!   - TriscStepV2 Blackhole HW limits (TTI_REPLAY<=32, 65536-datum BFP, SETADCXX<=64, DST halves, PACR fmt)
+//!   - SUMMA 2D disjoint grid ownership & Dual-NoC A/W isolation + Spatial Halo 2D 1-hop bounds
 //!   - All 8 baseline Blackhole p150 metatheorems (ARC scratch, Design A, SYS-1419,
 //!     unlinked/acked MCAST, overlay icache, TRISC trips, Kahn monotonic barriers)
 //!
@@ -36,6 +40,24 @@ pub const CAP_RO: u8 = 1;
 pub const CAP_WO: u8 = 2;
 pub const CAP_APPEND_SLICE: u8 = 3;
 pub const CAP_PING_PONG: u8 = 4;
+
+pub const AT_MAX_TILES: u64 = 128;
+
+pub const COLLECTIVE_CH_NOC0: u8 = 0;
+pub const COLLECTIVE_CH_NOC1: u8 = 1;
+pub const COLLECTIVE_CH_CREDIT: u8 = 2;
+
+pub const BH_REPLAY_BUF_MAX: u64 = 32;
+pub const BH_BFP_MAX_SUBSTRIP_K_TILES: u64 = 256;
+pub const BH_BFP_K_TILE_MULT: u64 = 4;
+pub const BH_SETADCXX_MAX_ROWS: u64 = 64;
+pub const BH_SETADCXX_ROW_MULT: u64 = 8;
+pub const BH_DST_HALF_MAX_ROWS: u64 = 256;
+
+pub const PACK_FMT_FP32: u8 = 0;
+pub const PACK_FMT_BF16: u8 = 5;
+pub const PACK_FMT_BFP8: u8 = 6;
+pub const PACK_FMT_BFP4: u8 = 7;
 
 #[derive(Clone, Copy)]
 pub struct TargetSpecCore {
@@ -132,6 +154,66 @@ pub struct OverlayOp {
 pub struct ShardSpan {
     pub strip_start: u64,
     pub strip_count: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct TileMask {
+    pub lo: u64,
+    pub hi: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct SubgridBarrier {
+    pub seq_id: u64,
+    pub mask: TileMask,
+    pub bounded_wait: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct CollectiveEdge {
+    pub src: u32,
+    pub dst: u32,
+    pub noc_id: u8,
+}
+
+#[derive(Clone, Copy)]
+pub struct TriscStepV2 {
+    pub t0_trips: u64,
+    pub t1_trips: u64,
+    pub t2_trips: u64,
+    pub replay_len: u64,
+    pub substrip_k_tiles: u64,
+    pub nt_rows: u64,
+    pub dual_dst: bool,
+    pub dst_rows_half0: u64,
+    pub dst_rows_half1: u64,
+    pub out_format: u8,
+    pub single_cb_producer: bool,
+    pub bounded_wait: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Summa2DSpec {
+    pub p_rows: u64,
+    pub p_cols: u64,
+    pub active_tiles: u64,
+    pub m_blocks: u64,
+    pub n_blocks: u64,
+    pub k_blocks: u64,
+    pub a_mcast_noc: u8,
+    pub w_mcast_noc: u8,
+    pub l1_buf_bytes: u64,
+    pub l1_budget: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct SpatialHaloSpec {
+    pub h_in: u64,
+    pub grid_rows: u64,
+    pub halo_top: u64,
+    pub halo_bottom: u64,
+    pub row_bytes: u64,
+    pub l1_budget: u64,
 }
 
 // =============================================================================
@@ -486,6 +568,189 @@ pub open spec fn spec_shards_exact_partition(expected: u64, spans: Seq<ShardSpan
         0 <= i < spans.len() && spans[i].strip_count > 0
         ==> spans[i].strip_start as int == spec_span_sum(spans, i))
     && spec_span_sum(spans, spans.len() as int) == expected as int
+}
+
+// --- M2 (v0.3) Mathematical Specifications ---
+
+pub open spec fn spec_mask_empty() -> TileMask {
+    TileMask { lo: 0, hi: 0 }
+}
+
+pub open spec fn spec_mask_from_active_tiles(n: u64) -> TileMask {
+    if n == 0 {
+        TileMask { lo: 0, hi: 0 }
+    } else if n < 64 {
+        TileMask { lo: sub(1u64 << n, 1u64), hi: 0 }
+    } else if n == 64 {
+        TileMask { lo: u64::MAX, hi: 0 }
+    } else if n < AT_MAX_TILES {
+        TileMask { lo: u64::MAX, hi: sub(1u64 << sub(n, 64u64), 1u64) }
+    } else {
+        TileMask { lo: u64::MAX, hi: u64::MAX }
+    }
+}
+
+pub open spec fn spec_mask_is_non_empty(m: TileMask) -> bool {
+    (m.lo | m.hi) != 0
+}
+
+pub open spec fn spec_mask_is_subset_of(a: TileMask, b: TileMask) -> bool {
+    (a.lo & !b.lo) == 0 && (a.hi & !b.hi) == 0
+}
+
+pub open spec fn spec_mask_intersects(a: TileMask, b: TileMask) -> bool {
+    ((a.lo & b.lo) | (a.hi & b.hi)) != 0
+}
+
+pub open spec fn spec_mask_contains_tile(m: TileMask, t: u64) -> bool {
+    if t < 64 {
+        ((m.lo >> t) & 1u64) != 0
+    } else if t < AT_MAX_TILES {
+        ((m.hi >> sub(t, 64u64)) & 1u64) != 0
+    } else {
+        false
+    }
+}
+
+pub open spec fn spec_subgrid_barriers_safe(
+    barriers: Seq<SubgridBarrier>,
+    active_mask: TileMask,
+    require_bounded: bool,
+) -> bool {
+    (forall|i: int| 0 <= i < barriers.len() ==> (
+        (#[trigger] barriers[i]).seq_id > 0
+        && spec_mask_is_non_empty(barriers[i].mask)
+        && spec_mask_is_subset_of(barriers[i].mask, active_mask)
+        && (require_bounded ==> barriers[i].bounded_wait)
+    ))
+    && (forall|i: int, j: int|
+        0 <= i < j < barriers.len()
+        && spec_mask_intersects(barriers[i].mask, barriers[j].mask)
+        ==> barriers[i].seq_id < barriers[j].seq_id)
+}
+
+pub open spec fn spec_collective_dag_acyclic(
+    num_nodes: u32,
+    ranks: Seq<u64>,
+    edges: Seq<CollectiveEdge>,
+) -> bool {
+    ranks.len() == num_nodes as int
+    && (forall|e: int| 0 <= e < edges.len() ==> (
+        (#[trigger] edges[e]).src < num_nodes
+        && edges[e].dst < num_nodes
+        && edges[e].noc_id <= COLLECTIVE_CH_CREDIT
+        && ranks[edges[e].src as int] < ranks[edges[e].dst as int]
+    ))
+}
+
+pub open spec fn spec_edge_step(edges: Seq<CollectiveEdge>, u: int, v: int) -> bool {
+    exists|e: int|
+        0 <= e < edges.len()
+        && (#[trigger] edges[e]).src as int == u
+        && edges[e].dst as int == v
+}
+
+pub open spec fn spec_is_directed_path(edges: Seq<CollectiveEdge>, path: Seq<int>) -> bool {
+    path.len() >= 2
+    && (forall|k: int| 0 <= k < path.len() - 1 ==> #[trigger] spec_edge_step(edges, path[k], path[k + 1]))
+}
+
+pub open spec fn spec_pack_format_valid(fmt: u8) -> bool {
+    fmt == PACK_FMT_FP32
+        || fmt == PACK_FMT_BF16
+        || fmt == PACK_FMT_BFP8
+        || fmt == PACK_FMT_BFP4
+}
+
+pub open spec fn spec_trisc_step_v2_safe(spec: TargetSpecCore, st: TriscStepV2) -> bool {
+    (spec.require_trisc_equal_trips ==> (st.t0_trips == st.t1_trips && st.t1_trips == st.t2_trips))
+    && st.replay_len <= BH_REPLAY_BUF_MAX
+    && 1 <= st.substrip_k_tiles
+    && st.substrip_k_tiles <= BH_BFP_MAX_SUBSTRIP_K_TILES
+    && (st.substrip_k_tiles % BH_BFP_K_TILE_MULT) == 0
+    && 1 <= st.nt_rows
+    && st.nt_rows <= BH_SETADCXX_MAX_ROWS
+    && (st.nt_rows % BH_SETADCXX_ROW_MULT) == 0
+    && st.dst_rows_half0 <= BH_DST_HALF_MAX_ROWS
+    && st.dst_rows_half1 <= BH_DST_HALF_MAX_ROWS
+    && spec_pack_format_valid(st.out_format)
+    && (spec.require_single_cb_producer ==> st.single_cb_producer)
+    && (spec.require_bounded_waits ==> st.bounded_wait)
+}
+
+pub open spec fn spec_trisc_v2_safe(spec: TargetSpecCore, steps: Seq<TriscStepV2>) -> bool {
+    forall|i: int| 0 <= i < steps.len() ==> #[trigger] spec_trisc_step_v2_safe(spec, steps[i])
+}
+
+pub open spec fn spec_summa_2d_safe(s: Summa2DSpec) -> bool {
+    s.p_rows >= 1
+    && s.p_cols >= 1
+    && (s.p_rows as int) * (s.p_cols as int) <= (s.active_tiles as int)
+    && s.m_blocks >= 1
+    && s.n_blocks >= 1
+    && s.k_blocks >= 1
+    && s.a_mcast_noc == COLLECTIVE_CH_NOC0
+    && s.w_mcast_noc == COLLECTIVE_CH_NOC1
+    && s.l1_buf_bytes <= s.l1_budget
+}
+
+pub open spec fn spec_summa_2d_plans_safe(plans: Seq<Summa2DSpec>) -> bool {
+    forall|i: int| 0 <= i < plans.len() ==> #[trigger] spec_summa_2d_safe(plans[i])
+}
+
+pub open spec fn spec_summa_tile_id(s: Summa2DSpec, r: int, c: int) -> int {
+    r * (s.p_cols as int) + c
+}
+
+pub open spec fn spec_halo_min_local_rows(s: SpatialHaloSpec) -> int {
+    (s.h_in as int) / (s.grid_rows as int)
+}
+
+pub open spec fn spec_halo_rem(s: SpatialHaloSpec) -> int {
+    (s.h_in as int) % (s.grid_rows as int)
+}
+
+pub open spec fn spec_halo_max_local_rows(s: SpatialHaloSpec) -> int {
+    if spec_halo_rem(s) == 0 {
+        spec_halo_min_local_rows(s)
+    } else {
+        spec_halo_min_local_rows(s) + 1
+    }
+}
+
+pub open spec fn spec_halo_row_start(s: SpatialHaloSpec, r: int) -> int {
+    let q = spec_halo_min_local_rows(s);
+    let rem = spec_halo_rem(s);
+    if r < rem {
+        r * (q + 1)
+    } else {
+        rem * (q + 1) + (r - rem) * q
+    }
+}
+
+pub open spec fn spec_halo_row_count(s: SpatialHaloSpec, r: int) -> int {
+    let q = spec_halo_min_local_rows(s);
+    let rem = spec_halo_rem(s);
+    if r < rem { q + 1 } else { q }
+}
+
+pub open spec fn spec_halo_row_end(s: SpatialHaloSpec, r: int) -> int {
+    spec_halo_row_start(s, r) + spec_halo_row_count(s, r)
+}
+
+pub open spec fn spec_spatial_halo_safe(s: SpatialHaloSpec) -> bool {
+    s.grid_rows >= 1
+    && s.h_in >= s.grid_rows
+    && s.row_bytes > 0
+    && (s.row_bytes % 16) == 0
+    && (s.halo_top as int) <= spec_halo_min_local_rows(s)
+    && (s.halo_bottom as int) <= spec_halo_min_local_rows(s)
+    && (spec_halo_max_local_rows(s) + (s.halo_top as int) + (s.halo_bottom as int)) * (s.row_bytes as int)
+        <= (s.l1_budget as int)
+}
+
+pub open spec fn spec_spatial_halos_safe(halos: Seq<SpatialHaloSpec>) -> bool {
+    forall|i: int| 0 <= i < halos.len() ==> #[trigger] spec_spatial_halo_safe(halos[i])
 }
 
 // =============================================================================
@@ -1608,6 +1873,457 @@ pub fn verify_core_schedule_v2(
     )
 }
 
+// --- M2 (v0.3) Verified Executable Checkers ---
+
+pub fn tile_mask_empty() -> (res: TileMask)
+    ensures
+        res == spec_mask_empty(),
+{
+    TileMask { lo: 0, hi: 0 }
+}
+
+pub fn tile_mask_from_active_tiles(n: u64) -> (res: TileMask)
+    ensures
+        res == spec_mask_from_active_tiles(n),
+{
+    if n == 0 {
+        TileMask { lo: 0, hi: 0 }
+    } else if n < 64 {
+        proof {
+            assert((1u64 << n) >= 1u64) by (bit_vector) requires n < 64;
+        }
+        let lo = (1u64 << n) - 1;
+        TileMask { lo, hi: 0 }
+    } else if n == 64 {
+        TileMask { lo: u64::MAX, hi: 0 }
+    } else if n < AT_MAX_TILES {
+        let shift = n - 64;
+        proof {
+            assert((1u64 << shift) >= 1u64) by (bit_vector) requires shift < 64;
+            assert(shift == sub(n, 64u64));
+        }
+        let hi = (1u64 << shift) - 1;
+        TileMask { lo: u64::MAX, hi }
+    } else {
+        TileMask { lo: u64::MAX, hi: u64::MAX }
+    }
+}
+
+pub fn tile_mask_is_non_empty(m: &TileMask) -> (res: bool)
+    ensures
+        res == spec_mask_is_non_empty(*m),
+{
+    (m.lo | m.hi) != 0
+}
+
+pub fn tile_mask_is_subset_of(a: &TileMask, b: &TileMask) -> (res: bool)
+    ensures
+        res == spec_mask_is_subset_of(*a, *b),
+{
+    (a.lo & !b.lo) == 0 && (a.hi & !b.hi) == 0
+}
+
+pub fn tile_mask_intersects(a: &TileMask, b: &TileMask) -> (res: bool)
+    ensures
+        res == spec_mask_intersects(*a, *b),
+{
+    ((a.lo & b.lo) | (a.hi & b.hi)) != 0
+}
+
+pub fn tile_mask_contains_tile(m: &TileMask, tile_idx: u64) -> (res: bool)
+    ensures
+        res == spec_mask_contains_tile(*m, tile_idx),
+{
+    if tile_idx < 64 {
+        ((m.lo >> tile_idx) & 1u64) != 0
+    } else if tile_idx < AT_MAX_TILES {
+        let shift = tile_idx - 64;
+        proof {
+            assert(shift == sub(tile_idx, 64u64));
+        }
+        ((m.hi >> shift) & 1u64) != 0
+    } else {
+        false
+    }
+}
+
+pub fn check_subgrid_barriers_safe(
+    barriers: &[SubgridBarrier],
+    active_mask: TileMask,
+    require_bounded: bool,
+) -> (res: bool)
+    ensures
+        res == spec_subgrid_barriers_safe(barriers@, active_mask, require_bounded),
+{
+    let n = barriers.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            0 <= i <= n,
+            n == barriers@.len(),
+            forall|p: int| 0 <= p < i ==> (
+                #[trigger] barriers@[p].seq_id > 0
+                && spec_mask_is_non_empty(barriers@[p].mask)
+                && spec_mask_is_subset_of(barriers@[p].mask, active_mask)
+                && (require_bounded ==> barriers@[p].bounded_wait)
+            ),
+            forall|p: int, q: int|
+                0 <= p < i && p < q < n && spec_mask_intersects(barriers@[p].mask, barriers@[q].mask)
+                ==> barriers@[p].seq_id < barriers@[q].seq_id,
+        decreases n - i,
+    {
+        let b = &barriers[i];
+        if b.seq_id == 0 {
+            return false;
+        }
+        if !tile_mask_is_non_empty(&b.mask) {
+            return false;
+        }
+        if !tile_mask_is_subset_of(&b.mask, &active_mask) {
+            return false;
+        }
+        if require_bounded && !b.bounded_wait {
+            return false;
+        }
+        let mut j: usize = i + 1;
+        while j < n
+            invariant
+                i < j <= n,
+                n == barriers@.len(),
+                *b == barriers@[i as int],
+                forall|q: int|
+                    (i as int) < q < (j as int) && spec_mask_intersects(barriers@[i as int].mask, barriers@[q].mask)
+                    ==> barriers@[i as int].seq_id < barriers@[q].seq_id,
+            decreases n - j,
+        {
+            let bj = &barriers[j];
+            if tile_mask_intersects(&b.mask, &bj.mask) && b.seq_id >= bj.seq_id {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn check_collective_dag_acyclic(
+    num_nodes: u32,
+    ranks: &[u64],
+    edges: &[CollectiveEdge],
+) -> (res: bool)
+    ensures
+        res == spec_collective_dag_acyclic(num_nodes, ranks@, edges@),
+{
+    if ranks.len() != (num_nodes as usize) {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < edges.len()
+        invariant
+            0 <= i <= edges@.len(),
+            ranks@.len() == num_nodes as int,
+            forall|e: int| 0 <= e < i ==> (
+                #[trigger] edges@[e].src < num_nodes
+                && edges@[e].dst < num_nodes
+                && edges@[e].noc_id <= COLLECTIVE_CH_CREDIT
+                && ranks@[edges@[e].src as int] < ranks@[edges@[e].dst as int]
+            ),
+        decreases edges@.len() - i,
+    {
+        let e = &edges[i];
+        if e.src >= num_nodes || e.dst >= num_nodes {
+            return false;
+        }
+        if e.noc_id > COLLECTIVE_CH_CREDIT {
+            return false;
+        }
+        if ranks[e.src as usize] >= ranks[e.dst as usize] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn pack_format_valid(fmt: u8) -> (res: bool)
+    ensures
+        res == spec_pack_format_valid(fmt),
+{
+    fmt == PACK_FMT_FP32
+        || fmt == PACK_FMT_BF16
+        || fmt == PACK_FMT_BFP8
+        || fmt == PACK_FMT_BFP4
+}
+
+pub fn check_trisc_step_v2_safe(spec: &TargetSpecCore, st: &TriscStepV2) -> (res: bool)
+    ensures
+        res == spec_trisc_step_v2_safe(*spec, *st),
+{
+    if spec.require_trisc_equal_trips && !(st.t0_trips == st.t1_trips && st.t1_trips == st.t2_trips) {
+        return false;
+    }
+    if st.replay_len > BH_REPLAY_BUF_MAX {
+        return false;
+    }
+    if st.substrip_k_tiles == 0
+        || st.substrip_k_tiles > BH_BFP_MAX_SUBSTRIP_K_TILES
+        || (st.substrip_k_tiles % BH_BFP_K_TILE_MULT) != 0
+    {
+        return false;
+    }
+    if st.nt_rows == 0
+        || st.nt_rows > BH_SETADCXX_MAX_ROWS
+        || (st.nt_rows % BH_SETADCXX_ROW_MULT) != 0
+    {
+        return false;
+    }
+    if st.dst_rows_half0 > BH_DST_HALF_MAX_ROWS || st.dst_rows_half1 > BH_DST_HALF_MAX_ROWS {
+        return false;
+    }
+    if !pack_format_valid(st.out_format) {
+        return false;
+    }
+    if spec.require_single_cb_producer && !st.single_cb_producer {
+        return false;
+    }
+    if spec.require_bounded_waits && !st.bounded_wait {
+        return false;
+    }
+    true
+}
+
+pub fn check_trisc_v2_safe(spec: &TargetSpecCore, steps: &[TriscStepV2]) -> (res: bool)
+    ensures
+        res == spec_trisc_v2_safe(*spec, steps@),
+{
+    let mut i: usize = 0;
+    while i < steps.len()
+        invariant
+            0 <= i <= steps@.len(),
+            forall|k: int| 0 <= k < i ==> #[trigger] spec_trisc_step_v2_safe(*spec, steps@[k]),
+        decreases steps@.len() - i,
+    {
+        if !check_trisc_step_v2_safe(spec, &steps[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn check_summa_2d_safe(s: &Summa2DSpec) -> (res: bool)
+    ensures
+        res == spec_summa_2d_safe(*s),
+{
+    if s.p_rows == 0 || s.p_cols == 0 {
+        return false;
+    }
+    let grid_tiles = match s.p_rows.checked_mul(s.p_cols) {
+        Some(v) => v,
+        None => return false,
+    };
+    if grid_tiles > s.active_tiles {
+        return false;
+    }
+    if s.m_blocks == 0 || s.n_blocks == 0 || s.k_blocks == 0 {
+        return false;
+    }
+    if s.a_mcast_noc != COLLECTIVE_CH_NOC0 || s.w_mcast_noc != COLLECTIVE_CH_NOC1 {
+        return false;
+    }
+    s.l1_buf_bytes <= s.l1_budget
+}
+
+pub fn check_summa_2d_plans_safe(plans: &[Summa2DSpec]) -> (res: bool)
+    ensures
+        res == spec_summa_2d_plans_safe(plans@),
+{
+    let mut i: usize = 0;
+    while i < plans.len()
+        invariant
+            0 <= i <= plans@.len(),
+            forall|k: int| 0 <= k < i ==> #[trigger] spec_summa_2d_safe(plans@[k]),
+        decreases plans@.len() - i,
+    {
+        if !check_summa_2d_safe(&plans[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn check_spatial_halo_safe(s: &SpatialHaloSpec) -> (res: bool)
+    ensures
+        res == spec_spatial_halo_safe(*s),
+{
+    if s.grid_rows == 0 || s.h_in < s.grid_rows {
+        return false;
+    }
+    if s.row_bytes == 0 || (s.row_bytes % 16) != 0 {
+        return false;
+    }
+    let min_local_rows = s.h_in / s.grid_rows;
+    let rem = s.h_in % s.grid_rows;
+    let max_local_rows = if rem == 0 {
+        min_local_rows
+    } else {
+        match min_local_rows.checked_add(1) {
+            Some(v) => v,
+            None => {
+                proof {
+                    assert((spec_halo_max_local_rows(*s) + (s.halo_top as int) + (s.halo_bottom as int)) * (s.row_bytes as int)
+                        > (s.l1_budget as int))
+                        by (nonlinear_arith)
+                        requires
+                            spec_halo_max_local_rows(*s) > u64::MAX as int,
+                            s.halo_top >= 0,
+                            s.halo_bottom >= 0,
+                            s.row_bytes >= 1,
+                            s.l1_budget <= u64::MAX;
+                }
+                return false;
+            }
+        }
+    };
+    if s.halo_top > min_local_rows || s.halo_bottom > min_local_rows {
+        return false;
+    }
+    let with_top = match max_local_rows.checked_add(s.halo_top) {
+        Some(v) => v,
+        None => {
+            proof {
+                assert((spec_halo_max_local_rows(*s) + (s.halo_top as int) + (s.halo_bottom as int)) * (s.row_bytes as int)
+                    > (s.l1_budget as int))
+                    by (nonlinear_arith)
+                    requires
+                        spec_halo_max_local_rows(*s) + (s.halo_top as int) > u64::MAX as int,
+                        s.halo_bottom >= 0,
+                        s.row_bytes >= 1,
+                        s.l1_budget <= u64::MAX;
+            }
+            return false;
+        }
+    };
+    let total_strip_rows = match with_top.checked_add(s.halo_bottom) {
+        Some(v) => v,
+        None => {
+            proof {
+                assert((spec_halo_max_local_rows(*s) + (s.halo_top as int) + (s.halo_bottom as int)) * (s.row_bytes as int)
+                    > (s.l1_budget as int))
+                    by (nonlinear_arith)
+                    requires
+                        spec_halo_max_local_rows(*s) + (s.halo_top as int) + (s.halo_bottom as int) > u64::MAX as int,
+                        s.row_bytes >= 1,
+                        s.l1_budget <= u64::MAX;
+            }
+            return false;
+        }
+    };
+    let strip_bytes = match total_strip_rows.checked_mul(s.row_bytes) {
+        Some(v) => v,
+        None => return false,
+    };
+    strip_bytes <= s.l1_budget
+}
+
+pub fn check_spatial_halos_safe(halos: &[SpatialHaloSpec]) -> (res: bool)
+    ensures
+        res == spec_spatial_halos_safe(halos@),
+{
+    let mut i: usize = 0;
+    while i < halos.len()
+        invariant
+            0 <= i <= halos@.len(),
+            forall|k: int| 0 <= k < i ==> #[trigger] spec_spatial_halo_safe(halos@[k]),
+        decreases halos@.len() - i,
+    {
+        if !check_spatial_halo_safe(&halos[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn verify_core_schedule_v3(
+    spec: &TargetSpecCore,
+    frame: &L1Frame,
+    batch_size: u64,
+    active_tiles: u64,
+    regions: &[Region],
+    stage_caps: &[StageCap],
+    static_loops: &[StaticLoopSpec],
+    noc_ops: &[NocOp],
+    trisc_steps: &[TriscStep],
+    trisc_steps_v2: &[TriscStepV2],
+    overlays: &[OverlayOp],
+    barrier_seqs: &[u64],
+    subgrid_barriers: &[SubgridBarrier],
+    dag_num_nodes: u32,
+    dag_ranks: &[u64],
+    dag_edges: &[CollectiveEdge],
+    summa_plans: &[Summa2DSpec],
+    spatial_halos: &[SpatialHaloSpec],
+) -> (res: bool)
+    ensures
+        res ==> (
+            spec_l1_frame_valid(*frame, *spec)
+            && batch_size == 1
+            && 1 <= active_tiles <= spec.usable_tiles
+            && spec_regions_safe(*spec, regions@)
+            && spec_stage_contracts_safe(stage_caps@)
+            && spec_static_loops_safe(static_loops@)
+            && spec_noc_safe(*spec, noc_ops@)
+            && spec_trisc_safe(*spec, trisc_steps@)
+            && spec_trisc_v2_safe(*spec, trisc_steps_v2@)
+            && spec_overlays_safe(*spec, overlays@)
+            && spec_barriers_strictly_increasing(barrier_seqs@)
+            && spec_subgrid_barriers_safe(
+                subgrid_barriers@,
+                spec_mask_from_active_tiles(active_tiles),
+                spec.require_bounded_waits,
+            )
+            && spec_collective_dag_acyclic(dag_num_nodes, dag_ranks@, dag_edges@)
+            && spec_summa_2d_plans_safe(summa_plans@)
+            && spec_spatial_halos_safe(spatial_halos@)
+        ),
+{
+    if !verify_core_schedule_v2(
+        spec,
+        frame,
+        batch_size,
+        active_tiles,
+        regions,
+        stage_caps,
+        static_loops,
+        noc_ops,
+        trisc_steps,
+        overlays,
+        barrier_seqs,
+    ) {
+        return false;
+    }
+    let active_mask = tile_mask_from_active_tiles(active_tiles);
+    if !check_subgrid_barriers_safe(subgrid_barriers, active_mask, spec.require_bounded_waits) {
+        return false;
+    }
+    if !check_collective_dag_acyclic(dag_num_nodes, dag_ranks, dag_edges) {
+        return false;
+    }
+    if !check_trisc_v2_safe(spec, trisc_steps_v2) {
+        return false;
+    }
+    if !check_summa_2d_plans_safe(summa_plans) {
+        return false;
+    }
+    if !check_spatial_halos_safe(spatial_halos) {
+        return false;
+    }
+    true
+}
+
 // =============================================================================
 // Universal Unbounded (∀) Blackhole p150 v0.1 + v0.2 (M1) Safety Metatheorems
 // (Zero Axioms, Zero Assumes, Zero Admits)
@@ -1979,6 +2695,599 @@ pub proof fn thm_sys1419_example_17408()
 {
     thm_sys1419_tail_chunk_all_safe(17408, 16384, 2048, 64);
 }
+
+// =============================================================================
+// Universal Unbounded (∀) Blackhole p150 v0.3 (M2) Safety Metatheorems
+// (Zero Axioms, Zero Assumes, Zero Admits)
+// =============================================================================
+
+pub proof fn lemma_u64_active_mask_bit(n: u64, t: u64)
+    requires
+        n < 64,
+        t < 64,
+    ensures
+        ((((sub(1u64 << n, 1u64)) >> t) & 1u64) != 0) <==> (t < n),
+{
+    assert(((((sub(1u64 << n, 1u64)) >> t) & 1u64) != 0) <==> (t < n)) by (bit_vector)
+        requires n < 64, t < 64;
+}
+
+pub proof fn lemma_u64_full_mask_bit(t: u64)
+    requires
+        t < 64,
+    ensures
+        ((u64::MAX >> t) & 1u64) != 0,
+{
+    assert(((u64::MAX >> t) & 1u64) != 0) by (bit_vector)
+        requires t < 64;
+}
+
+pub proof fn lemma_u64_zero_mask_bit(t: u64)
+    requires
+        t < 64,
+    ensures
+        ((0u64 >> t) & 1u64) == 0,
+{
+    assert(((0u64 >> t) & 1u64) == 0) by (bit_vector)
+        requires t < 64;
+}
+
+pub proof fn lemma_u64_subset_bit(a: u64, b: u64, t: u64)
+    requires
+        t < 64,
+        (a & !b) == 0,
+        ((a >> t) & 1u64) != 0,
+    ensures
+        ((b >> t) & 1u64) != 0,
+{
+    assert(((b >> t) & 1u64) != 0) by (bit_vector)
+        requires t < 64, (a & !b) == 0, ((a >> t) & 1u64) != 0;
+}
+
+pub proof fn lemma_u64_common_bit_intersects(a: u64, b: u64, t: u64)
+    requires
+        t < 64,
+        ((a >> t) & 1u64) != 0,
+        ((b >> t) & 1u64) != 0,
+    ensures
+        (a & b) != 0,
+{
+    assert((a & b) != 0) by (bit_vector)
+        requires t < 64, ((a >> t) & 1u64) != 0, ((b >> t) & 1u64) != 0;
+}
+
+pub proof fn lemma_mask_subset_implies_contains(a: TileMask, b: TileMask, t: u64)
+    requires
+        spec_mask_is_subset_of(a, b),
+        spec_mask_contains_tile(a, t),
+    ensures
+        spec_mask_contains_tile(b, t),
+{
+    if t < 64 {
+        lemma_u64_subset_bit(a.lo, b.lo, t);
+    } else if t < AT_MAX_TILES {
+        let s = sub(t, 64u64);
+        assert(s < 64) by (bit_vector) requires t >= 64, t < 128, s == sub(t, 64u64);
+        lemma_u64_subset_bit(a.hi, b.hi, s);
+    }
+}
+
+pub proof fn lemma_mask_common_tile_implies_intersects(a: TileMask, b: TileMask, t: u64)
+    requires
+        spec_mask_contains_tile(a, t),
+        spec_mask_contains_tile(b, t),
+    ensures
+        spec_mask_intersects(a, b),
+{
+    if t < 64 {
+        lemma_u64_common_bit_intersects(a.lo, b.lo, t);
+        let lo_and = a.lo & b.lo;
+        let hi_and = a.hi & b.hi;
+        assert((lo_and | hi_and) != 0) by (bit_vector) requires lo_and != 0;
+    } else if t < AT_MAX_TILES {
+        let s = sub(t, 64u64);
+        assert(s < 64) by (bit_vector) requires t >= 64, t < 128, s == sub(t, 64u64);
+        lemma_u64_common_bit_intersects(a.hi, b.hi, s);
+        let lo_and = a.lo & b.lo;
+        let hi_and = a.hi & b.hi;
+        assert((lo_and | hi_and) != 0) by (bit_vector) requires hi_and != 0;
+    }
+}
+
+pub proof fn lemma_from_active_tiles_bounds(n: u64, t: u64)
+    requires
+        n <= AT_MAX_TILES,
+        t < AT_MAX_TILES,
+    ensures
+        spec_mask_contains_tile(spec_mask_from_active_tiles(n), t) <==> (t < n),
+{
+    if n == 0 {
+        if t < 64 {
+            lemma_u64_zero_mask_bit(t);
+        } else {
+            let s = sub(t, 64u64);
+            assert(s < 64) by (bit_vector) requires t >= 64, t < 128, s == sub(t, 64u64);
+            lemma_u64_zero_mask_bit(s);
+        }
+    } else if n < 64 {
+        if t < 64 {
+            lemma_u64_active_mask_bit(n, t);
+        } else {
+            let s = sub(t, 64u64);
+            assert(s < 64) by (bit_vector) requires t >= 64, t < 128, s == sub(t, 64u64);
+            lemma_u64_zero_mask_bit(s);
+        }
+    } else if n == 64 {
+        if t < 64 {
+            lemma_u64_full_mask_bit(t);
+        } else {
+            let s = sub(t, 64u64);
+            assert(s < 64) by (bit_vector) requires t >= 64, t < 128, s == sub(t, 64u64);
+            lemma_u64_zero_mask_bit(s);
+        }
+    } else if n < AT_MAX_TILES {
+        if t < 64 {
+            lemma_u64_full_mask_bit(t);
+        } else {
+            let ns = sub(n, 64u64);
+            let ts = sub(t, 64u64);
+            assert(ns < 64 && ts < 64 && ((ts < ns) <==> (t < n))) by (bit_vector)
+                requires n >= 64, n < 128, t >= 64, t < 128, ns == sub(n, 64u64), ts == sub(t, 64u64);
+            lemma_u64_active_mask_bit(ns, ts);
+        }
+    } else {
+        if t < 64 {
+            lemma_u64_full_mask_bit(t);
+        } else {
+            let s = sub(t, 64u64);
+            assert(s < 64) by (bit_vector) requires t >= 64, t < 128, s == sub(t, 64u64);
+            lemma_u64_full_mask_bit(s);
+        }
+    }
+}
+
+/// Metatheorem 26 (M2 Subgrid Barriers): Per-tile strict monotonic sequence ordering.
+/// For any two barriers i < j sharing any tile t, seq_id[i] < seq_id[j].
+pub proof fn thm_subgrid_barriers_per_tile_strict_mono(
+    barriers: Seq<SubgridBarrier>,
+    active_mask: TileMask,
+    req_bounded: bool,
+    i: int,
+    j: int,
+    t: u64,
+)
+    requires
+        spec_subgrid_barriers_safe(barriers, active_mask, req_bounded),
+        0 <= i < j < barriers.len(),
+        spec_mask_contains_tile(barriers[i].mask, t),
+        spec_mask_contains_tile(barriers[j].mask, t),
+    ensures
+        barriers[i].seq_id > 0,
+        barriers[i].seq_id < barriers[j].seq_id,
+{
+    lemma_mask_common_tile_implies_intersects(barriers[i].mask, barriers[j].mask, t);
+}
+
+/// Metatheorem 27 (M2 Subgrid Barriers): Zero out-of-grid tile references.
+/// Every tile participating in any accepted subgrid barrier strictly satisfies t < active_tiles.
+pub proof fn thm_subgrid_barriers_no_oob_tile(
+    barriers: Seq<SubgridBarrier>,
+    active_tiles: u64,
+    req_bounded: bool,
+    i: int,
+    t: u64,
+)
+    requires
+        active_tiles <= AT_MAX_TILES,
+        spec_subgrid_barriers_safe(barriers, spec_mask_from_active_tiles(active_tiles), req_bounded),
+        0 <= i < barriers.len(),
+        spec_mask_contains_tile(barriers[i].mask, t),
+    ensures
+        t < active_tiles,
+{
+    assert(t < AT_MAX_TILES);
+    let active_mask = spec_mask_from_active_tiles(active_tiles);
+    lemma_mask_subset_implies_contains(barriers[i].mask, active_mask, t);
+    lemma_from_active_tiles_bounds(active_tiles, t);
+}
+
+/// Metatheorem 28 (M2 Subgrid Barriers): Any empty-mask subgrid barrier is rejected.
+pub proof fn thm_subgrid_barriers_reject_empty(
+    barriers: Seq<SubgridBarrier>,
+    active_mask: TileMask,
+    req_bounded: bool,
+    i: int,
+)
+    requires
+        0 <= i < barriers.len(),
+        barriers[i].mask.lo == 0 && barriers[i].mask.hi == 0,
+    ensures
+        !spec_subgrid_barriers_safe(barriers, active_mask, req_bounded),
+{
+    assert((0u64 | 0u64) == 0u64) by (bit_vector);
+    assert(!spec_mask_is_non_empty(barriers[i].mask));
+}
+
+/// Metatheorem 29 (M2 Subgrid Barriers): Any unbounded subgrid barrier is rejected when required.
+pub proof fn thm_subgrid_barriers_reject_unbounded(
+    barriers: Seq<SubgridBarrier>,
+    active_mask: TileMask,
+    i: int,
+)
+    requires
+        0 <= i < barriers.len(),
+        !barriers[i].bounded_wait,
+    ensures
+        !spec_subgrid_barriers_safe(barriers, active_mask, true),
+{}
+
+/// Metatheorem 30 (M2 Subgrid Barriers): Disjoint subgrids (e.g. concurrent row barriers)
+/// can legally share the same seq_id.
+pub proof fn thm_subgrid_barriers_disjoint_same_seq_allowed()
+    ensures
+        spec_subgrid_barriers_safe(
+            seq![
+                SubgridBarrier { seq_id: 1, mask: TileMask { lo: 0x0FFFu64, hi: 0u64 }, bounded_wait: true },
+                SubgridBarrier { seq_id: 1, mask: TileMask { lo: 0x00FF_F000u64, hi: 0u64 }, bounded_wait: true },
+            ],
+            spec_mask_from_active_tiles(120),
+            true,
+        ),
+{
+    let m0 = TileMask { lo: 0x0FFFu64, hi: 0u64 };
+    let m1 = TileMask { lo: 0x00FF_F000u64, hi: 0u64 };
+    let am = spec_mask_from_active_tiles(120);
+    assert((0x0FFFu64 | 0u64) != 0u64) by (bit_vector);
+    assert((0x00FF_F000u64 | 0u64) != 0u64) by (bit_vector);
+    assert((0x0FFFu64 & !u64::MAX) == 0u64 && (0u64 & !am.hi) == 0u64) by (bit_vector);
+    assert((0x00FF_F000u64 & !u64::MAX) == 0u64 && (0u64 & !am.hi) == 0u64) by (bit_vector);
+    assert(((0x0FFFu64 & 0x00FF_F000u64) | (0u64 & 0u64)) == 0u64) by (bit_vector);
+    assert(!spec_mask_intersects(m0, m1));
+}
+
+/// Inductive Path Lemma (M2 Collective DAG): By induction on path length k >= 1,
+/// any directed path v_0 -> v_1 -> ... -> v_k across NoC0/NoC1/Credit satisfies
+/// ranks[v_0] < ranks[v_k].
+pub proof fn lemma_topo_rank_path_strict_increase(
+    num_nodes: u32,
+    ranks: Seq<u64>,
+    edges: Seq<CollectiveEdge>,
+    path: Seq<int>,
+)
+    requires
+        spec_collective_dag_acyclic(num_nodes, ranks, edges),
+        spec_is_directed_path(edges, path),
+    ensures
+        0 <= path[0] < ranks.len(),
+        0 <= path[path.len() - 1] < ranks.len(),
+        ranks[path[0]] < ranks[path[path.len() - 1]],
+    decreases path.len(),
+{
+    let last = path.len() - 1;
+    let prev = last - 1;
+    assert(0 <= prev < path.len() - 1 && prev + 1 == last);
+    assert(spec_edge_step(edges, path[prev], path[prev + 1]));
+    let e = choose|e: int|
+        0 <= e < edges.len()
+        && edges[e].src as int == path[prev]
+        && edges[e].dst as int == path[last];
+    assert(edges[e].src < num_nodes && edges[e].dst < num_nodes);
+    assert(ranks[path[prev]] < ranks[path[last]]);
+    if path.len() > 2 {
+        let prefix = path.subrange(0, last);
+        assert forall|k: int| 0 <= k < prefix.len() - 1
+            implies #[trigger] spec_edge_step(edges, prefix[k], prefix[k + 1])
+        by {
+            assert(prefix[k] == path[k]);
+            assert(prefix[k + 1] == path[k + 1]);
+        };
+        lemma_topo_rank_path_strict_increase(num_nodes, ranks, edges, prefix);
+        assert(prefix[0] == path[0]);
+        assert(prefix[prefix.len() - 1] == path[last - 1]);
+    }
+}
+
+/// Metatheorem 31 (M2 Graph-Theoretic Acyclicity Theorem):
+/// If `check_collective_dag_acyclic` returns true, then NO directed cycle (v_0 == v_k, k >= 1)
+/// can EVER exist across NoC0, NoC1, and Credit/Sync channels.
+pub proof fn thm_topo_rank_forbids_cycles(
+    num_nodes: u32,
+    ranks: Seq<u64>,
+    edges: Seq<CollectiveEdge>,
+    cycle: Seq<int>,
+)
+    requires
+        spec_collective_dag_acyclic(num_nodes, ranks, edges),
+        spec_is_directed_path(edges, cycle),
+    ensures
+        cycle[0] != cycle[cycle.len() - 1],
+{
+    lemma_topo_rank_path_strict_increase(num_nodes, ranks, edges, cycle);
+}
+
+/// Metatheorem 32 (M2 Collective DAG): Any self-loop edge (src == dst) is rejected.
+pub proof fn thm_collective_dag_rejects_self_loop(
+    num_nodes: u32,
+    ranks: Seq<u64>,
+    edges: Seq<CollectiveEdge>,
+    e: int,
+)
+    requires
+        0 <= e < edges.len(),
+        edges[e].src == edges[e].dst,
+    ensures
+        !spec_collective_dag_acyclic(num_nodes, ranks, edges),
+{}
+
+/// Metatheorem 33 (M2 Collective DAG): Any edge with invalid channel (noc_id > 2) is rejected.
+pub proof fn thm_collective_dag_rejects_invalid_channel(
+    num_nodes: u32,
+    ranks: Seq<u64>,
+    edges: Seq<CollectiveEdge>,
+    e: int,
+)
+    requires
+        0 <= e < edges.len(),
+        edges[e].noc_id > COLLECTIVE_CH_CREDIT,
+    ensures
+        !spec_collective_dag_acyclic(num_nodes, ranks, edges),
+{}
+
+/// Metatheorem 34 (M2 TriscStepV2 HW Limit 1): Blackhole 32-entry TTI_REPLAY overflow is rejected.
+pub proof fn thm_bh_trisc_v2_rejects_replay_overflow(st: TriscStepV2)
+    requires
+        st.replay_len > BH_REPLAY_BUF_MAX,
+    ensures
+        !spec_trisc_step_v2_safe(spec_bh_p150(), st),
+{}
+
+/// Metatheorem 35 (M2 TriscStepV2 HW Limit 2): Blackhole 65,536-datum BFP unpacker overflow
+/// or non-multiple-of-4 substrip_k_tiles is rejected, and accepted steps fit within 65,536 datums.
+pub proof fn thm_bh_trisc_v2_bfp_65536_limit(st: TriscStepV2)
+    ensures
+        (st.substrip_k_tiles == 0 || st.substrip_k_tiles > 256 || (st.substrip_k_tiles % 4) != 0)
+            ==> !spec_trisc_step_v2_safe(spec_bh_p150(), st),
+        spec_trisc_step_v2_safe(spec_bh_p150(), st)
+            ==> (st.substrip_k_tiles as int) * 256 <= 65536,
+{}
+
+/// Metatheorem 36 (M2 TriscStepV2 HW Limit 3): Blackhole SETADCXX 64-row limit
+/// (1 <= nt_rows <= 64 and nt_rows % 8 == 0) violation is rejected.
+pub proof fn thm_bh_trisc_v2_rejects_setadcxx_64row_overflow(st: TriscStepV2)
+    requires
+        st.nt_rows == 0 || st.nt_rows > BH_SETADCXX_MAX_ROWS || (st.nt_rows % BH_SETADCXX_ROW_MULT) != 0,
+    ensures
+        !spec_trisc_step_v2_safe(spec_bh_p150(), st),
+{}
+
+/// Metatheorem 37 (M2 TriscStepV2 HW Limit 4): DST double-buffer non-aliasing theorem.
+/// Accepted steps keep half 0 in [0..256) and half 1 in [256..512), strictly disjoint.
+pub proof fn thm_bh_trisc_v2_dst_halves_disjoint(st: TriscStepV2)
+    requires
+        spec_trisc_step_v2_safe(spec_bh_p150(), st),
+    ensures
+        spec_ranges_disjoint(0, st.dst_rows_half0 as int, 256, 256 + (st.dst_rows_half1 as int)),
+        256 + (st.dst_rows_half1 as int) <= 512,
+{}
+
+/// Metatheorem 38 (M2 TriscStepV2 HW Limit 4b): DST double-buffer overflow (>256 rows/half) is rejected.
+pub proof fn thm_bh_trisc_v2_rejects_dst_overflow(st: TriscStepV2)
+    requires
+        st.dst_rows_half0 > BH_DST_HALF_MAX_ROWS || st.dst_rows_half1 > BH_DST_HALF_MAX_ROWS,
+    ensures
+        !spec_trisc_step_v2_safe(spec_bh_p150(), st),
+{}
+
+/// Metatheorem 39 (M2 TriscStepV2 HW Limit 5): Unsupported PACR output format (not in {0,5,6,7}) is rejected.
+pub proof fn thm_bh_trisc_v2_rejects_unsupported_pack_fmt(st: TriscStepV2)
+    requires
+        !spec_pack_format_valid(st.out_format),
+    ensures
+        !spec_trisc_step_v2_safe(spec_bh_p150(), st),
+{}
+
+/// Metatheorem 40 (M2 TriscStepV2 HW Limit 6): TRISC0/1/2 trip mismatch, multi-producer CB,
+/// or unbounded wait is rejected on Blackhole.
+pub proof fn thm_bh_trisc_v2_rejects_trip_cb_or_wait_violation(st: TriscStepV2)
+    requires
+        st.t0_trips != st.t1_trips
+            || st.t1_trips != st.t2_trips
+            || !st.single_cb_producer
+            || !st.bounded_wait,
+    ensures
+        !spec_trisc_step_v2_safe(spec_bh_p150(), st),
+{}
+
+/// Metatheorem 41 (M2 SUMMA 2D): Disjoint 2D grid ownership theorem.
+/// Distinct (r1, c1) != (r2, c2) in [0, p_rows) x [0, p_cols) map injectively to distinct
+/// tile IDs strictly inside [0, active_tiles).
+pub proof fn thm_summa_2d_disjoint_grid_ownership(
+    s: Summa2DSpec,
+    r1: int,
+    c1: int,
+    r2: int,
+    c2: int,
+)
+    requires
+        spec_summa_2d_safe(s),
+        0 <= r1 < s.p_rows as int,
+        0 <= c1 < s.p_cols as int,
+        0 <= r2 < s.p_rows as int,
+        0 <= c2 < s.p_cols as int,
+        r1 != r2 || c1 != c2,
+    ensures
+        0 <= spec_summa_tile_id(s, r1, c1) < s.active_tiles as int,
+        0 <= spec_summa_tile_id(s, r2, c2) < s.active_tiles as int,
+        spec_summa_tile_id(s, r1, c1) != spec_summa_tile_id(s, r2, c2),
+{
+    let pc = s.p_cols as int;
+    assert(r1 + 1 <= s.p_rows as int);
+    assert(r2 + 1 <= s.p_rows as int);
+    assert(r1 * pc + c1 < (r1 + 1) * pc && (r1 + 1) * pc <= (s.p_rows as int) * pc)
+        by (nonlinear_arith)
+        requires 0 <= r1, r1 + 1 <= s.p_rows as int, 0 <= c1 < pc;
+    assert(r2 * pc + c2 < (r2 + 1) * pc && (r2 + 1) * pc <= (s.p_rows as int) * pc)
+        by (nonlinear_arith)
+        requires 0 <= r2, r2 + 1 <= s.p_rows as int, 0 <= c2 < pc;
+    if r1 < r2 {
+        assert(r1 * pc + c1 < (r1 + 1) * pc && (r1 + 1) * pc <= r2 * pc)
+            by (nonlinear_arith)
+            requires r1 + 1 <= r2, 0 <= c1 < pc;
+    } else if r2 < r1 {
+        assert(r2 * pc + c2 < (r2 + 1) * pc && (r2 + 1) * pc <= r1 * pc)
+            by (nonlinear_arith)
+            requires r2 + 1 <= r1, 0 <= c2 < pc;
+    }
+}
+
+/// Metatheorem 42 (M2 SUMMA 2D): Dual-NoC A/W multicast isolation theorem.
+/// Accepted SUMMA plans strictly isolate A multicast on NoC 0 and W multicast on NoC 1.
+pub proof fn thm_summa_2d_dual_noc_isolation(s: Summa2DSpec)
+    ensures
+        spec_summa_2d_safe(s) ==> (s.a_mcast_noc == 0 && s.w_mcast_noc == 1 && s.a_mcast_noc != s.w_mcast_noc),
+        (s.a_mcast_noc == s.w_mcast_noc || s.a_mcast_noc != 0 || s.w_mcast_noc != 1) ==> !spec_summa_2d_safe(s),
+{}
+
+/// Metatheorem 43 (M2 SUMMA 2D): Double-buffered L1 fit and positive block bounds.
+pub proof fn thm_summa_2d_l1_and_blocks_safe(s: Summa2DSpec)
+    requires
+        spec_summa_2d_safe(s),
+    ensures
+        s.l1_buf_bytes <= s.l1_budget,
+        s.m_blocks >= 1 && s.n_blocks >= 1 && s.k_blocks >= 1,
+{}
+
+/// Exact Balanced Partition Lemma (M2 Spatial Halo 2D):
+/// Row strips [row_start(r), row_end(r)) form an exact contiguous partition of [0, h_in)
+/// with every strip having between min_local_rows and max_local_rows rows.
+pub proof fn lemma_spatial_halo_partition_exact(s: SpatialHaloSpec, r: int)
+    requires
+        s.grid_rows >= 1,
+        s.h_in >= s.grid_rows,
+        0 <= r < s.grid_rows as int,
+    ensures
+        spec_halo_row_start(s, 0) == 0,
+        spec_halo_row_end(s, (s.grid_rows as int) - 1) == s.h_in as int,
+        0 <= spec_halo_row_start(s, r),
+        spec_halo_row_start(s, r) < spec_halo_row_end(s, r),
+        spec_halo_row_end(s, r) <= s.h_in as int,
+        spec_halo_min_local_rows(s) <= spec_halo_row_count(s, r),
+        spec_halo_row_count(s, r) <= spec_halo_max_local_rows(s),
+        (r + 1 < s.grid_rows as int) ==> spec_halo_row_end(s, r) == spec_halo_row_start(s, r + 1),
+{
+    let g = s.grid_rows as int;
+    let h = s.h_in as int;
+    let q = spec_halo_min_local_rows(s);
+    let rem = spec_halo_rem(s);
+    assert(h == g * q + rem && 0 <= rem < g && q >= 1) by (nonlinear_arith)
+        requires g >= 1, h >= g, q == h / g, rem == h % g;
+    assert(rem * (q + 1) + (g - rem) * q == h) by (nonlinear_arith)
+        requires h == g * q + rem;
+
+    // Start of tile 0
+    if 0 < rem {
+        assert(0 * (q + 1) == 0);
+    } else {
+        assert(rem == 0);
+        assert(rem * (q + 1) + (0 - rem) * q == 0);
+    }
+
+    // Endpoint of last tile g - 1
+    if g - 1 < rem {
+        assert(false);
+    } else {
+        assert(rem * (q + 1) + ((g - 1) - rem) * q + q == h) by (nonlinear_arith)
+            requires rem * (q + 1) + (g - rem) * q == h;
+    }
+
+    // Bounds for tile r
+    if r < rem {
+        assert(0 <= r * (q + 1)) by (nonlinear_arith) requires 0 <= r, q >= 1;
+        assert(r * (q + 1) + (q + 1) == (r + 1) * (q + 1)) by (nonlinear_arith);
+        assert((r + 1) * (q + 1) <= rem * (q + 1)) by (nonlinear_arith)
+            requires r + 1 <= rem, q >= 1;
+        assert(rem * (q + 1) <= h) by (nonlinear_arith)
+            requires rem * (q + 1) + (g - rem) * q == h, g - rem >= 0, q >= 1;
+    } else {
+        assert(0 <= rem * (q + 1) + (r - rem) * q) by (nonlinear_arith)
+            requires 0 <= rem, r >= rem, q >= 1;
+        assert(rem * (q + 1) + (r - rem) * q + q == rem * (q + 1) + (r + 1 - rem) * q) by (nonlinear_arith);
+        assert(rem * (q + 1) + (r + 1 - rem) * q <= rem * (q + 1) + (g - rem) * q) by (nonlinear_arith)
+            requires r + 1 <= g, q >= 1;
+    }
+
+    // Contiguity r -> r + 1
+    if r + 1 < g {
+        if r + 1 < rem {
+            assert(r * (q + 1) + (q + 1) == (r + 1) * (q + 1)) by (nonlinear_arith);
+        } else if r + 1 == rem {
+            assert(r * (q + 1) + (q + 1) == rem * (q + 1) + ((r + 1) - rem) * q) by (nonlinear_arith)
+                requires r + 1 == rem;
+        } else {
+            assert(rem * (q + 1) + (r - rem) * q + q == rem * (q + 1) + ((r + 1) - rem) * q) by (nonlinear_arith);
+        }
+    }
+}
+
+/// Metatheorem 44 (M2 Spatial Halo 2D): 1-hop neighbor containment and L1 budget soundness.
+/// For every tile r, top/bottom 1-hop halo reads stay strictly inside immediate neighbors
+/// r-1 and r+1 within [0, h_in), and the padded strip fits inside 16-byte aligned L1.
+pub proof fn thm_spatial_halo_1hop_neighbor_and_l1_bounds(s: SpatialHaloSpec, r: int)
+    requires
+        spec_spatial_halo_safe(s),
+        0 <= r < s.grid_rows as int,
+    ensures
+        0 <= spec_halo_row_start(s, r) && spec_halo_row_end(s, r) <= s.h_in as int,
+        r > 0 ==> (
+            0 <= spec_halo_row_start(s, r - 1)
+            && spec_halo_row_start(s, r - 1) <= spec_halo_row_start(s, r) - (s.halo_top as int)
+            && spec_halo_row_start(s, r) - (s.halo_top as int) <= spec_halo_row_start(s, r)
+        ),
+        r + 1 < s.grid_rows as int ==> (
+            spec_halo_row_end(s, r) <= spec_halo_row_end(s, r) + (s.halo_bottom as int)
+            && spec_halo_row_end(s, r) + (s.halo_bottom as int) <= spec_halo_row_end(s, r + 1)
+            && spec_halo_row_end(s, r) + (s.halo_bottom as int) <= s.h_in as int
+        ),
+        (spec_halo_row_count(s, r) + (s.halo_top as int) + (s.halo_bottom as int)) * (s.row_bytes as int)
+            <= (s.l1_budget as int),
+        ((spec_halo_row_count(s, r) + (s.halo_top as int) + (s.halo_bottom as int)) * (s.row_bytes as int)) % 16 == 0,
+{
+    lemma_spatial_halo_partition_exact(s, r);
+    if r > 0 {
+        lemma_spatial_halo_partition_exact(s, r - 1);
+    }
+    if r + 1 < s.grid_rows as int {
+        lemma_spatial_halo_partition_exact(s, r + 1);
+    }
+    let cnt = spec_halo_row_count(s, r);
+    let max_cnt = spec_halo_max_local_rows(s);
+    let tot = cnt + (s.halo_top as int) + (s.halo_bottom as int);
+    let max_tot = max_cnt + (s.halo_top as int) + (s.halo_bottom as int);
+    assert(tot * (s.row_bytes as int) <= max_tot * (s.row_bytes as int)) by (nonlinear_arith)
+        requires cnt <= max_cnt, tot == cnt + (s.halo_top as int) + (s.halo_bottom as int),
+                 max_tot == max_cnt + (s.halo_top as int) + (s.halo_bottom as int),
+                 s.row_bytes > 0;
+    assert(tot >= 0);
+    lemma_mul_mod_zero(tot as nat, s.row_bytes as int, 16);
+}
+
+/// Metatheorem 45 (M2 Spatial Halo 2D): Any halo exceeding min_local_rows (crossing past 1 hop) is rejected.
+pub proof fn thm_spatial_halo_rejects_excessive_halo(s: SpatialHaloSpec)
+    requires
+        s.grid_rows >= 1,
+        (s.halo_top as int) > spec_halo_min_local_rows(s)
+            || (s.halo_bottom as int) > spec_halo_min_local_rows(s),
+    ensures
+        !spec_spatial_halo_safe(s),
+{}
+
+/// Metatheorem 46 (M2 Spatial Halo 2D): Non-16B-aligned row_bytes or insufficient grid/L1 is rejected.
+pub proof fn thm_spatial_halo_rejects_unaligned_or_small_l1(s: SpatialHaloSpec)
+    requires
+        s.grid_rows == 0 || s.h_in < s.grid_rows || s.row_bytes == 0 || (s.row_bytes % 16) != 0,
+    ensures
+        !spec_spatial_halo_safe(s),
+{}
 
 fn main() {}
 

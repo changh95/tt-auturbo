@@ -79,6 +79,14 @@
 #define AT_ACTIVE_STEP_GO      (AT_CTRL_ADDR + 0x068u)
 #define AT_ACTIVE_STEP_SEQ     (AT_CTRL_ADDR + 0x06Cu)
 
+// Dedicated 2-stage hierarchical row/col barrier words (zeroed at boot).
+#define AT_ROW_BARRIER_CNT     (AT_CTRL_ADDR + 0x070u)
+#define AT_ROW_BARRIER_TGT     (AT_CTRL_ADDR + 0x074u)
+#define AT_ROW_STEP_GO         (AT_CTRL_ADDR + 0x078u)
+#define AT_ROW_STEP_SEQ        (AT_CTRL_ADDR + 0x07Cu)
+#define AT_COL_BARRIER_CNT     (AT_CTRL_ADDR + 0x080u)
+#define AT_COL_BARRIER_TGT     (AT_CTRL_ADDR + 0x084u)
+
 // Per-layer cycle profiling slots inside AT_CTRL_ADDR + 0x100 (up to 256 steps).
 #define AT_LAYER_CYCLES_ADDR   (AT_CTRL_ADDR + 0x100u)
 #define AT_MAX_PROFILE_LAYERS  256u
@@ -125,6 +133,7 @@
 #define AT_SEM_EMPTY           (1u << 0)
 #define AT_SEM_FILLED          (1u << 1)
 
+#define AT_FMT_FP32            0u
 #define AT_FMT_BF16            5u
 #define AT_FMT_BFP8            6u
 #define AT_FMT_BFP4            7u
@@ -187,7 +196,12 @@ struct AuturboConfig {
     uint32_t host_out_lo;
     uint32_t host_out_hi;
     uint32_t test_flags;
-    uint32_t pad[2];
+    uint32_t row_leader_coord;
+    uint32_t row_leader_tile;
+    uint32_t row_mcast_count;
+    uint32_t row_mcast_rects[4][2];
+    uint32_t row_tiles;
+    uint32_t active_rows;
 };
 
 struct AuturboCmd {
@@ -233,7 +247,8 @@ struct AuturboStripDesc {
     uint32_t sfpu_scale_bits;
     uint32_t aux_out_addr;
     uint32_t mode;
-    uint32_t pad[3];
+    uint32_t out_format;
+    uint32_t pad[2];
 };
 
 struct AuturboMmDiag {

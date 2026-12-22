@@ -529,6 +529,63 @@ Device::Device(uint32_t id, const std::string &sim_path, uint32_t active_tiles)
             pc.active_mcast_rects[r][0] = active_mrects[r].first;
             pc.active_mcast_rects[r][1] = active_mrects[r].second;
         }
+        // Per-row zero-wrap NoC 1 topology: rightmost active tile in row r leads -X 1D mcast to col 0..row_tiles-2.
+        const uint32_t row_idx = pc.row;
+        const uint32_t row_start = row_idx * grid_cols_;
+        const uint32_t active_cap = std::min(active_tiles_, uint32_t(ntiles));
+        const uint32_t row_end = std::min(active_cap, (row_idx + 1u) * grid_cols_);
+        pc.active_rows = active_rows;
+        if (t < active_cap && row_end > row_start) {
+            pc.row_tiles = row_end - row_start;
+            pc.row_leader_tile = row_end - 1u;
+            pc.row_leader_coord = coords_[pc.row_leader_tile];
+            std::vector<std::pair<uint32_t, uint32_t>> rrects;
+            const uint32_t ry = ys[row_idx];
+            const auto row_rect = [&](uint32_t x0, uint32_t x1) {
+                uint32_t dests = 0u;
+                for (uint32_t ti = row_start; ti < row_end; ++ti) {
+                    const uint32_t c = coords_[ti];
+                    const uint32_t x = c & 63u, y = c >> 6;
+                    if (x >= x0 && x <= x1 && y == ry && c != pc.row_leader_coord) {
+                        ++dests;
+                    }
+                }
+                const uint32_t coord = (x0 << 12) | (ry << 18) | x1 | (ry << 6);
+                return std::make_pair(coord, dests);
+            };
+            if (pc.row_tiles > 1u) {
+                if (use_full_mcast_ && pc.row_tiles == grid_cols_) {
+                    rrects.push_back(row_rect(xs[0], xs[grid_cols_ - 1u]));
+                } else {
+                    for (uint32_t i = 0u; i < pc.row_tiles;) {
+                        uint32_t j = i + 1u;
+                        while (j < pc.row_tiles && xs[j] == xs[j - 1u] + 1u &&
+                               physical_of[xs[j]] == physical_of[xs[j - 1u]] + 1u) {
+                            ++j;
+                        }
+                        auto rr = row_rect(xs[i], xs[j - 1u]);
+                        if (rr.second > 0u) {
+                            rrects.push_back(rr);
+                        }
+                        i = j;
+                    }
+                }
+            }
+            if (rrects.size() <= 4u) {
+                pc.row_mcast_count = uint32_t(rrects.size());
+                for (size_t ri = 0; ri < rrects.size(); ++ri) {
+                    pc.row_mcast_rects[ri][0] = rrects[ri].first;
+                    pc.row_mcast_rects[ri][1] = rrects[ri].second;
+                }
+            } else {
+                pc.row_mcast_count = 0u;
+            }
+        } else {
+            pc.row_tiles = 0u;
+            pc.row_mcast_count = 0u;
+            pc.row_leader_tile = 0u;
+            pc.row_leader_coord = coords_[0];
+        }
         pc.pcie_coord = pcie_coord;
         pc.host_out_lo = uint32_t(d.host_physical);
         pc.host_out_hi = uint32_t(d.host_physical >> 32);

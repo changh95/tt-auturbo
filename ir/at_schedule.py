@@ -90,6 +90,7 @@ class SyncBarrier:
     participating_tiles: List[int]
     depends_on_barriers: List[str] = field(default_factory=list)
     bounded_wait: bool = True
+    tile_mask: List[int] = field(default_factory=list)
 
 
 @dataclass
@@ -189,6 +190,10 @@ class FusedLayerPlan:
     bias_in_k: bool = False
     extra_bias_params: List[Optional[str]] = field(default_factory=list)
     next_bias_in_k: bool = False
+    native_bf16_out: bool = False
+    row_local_allgather: bool = False
+    dist_layout: str = "REPLICATED"
+    collective_kind: str = "NONE"
 
 
 @dataclass

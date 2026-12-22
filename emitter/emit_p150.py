@@ -349,6 +349,8 @@ def generate_schedule_header(
         "    uint8_t next_m_groups;",
         "    uint8_t bias_in_k;",
         "    uint8_t next_bias_in_k;",
+        "    uint8_t native_bf16_out;",
+        "    uint8_t row_local_allgather;",
         "};",
         "",
         "struct AtTileShard {",
@@ -507,10 +509,13 @@ def generate_schedule_header(
             f"{1 if lyr.res_placement == 'HEIGHT_SHARDED' else 0}u, "
             f"{1 if lyr.out_placement == 'HEIGHT_SHARDED' else 0}u, "
             f"{1 if lyr.shared_pack else 0}u, {max(1, lyr.next_m_groups)}u, "
-            f"{1 if lyr.bias_in_k else 0}u, {1 if lyr.next_bias_in_k else 0}u}},"
+            f"{1 if lyr.bias_in_k else 0}u, {1 if lyr.next_bias_in_k else 0}u, "
+            f"{1 if getattr(lyr, 'native_bf16_out', False) else 0}u, "
+            f"{1 if getattr(lyr, 'row_local_allgather', False) else 0}u}},"
         )
     lines.append("};")
     lines.append("")
+    lines.append("static_assert(sizeof(AtLayerDesc) <= 164u, \"AtLayerDesc exceeds 164 B\");")
     lines.append("static_assert(AT_MODEL_NUM_LAYERS > 0u, \"model must have at least one step\");")
     lines.append(f"static_assert(AT_MODEL_ACTIVE_TILES <= {spec.grid.usable_tiles}u, \"active tiles exceed target\");")
     lines.append("static_assert(AT_MODEL_X_TILED_ADDR >= AT_SCRATCH_ADDR, \"x_tiled inside scratch\");")
@@ -760,6 +765,12 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
             const bool is_gu = (lyr.activation == AT_ACT_SWIGLU_GU || lyr.activation == AT_ACT_GEGLU_GU ||
                                 lyr.activation >= AT_ACT_CUSTOM_DUAL_BASE);
             const bool hw_sfpu_act = lw.bias.empty() && (lyr.activation != AT_ACT_NONE);
+            const bool use_hw_bf16 = (lyr.native_bf16_out != 0u) && (lyr.out_to_xtiled != 0u) &&
+                                     (lyr.out_count == 1u) && (lyr.bias_l1_addr == 0u) &&
+                                     (lyr.residual_l1_addr == 0u) &&
+                                     (lyr.next_m_groups == lyr.m_groups) &&
+                                     (((lyr.m_logical + lyr.m_groups - 1u) / lyr.m_groups) <= 64u) &&
+                                     (lyr.dram_base_offset == 0xFFFFFFFFu || lyr.m_groups == 1u);
             const uint32_t proxy_n_tiles = (lyr.m_groups > 1u) ? lyr.n_groups : AT_MODEL_ACTIVE_TILES;
             for (const auto &sh : lw.shards) {
                 if (sh.tile_idx >= proxy_n_tiles) continue;
@@ -809,6 +820,7 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
                                 v = at_apply_activation(v, lyr.activation);
                             }
                             if (res_v) v = q4_add(v, res_v[r * lyr.n_logical + c_idx]);
+                            if (use_hw_bf16) v = at_bf16_to_f32(at_bh_pack_bf16(v));
                             if (lyr.out_count > 1u) {
                                 const uint32_t g_s = sh.strip_start + s;
                                 uint32_t b = 0u, base_s = 0u;

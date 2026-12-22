@@ -27,6 +27,20 @@ static inline uint16_t at_pack_bf16(float x) {
     return uint16_t(u >> 16);
 }
 
+// Matches Blackhole hardware PACR BF16 conversion (cfg(70u, 0x00000551u)) bit-for-bit:
+// round-half-away-from-zero (+0x8000) with subnormal flush-to-zero and NaN->Inf clamp.
+static inline uint16_t at_bh_pack_bf16(float x) {
+    uint32_t value = q4_bits(x);
+    if ((value & 0x7FFFFFFFu) > 0x7F800000u) {
+        value = (value & 0x80000000u) | 0x7F800000u;
+    }
+    value = (value + 0x8000u) >> 16;
+    if ((value & 0x7FFFu) < 0x80u) {
+        value = 0u;
+    }
+    return uint16_t(value);
+}
+
 static inline float at_bf16_to_f32(uint16_t b) {
     return q4_float(uint32_t(b) << 16);
 }
