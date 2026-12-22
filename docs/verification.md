@@ -1,6 +1,16 @@
 # Formal Verification and Safety Gates
 
-`tt-auturbo` adopts a **translation-validation architecture**: the Stage 3 optimizer (`AT-Turbo`) is untrusted and free to explore aggressive fusion, placement, and memory-packing strategies, while the Stage 4 verifier (`AT-Verify`) and Gate 0–3 checks mathematically and empirically certify every schedule and binary before execution on silicon.
+`tt-auturbo` uses a **translation-validation architecture**: the Stage 3 optimizer (`AT-Turbo`) is untrusted and free to explore aggressive fusion, placement, and memory-packing strategies, while the Stage 4 verifier (`AT-Verify`) and Gate 0–3 checks mathematically and empirically certify every schedule and binary before execution on silicon.
+
+## Key Source Files
+
+| Component | Path | Purpose |
+|---|---|---|
+| Core Rust Kernel + Kani Proofs | `verifier/at_verify_rs/src/kernel.rs` | Zero-dependency checked-arithmetic core verifier + 12 `#[kani::proof]` harnesses + 6 unit tests |
+| Verus Deductive Proofs | `verifier/at_verify_rs/src/verus_proofs.rs` | Unbounded `∀` Z3 soundness proofs + 8 Blackhole safety metatheorems (`43 verified, 0 errors`) |
+| Native Rust CLI (`~6 ms`) | `verifier/at_verify_rs/src/main.rs` | Level 1–4 JSON schedule & `ATGraph` validator + mandatory `verify_core_schedule` double-check |
+| Python Bridge & Proof Runner | `verifier/rust_verify.py`, `verifier/at_verify.py` | Subprocess bridge, `--build` / `--prove` CLI, pure-Python parity fallback |
+| Planted-Bug Mutation Suite | `tests/test_verifier.py` | 23 planted Blackhole bug tests asserted against both Rust and Python engines |
 
 ---
 
@@ -48,6 +58,26 @@ cargo test --manifest-path verifier/at_verify_rs/Cargo.toml
 
 # Run 23 planted-bug mutation tests (verified against both at-verify-rs and Python fallback)
 pytest tests/test_verifier.py
+```
+
+### Example `at-verify-rs` CLI Invocation
+
+```bash
+verifier/at_verify_rs/target/release/at-verify-rs \
+  --spec targets/blackhole_p150/spec.json \
+  --schedule build/bench6/pi05/pi05.atschedule.json \
+  --graph build/bench6/pi05/pi05.atgraph.json \
+  --json
+```
+
+```json
+{
+  "accepted": true,
+  "target_id": "blackhole_p150",
+  "model_name": "pi05",
+  "checks_passed": ["L1_DRAM_SAFETY", "SILICON_HAZARDS", "BARRIER_DEADLOCK_FREE", "SEMANTIC_EQUIVALENCE"],
+  "violations": []
+}
 ```
 
 ---

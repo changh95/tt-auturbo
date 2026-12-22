@@ -1,5 +1,13 @@
 # Benchmarks: `tt-auturbo` vs `tt-nn` Traced on Blackhole p150b
 
+## Key Source Files
+
+| File | Purpose |
+|---|---|
+| `benchmarks/models.py` | Deterministic batch-1 PyTorch definitions for all 6 canonical models (`seed = 2026`) |
+| `benchmarks/bench_auturbo.py` | Compiles, verifies, and benchmarks models under `tt-auturbo` (`--mode compile\|sim\|device`) |
+| `benchmarks/bench_ttnn.py` | Runs the head-to-head `tt-nn` Traced baseline (`BFP8`, `HiFi2`, ETH `12×10`) on identical weights |
+
 ## Methodology
 
 All six canonical edge-AI workloads are defined as deterministic, `batch=1` PyTorch `nn.Module`s in `benchmarks/models.py` (`seed = 2026`). Both stacks execute the **exact same weights and inputs** on the same physical **Tenstorrent Blackhole p150b** (`12×10 = 120` usable Tensix tiles, `1.35 GHz` AICLK, 8 GDDR6 channels):

@@ -2,6 +2,16 @@
 
 `tt-auturbo` isolates chip-specific topology, cycle models, silicon hazards, and firmware emission behind `TargetSpec` so Stage 1 (`frontend/`), Stage 2 (`ir/`), and core scheduling/verification passes remain hardware-agnostic.
 
+## Reference Files (Blackhole p150)
+
+Use the Blackhole p150 implementation as your template:
+
+- Target registry & loader: `targets/target_spec.py`
+- Target specification JSON: `targets/blackhole_p150/spec.json`
+- Cycle cost model: `targets/blackhole_p150/cost_model.py`
+- Formal kernel target struct: `TargetSpecCore::blackhole_p150()` in `verifier/at_verify_rs/src/kernel.rs`
+- Backend codegen & firmware: `emitter/emit_p150.py` and `runtime/`
+
 ---
 
 ## Integration Checklist

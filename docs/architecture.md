@@ -2,6 +2,16 @@
 
 `tt-auturbo` is an offline compiler and bare-metal runtime specialized for **single-chip, `batch=1`, static-shape, minimum-latency** edge AI inference on Tenstorrent accelerators. Fixing batch size and tensor shapes at compile time eliminates runtime memory allocation, framework host-dispatch loops, and generic multi-chip collectives, allowing the entire network to execute as one persistent megakernel across all 5 RISC-V cores per Tensix tile.
 
+## Key Source Files
+
+| Stage | Module(s) | Primary Entry Function(s) |
+|---|---|---|
+| Stage 1 (Frontend & Folding) | `frontend/export_torch.py`, `export_onnx.py`, `fold_fp32.py` | `export_pytorch_model`, `export_onnx_model`, `fold_norm_into_linear`, `fold_batchnorm_and_lower_conv2d` |
+| Stage 2 (`AT-Graph` IR) | `ir/at_graph.py` | `ATGraph`, `OpNode`, `TensorDesc`, `SUPPORTED_OPS` |
+| Stage 3 (`AT-Turbo` Optimizer) | `optimizer/scheduler.py`, `placement_dp.py`, `l1_planner.py`, `auto_quant.py`, `auto_tune.py` | `schedule_graph`, `solve_global_placements`, `allocate_ssa_scratch`, `plan_weights_and_handoff` |
+| Stage 4 (`AT-Verify` Gate) | `verifier/at_verify.py`, `rust_verify.py`, `verifier/at_verify_rs/src/` | `verify_schedule`, `verify_core_schedule` |
+| Stage 5 (`AT-Emit` Codegen) | `emitter/emit_p150.py`, `sfpu_codegen.py` | `emit_and_build_p150`, `compile_model_sfpu_library`, `pack_weights_ttimg` |
+
 ---
 
 ## Five-Stage Compilation Pipeline

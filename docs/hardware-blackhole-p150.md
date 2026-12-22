@@ -1,6 +1,16 @@
 # Tenstorrent Blackhole p150 Hardware Specification and Invariants
 
-This document records the Blackhole p150 (p150b) memory architecture, five-core execution model, and silicon invariants encoded in `targets/blackhole_p150/spec.json`, `runtime/`, and `verifier/at_verify_rs/`.
+This guide documents the Blackhole p150 (p150b) memory map, five-core ABI, and silicon hazard invariants encoded across the compiler, verifier, and bare-metal runtime.
+
+## Key Source Files
+
+| File | Responsibility |
+|---|---|
+| `targets/blackhole_p150/spec.json` | Physical grid, L1/DRAM limits, NoC specs, hazard flags, toolchain paths |
+| `targets/blackhole_p150/cost_model.py` | Silicon-calibrated analytical cycle models for DP placement and auto-tuning |
+| `runtime/auturbo_fw_abi.h` | Shared C++20/RISC-V L1 address map, command protocol, mailbox & opcodes |
+| `runtime/brisc_auturbo.cpp`, `ncrisc_auturbo.cpp`, `trisc_auturbo.cpp` | Five-core bare-metal persistent megakernel firmware |
+| `runtime/read_sites_auturbo.md`, `read_sites_ncrisc.md` | Audited NoC read-site manifests verified by `tools/check_reads.py` |
 
 ---
 
