@@ -14,7 +14,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import AbstractSet, Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
 
-from ir.at_graph import ATGraph, OpNode, SUPPORTED_OPS as AT_V1_SUPPORTED_OPS, TensorDesc
+from ir.at_graph import ATGraph, OpNode, SUPPORTED_OPS as AT_SUPPORTED_OPS, TensorDesc
 from ir.param_store import shape_numel
 from ir.regions import (
     ATGraphV2,
@@ -25,7 +25,45 @@ from ir.regions import (
     tensor_dtype_itemsize,
 )
 
-V1_DEVICE_OPS: FrozenSet[str] = frozenset(AT_V1_SUPPORTED_OPS)
+V1_DEVICE_OPS: FrozenSet[str] = frozenset({
+    "Linear",
+    "MatMul",
+    "BatchMatMul",
+    "BatchedMatMul",
+    "Conv2d",
+    "BatchNorm2d",
+    "Im2Col",
+    "LayerNorm",
+    "RMSNorm",
+    "AdaRMSNorm",
+    "ScaledDotProductAttn",
+    "RoPE",
+    "Add",
+    "Sub",
+    "Mul",
+    "GELU",
+    "SiLU",
+    "ReLU",
+    "LeakyReLU",
+    "HardSwish",
+    "Sigmoid",
+    "Abs",
+    "Neg",
+    "Clamp",
+    "Scale",
+    "AddConst",
+    "GeGLU",
+    "SwiGLU",
+    "Softmax",
+    "ReduceSum",
+    "ReduceMax",
+    "Reshape",
+    "Transpose",
+    "Concat",
+    "Slice",
+    "Pad",
+    "ScatterMax",
+})
 
 PLANNED_V4_DEVICE_OPS: FrozenSet[str] = frozenset({
     "DepthwiseConv2d",
@@ -37,6 +75,7 @@ PLANNED_V4_DEVICE_OPS: FrozenSet[str] = frozenset({
     "Upsample",
     "GridSample",
     "Gather",
+    "Embedding",
     "ScatterReduce",
     "ScatterMean",
     "DCNv2",
@@ -47,7 +86,7 @@ PLANNED_V4_DEVICE_OPS: FrozenSet[str] = frozenset({
     "TopK",
 })
 
-SUPPORTED_DEVICE_OPS: FrozenSet[str] = V1_DEVICE_OPS | PLANNED_V4_DEVICE_OPS
+SUPPORTED_DEVICE_OPS: FrozenSet[str] = frozenset(AT_SUPPORTED_OPS) | V1_DEVICE_OPS | PLANNED_V4_DEVICE_OPS
 
 
 @dataclass

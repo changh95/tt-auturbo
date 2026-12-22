@@ -161,6 +161,13 @@
 #define AT_KOP_IM2COL          5u
 #define AT_KOP_CONCAT_C        6u
 #define AT_KOP_BMM             7u
+#define AT_KOP_POOL2D          8u
+#define AT_KOP_RESIZE          9u
+#define AT_KOP_GRID_SAMPLE     10u
+#define AT_KOP_GATHER          11u
+#define AT_KOP_ADARMS_NORM     12u
+#define AT_KOP_DRAM_SPILL      13u
+#define AT_KOP_DRAM_LOAD       14u
 
 // 3-TRISC STRIP_MM execution modes.
 #define AT_STRIP_MODE_STD      0u

@@ -2,7 +2,7 @@
 //! Verus Deductive Formal Verification (Z3 SMT) for tt-auturbo Stage 4 (`at-verify-rs`).
 //!
 //! Proves unbounded (∀) soundness of the executable Rust verification kernel
-//! (`check_* == true ==> spec_*_safe(...)`) and universal Blackhole p150 v0.3 (M2)
+//! (`check_* == true ==> spec_*_safe(...)`) and universal Blackhole p150 v0.4 (M3)
 //! silicon safety metatheorems with zero axioms, zero assumes, zero admits, and zero external_body:
 //!   - 5-band L1Frame monotonicity & pairwise band disjointness
 //!   - O(R log R) sweep-line soundness, completeness, and permutation equivalence
@@ -14,6 +14,9 @@
 //!   - O(|E|) topological-rank collective DAG Graph-Theoretic Acyclicity Theorem
 //!   - TriscStepV2 Blackhole HW limits (TTI_REPLAY<=32, 65536-datum BFP, SETADCXX<=64, DST halves, PACR fmt)
 //!   - SUMMA 2D disjoint grid ownership & Dual-NoC A/W isolation + Spatial Halo 2D 1-hop bounds
+//!   - OverlayOpV2 48 KiB double-buffered ping-pong active-slot non-clobbering & RISCV_IC_INVALIDATE
+//!   - Tier3ActivationSpec 4-Zone L1 monotonic disjointness, Dual-NoC spill/load, Design (A), & SYS-1419
+//!   - Bfp2SparseSpec native BFP2 (80 B/face), Block-16 Hadamard, & strictly-increasing unique sparse indices
 //!   - All 8 baseline Blackhole p150 metatheorems (ARC scratch, Design A, SYS-1419,
 //!     unlinked/acked MCAST, overlay icache, TRISC trips, Kahn monotonic barriers)
 //!
@@ -58,6 +61,11 @@ pub const PACK_FMT_FP32: u8 = 0;
 pub const PACK_FMT_BF16: u8 = 5;
 pub const PACK_FMT_BFP8: u8 = 6;
 pub const PACK_FMT_BFP4: u8 = 7;
+pub const PACK_FMT_BFP2: u8 = 15;
+
+pub const BH_OVERLAY_SLOT_MAX_BYTES: u64 = 49_152;
+pub const BH_BFP2_FACE_BYTES: u64 = 80;
+pub const BH_HADAMARD_BLOCK_DIM: u64 = 16;
 
 #[derive(Clone, Copy)]
 pub struct TargetSpecCore {
@@ -214,6 +222,50 @@ pub struct SpatialHaloSpec {
     pub halo_bottom: u64,
     pub row_bytes: u64,
     pub l1_budget: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct OverlayOpV2 {
+    pub slot_idx: u8,
+    pub prev_executing_slot: u8,
+    pub slot0_addr: u64,
+    pub slot1_addr: u64,
+    pub slot_bytes: u64,
+    pub load_bytes: u64,
+    pub emits_icache_invalidate: bool,
+    pub l1_end: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct Tier3ActivationSpec {
+    pub arena_base: u64,
+    pub arena_end: u64,
+    pub z1_base: u64,
+    pub z1_end: u64,
+    pub z2_base: u64,
+    pub z2_end: u64,
+    pub z3_base: u64,
+    pub z3_end: u64,
+    pub z4_base: u64,
+    pub z4_end: u64,
+    pub spill_noc_id: u8,
+    pub load_noc_id: u8,
+    pub load_guard_kind: u8,
+    pub dram_bytes: u64,
+    pub dram_offset: u64,
+    pub dram_min_req: u64,
+    pub dram_align: u64,
+    pub l1_align: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct Bfp2SparseSpec {
+    pub weight_fmt: u8,
+    pub total_blocks: u64,
+    pub active_blocks: u64,
+    pub hadamard_block_dim: u64,
+    pub strip_bytes: u64,
+    pub k_tiles: u64,
 }
 
 // =============================================================================
@@ -751,6 +803,173 @@ pub open spec fn spec_spatial_halo_safe(s: SpatialHaloSpec) -> bool {
 
 pub open spec fn spec_spatial_halos_safe(halos: Seq<SpatialHaloSpec>) -> bool {
     forall|i: int| 0 <= i < halos.len() ==> #[trigger] spec_spatial_halo_safe(halos[i])
+}
+
+// --- M3 (v0.4) Mathematical Specifications ---
+
+pub open spec fn spec_overlay_slot_addr(ov: OverlayOpV2, idx: u8) -> int {
+    if idx == 0 {
+        ov.slot0_addr as int
+    } else {
+        ov.slot1_addr as int
+    }
+}
+
+pub open spec fn spec_overlay_op_v2_safe(spec: TargetSpecCore, ov: OverlayOpV2) -> bool {
+    spec.l1_align > 0
+    && spec.arc_lo <= spec.arc_hi
+    && ov.slot_idx <= 1
+    && ov.slot_idx != ov.prev_executing_slot
+    && ov.slot_bytes > 0
+    && ov.slot_bytes <= BH_OVERLAY_SLOT_MAX_BYTES
+    && ov.load_bytes > 0
+    && ov.load_bytes <= ov.slot_bytes
+    && ov.l1_end <= spec.l1_bytes
+    && spec.arc_hi <= ov.l1_end
+    && (ov.slot0_addr as int) >= (spec.arc_hi as int)
+    && (ov.slot0_addr as int) + (ov.slot_bytes as int) <= (ov.l1_end as int)
+    && (ov.slot1_addr as int) >= (spec.arc_hi as int)
+    && (ov.slot1_addr as int) + (ov.slot_bytes as int) <= (ov.l1_end as int)
+    && (ov.slot0_addr % spec.l1_align) == 0
+    && (ov.slot1_addr % spec.l1_align) == 0
+    && (ov.slot_bytes % spec.l1_align) == 0
+    && spec_ranges_disjoint(
+        ov.slot0_addr as int,
+        (ov.slot0_addr as int) + (ov.slot_bytes as int),
+        ov.slot1_addr as int,
+        (ov.slot1_addr as int) + (ov.slot_bytes as int),
+    )
+    && (spec.require_overlay_icache ==> ov.emits_icache_invalidate)
+}
+
+pub open spec fn spec_overlays_v2_safe(spec: TargetSpecCore, ovs: Seq<OverlayOpV2>) -> bool {
+    forall|i: int| 0 <= i < ovs.len() ==> #[trigger] spec_overlay_op_v2_safe(spec, ovs[i])
+}
+
+pub open spec fn spec_tier3_4zone_valid(spec: TargetSpecCore, t: Tier3ActivationSpec) -> bool {
+    spec.l1_align > 0
+    && t.l1_align > 0
+    && (t.l1_align % spec.l1_align) == 0
+    && spec.arc_lo <= spec.arc_hi
+    && spec.arc_hi <= t.arena_base
+    && t.arena_base < t.arena_end
+    && t.arena_end <= spec.l1_bytes
+    && t.arena_base <= t.z1_base
+    && t.z1_base <= t.z1_end
+    && t.z1_end <= t.z2_base
+    && t.z2_base <= t.z2_end
+    && t.z2_end <= t.z3_base
+    && t.z3_base <= t.z3_end
+    && t.z3_end <= t.z4_base
+    && t.z4_base <= t.z4_end
+    && t.z4_end <= t.arena_end
+    && (t.arena_base % t.l1_align) == 0
+    && (t.arena_end % t.l1_align) == 0
+    && (t.z1_base % t.l1_align) == 0
+    && (t.z1_end % t.l1_align) == 0
+    && (t.z2_base % t.l1_align) == 0
+    && (t.z2_end % t.l1_align) == 0
+    && (t.z3_base % t.l1_align) == 0
+    && (t.z3_end % t.l1_align) == 0
+    && (t.z4_base % t.l1_align) == 0
+    && (t.z4_end % t.l1_align) == 0
+}
+
+pub open spec fn spec_tier3_4zone_all_pairs_disjoint(t: Tier3ActivationSpec) -> bool {
+    spec_ranges_disjoint(t.z1_base as int, t.z1_end as int, t.z2_base as int, t.z2_end as int)
+    && spec_ranges_disjoint(t.z1_base as int, t.z1_end as int, t.z3_base as int, t.z3_end as int)
+    && spec_ranges_disjoint(t.z1_base as int, t.z1_end as int, t.z4_base as int, t.z4_end as int)
+    && spec_ranges_disjoint(t.z2_base as int, t.z2_end as int, t.z3_base as int, t.z3_end as int)
+    && spec_ranges_disjoint(t.z2_base as int, t.z2_end as int, t.z4_base as int, t.z4_end as int)
+    && spec_ranges_disjoint(t.z3_base as int, t.z3_end as int, t.z4_base as int, t.z4_end as int)
+}
+
+pub open spec fn spec_tier3_activation_safe(spec: TargetSpecCore, t: Tier3ActivationSpec) -> bool {
+    spec_tier3_4zone_valid(spec, t)
+    && t.spill_noc_id == COLLECTIVE_CH_NOC1
+    && t.load_noc_id == COLLECTIVE_CH_NOC0
+    && (spec.require_global_landed ==> (
+        t.load_guard_kind == GUARD_GLOBAL_LANDED
+        || t.load_guard_kind == GUARD_GLOBAL_LANDED_NOC0
+    ))
+    && t.dram_min_req > 0
+    && t.dram_min_req >= spec.dram_min_req
+    && t.dram_align > 0
+    && spec.dram_align > 0
+    && (t.dram_align % spec.dram_align) == 0
+    && t.dram_bytes >= t.dram_min_req
+    && (t.dram_bytes % t.dram_align) == 0
+    && (t.dram_offset % t.dram_align) == 0
+    && (t.dram_offset as int) + (t.dram_bytes as int) <= (u64::MAX as int)
+}
+
+pub open spec fn spec_tier3_activations_safe(spec: TargetSpecCore, specs: Seq<Tier3ActivationSpec>) -> bool {
+    forall|i: int| 0 <= i < specs.len() ==> #[trigger] spec_tier3_activation_safe(spec, specs[i])
+}
+
+pub open spec fn spec_bh_p150_canonical_tier3() -> Tier3ActivationSpec {
+    Tier3ActivationSpec {
+        arena_base: 0x03_0000,
+        arena_end: 0x16_E000,
+        z1_base: 0x03_0000,
+        z1_end: 0x08_0000,
+        z2_base: 0x08_0000,
+        z2_end: 0x0A_0000,
+        z3_base: 0x0A_0000,
+        z3_end: 0x15_E000,
+        z4_base: 0x15_E000,
+        z4_end: 0x16_E000,
+        spill_noc_id: COLLECTIVE_CH_NOC1,
+        load_noc_id: COLLECTIVE_CH_NOC0,
+        load_guard_kind: GUARD_GLOBAL_LANDED_NOC0,
+        dram_bytes: 16_384,
+        dram_offset: 0,
+        dram_min_req: 2048,
+        dram_align: 64,
+        l1_align: 16,
+    }
+}
+
+pub open spec fn spec_bfp2_weight_format_valid(fmt: u8) -> bool {
+    fmt == PACK_FMT_BF16
+        || fmt == PACK_FMT_BFP8
+        || fmt == PACK_FMT_BFP4
+        || fmt == PACK_FMT_BFP2
+}
+
+pub open spec fn spec_bfp2_sparse_safe(s: Bfp2SparseSpec) -> bool {
+    spec_bfp2_weight_format_valid(s.weight_fmt)
+    && s.k_tiles >= BH_BFP_K_TILE_MULT
+    && (s.k_tiles % BH_BFP_K_TILE_MULT) == 0
+    && (if s.weight_fmt == PACK_FMT_BFP2 {
+        (s.strip_bytes as int) == (s.k_tiles as int) * (BH_BFP2_FACE_BYTES as int)
+    } else {
+        s.strip_bytes > 0
+    })
+    && (s.hadamard_block_dim == 0 || s.hadamard_block_dim == BH_HADAMARD_BLOCK_DIM)
+    && s.total_blocks >= 1
+    && s.active_blocks <= s.total_blocks
+}
+
+pub open spec fn spec_bfp2_sparse_specs_safe(specs: Seq<Bfp2SparseSpec>) -> bool {
+    forall|i: int| 0 <= i < specs.len() ==> #[trigger] spec_bfp2_sparse_safe(specs[i])
+}
+
+pub open spec fn spec_sparse_block_indices_safe(
+    total_blocks: u64,
+    active_blocks: u64,
+    idxs: Seq<u64>,
+) -> bool {
+    total_blocks >= 1
+    && active_blocks <= total_blocks
+    && idxs.len() == active_blocks as int
+    && (forall|i: int| 0 <= i < idxs.len() ==> (#[trigger] idxs[i]) < total_blocks)
+    && (forall|i: int, j: int| 0 <= i < j < idxs.len() ==> idxs[i] < idxs[j])
+}
+
+pub open spec fn spec_bfp2_sparse_with_indices_safe(s: Bfp2SparseSpec, idxs: Seq<u64>) -> bool {
+    spec_bfp2_sparse_safe(s)
+    && spec_sparse_block_indices_safe(s.total_blocks, s.active_blocks, idxs)
 }
 
 // =============================================================================
@@ -2324,6 +2543,362 @@ pub fn verify_core_schedule_v3(
     true
 }
 
+// --- M3 (v0.4) Verified Executable Checkers ---
+
+pub fn check_overlay_op_v2_safe(spec: &TargetSpecCore, ov: &OverlayOpV2) -> (res: bool)
+    ensures
+        res == spec_overlay_op_v2_safe(*spec, *ov),
+{
+    if spec.l1_align == 0 || spec.arc_lo > spec.arc_hi {
+        return false;
+    }
+    if ov.slot_idx > 1 {
+        return false;
+    }
+    if ov.slot_idx == ov.prev_executing_slot {
+        return false;
+    }
+    if ov.slot_bytes == 0 || ov.slot_bytes > BH_OVERLAY_SLOT_MAX_BYTES {
+        return false;
+    }
+    if ov.load_bytes == 0 || ov.load_bytes > ov.slot_bytes {
+        return false;
+    }
+    if ov.l1_end > spec.l1_bytes || ov.l1_end < spec.arc_hi {
+        return false;
+    }
+    let s0_end = match ov.slot0_addr.checked_add(ov.slot_bytes) {
+        Some(e) => e,
+        None => return false,
+    };
+    let s1_end = match ov.slot1_addr.checked_add(ov.slot_bytes) {
+        Some(e) => e,
+        None => return false,
+    };
+    if ov.slot0_addr < spec.arc_hi || s0_end > ov.l1_end {
+        return false;
+    }
+    if ov.slot1_addr < spec.arc_hi || s1_end > ov.l1_end {
+        return false;
+    }
+    if (ov.slot0_addr % spec.l1_align) != 0
+        || (ov.slot1_addr % spec.l1_align) != 0
+        || (ov.slot_bytes % spec.l1_align) != 0
+    {
+        return false;
+    }
+    if ranges_overlap(ov.slot0_addr, s0_end, ov.slot1_addr, s1_end) {
+        return false;
+    }
+    if spec.require_overlay_icache && !ov.emits_icache_invalidate {
+        return false;
+    }
+    true
+}
+
+pub fn check_overlays_v2_safe(spec: &TargetSpecCore, ovs: &[OverlayOpV2]) -> (res: bool)
+    ensures
+        res == spec_overlays_v2_safe(*spec, ovs@),
+{
+    let mut i: usize = 0;
+    while i < ovs.len()
+        invariant
+            0 <= i <= ovs@.len(),
+            forall|k: int| 0 <= k < i ==> #[trigger] spec_overlay_op_v2_safe(*spec, ovs@[k]),
+        decreases ovs@.len() - i,
+    {
+        if !check_overlay_op_v2_safe(spec, &ovs[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn check_tier3_4zone_valid(spec: &TargetSpecCore, t: &Tier3ActivationSpec) -> (res: bool)
+    ensures
+        res == spec_tier3_4zone_valid(*spec, *t),
+{
+    if spec.l1_align == 0 || t.l1_align == 0 || (t.l1_align % spec.l1_align) != 0 {
+        return false;
+    }
+    if spec.arc_lo > spec.arc_hi {
+        return false;
+    }
+    if !(spec.arc_hi <= t.arena_base
+        && t.arena_base < t.arena_end
+        && t.arena_end <= spec.l1_bytes
+        && t.arena_base <= t.z1_base
+        && t.z1_base <= t.z1_end
+        && t.z1_end <= t.z2_base
+        && t.z2_base <= t.z2_end
+        && t.z2_end <= t.z3_base
+        && t.z3_base <= t.z3_end
+        && t.z3_end <= t.z4_base
+        && t.z4_base <= t.z4_end
+        && t.z4_end <= t.arena_end)
+    {
+        return false;
+    }
+    let a = t.l1_align;
+    (t.arena_base % a) == 0
+        && (t.arena_end % a) == 0
+        && (t.z1_base % a) == 0
+        && (t.z1_end % a) == 0
+        && (t.z2_base % a) == 0
+        && (t.z2_end % a) == 0
+        && (t.z3_base % a) == 0
+        && (t.z3_end % a) == 0
+        && (t.z4_base % a) == 0
+        && (t.z4_end % a) == 0
+}
+
+pub fn check_tier3_activation_safe(spec: &TargetSpecCore, t: &Tier3ActivationSpec) -> (res: bool)
+    ensures
+        res == spec_tier3_activation_safe(*spec, *t),
+{
+    if !check_tier3_4zone_valid(spec, t) {
+        return false;
+    }
+    if t.spill_noc_id != COLLECTIVE_CH_NOC1 {
+        return false;
+    }
+    if t.load_noc_id != COLLECTIVE_CH_NOC0 {
+        return false;
+    }
+    if spec.require_global_landed {
+        let guard_ok = t.load_guard_kind == GUARD_GLOBAL_LANDED
+            || t.load_guard_kind == GUARD_GLOBAL_LANDED_NOC0;
+        if !guard_ok {
+            return false;
+        }
+    }
+    if t.dram_min_req == 0
+        || t.dram_min_req < spec.dram_min_req
+        || t.dram_align == 0
+        || spec.dram_align == 0
+        || (t.dram_align % spec.dram_align) != 0
+    {
+        return false;
+    }
+    if t.dram_bytes < t.dram_min_req
+        || (t.dram_bytes % t.dram_align) != 0
+        || (t.dram_offset % t.dram_align) != 0
+    {
+        return false;
+    }
+    if t.dram_offset.checked_add(t.dram_bytes).is_none() {
+        return false;
+    }
+    true
+}
+
+pub fn check_tier3_activations_safe(spec: &TargetSpecCore, specs: &[Tier3ActivationSpec]) -> (res: bool)
+    ensures
+        res == spec_tier3_activations_safe(*spec, specs@),
+{
+    let mut i: usize = 0;
+    while i < specs.len()
+        invariant
+            0 <= i <= specs@.len(),
+            forall|k: int| 0 <= k < i ==> #[trigger] spec_tier3_activation_safe(*spec, specs@[k]),
+        decreases specs@.len() - i,
+    {
+        if !check_tier3_activation_safe(spec, &specs[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn bfp2_weight_format_valid(fmt: u8) -> (res: bool)
+    ensures
+        res == spec_bfp2_weight_format_valid(fmt),
+{
+    fmt == PACK_FMT_BF16
+        || fmt == PACK_FMT_BFP8
+        || fmt == PACK_FMT_BFP4
+        || fmt == PACK_FMT_BFP2
+}
+
+pub fn check_bfp2_sparse_safe(s: &Bfp2SparseSpec) -> (res: bool)
+    ensures
+        res == spec_bfp2_sparse_safe(*s),
+{
+    if !bfp2_weight_format_valid(s.weight_fmt) {
+        return false;
+    }
+    if s.k_tiles < BH_BFP_K_TILE_MULT || (s.k_tiles % BH_BFP_K_TILE_MULT) != 0 {
+        return false;
+    }
+    if s.weight_fmt == PACK_FMT_BFP2 {
+        let expected = match s.k_tiles.checked_mul(BH_BFP2_FACE_BYTES) {
+            Some(v) => v,
+            None => return false,
+        };
+        if s.strip_bytes != expected {
+            return false;
+        }
+    } else if s.strip_bytes == 0 {
+        return false;
+    }
+    if s.hadamard_block_dim != 0 && s.hadamard_block_dim != BH_HADAMARD_BLOCK_DIM {
+        return false;
+    }
+    if s.total_blocks == 0 || s.active_blocks > s.total_blocks {
+        return false;
+    }
+    true
+}
+
+pub fn check_bfp2_sparse_specs_safe(specs: &[Bfp2SparseSpec]) -> (res: bool)
+    ensures
+        res == spec_bfp2_sparse_specs_safe(specs@),
+{
+    let mut i: usize = 0;
+    while i < specs.len()
+        invariant
+            0 <= i <= specs@.len(),
+            forall|k: int| 0 <= k < i ==> #[trigger] spec_bfp2_sparse_safe(specs@[k]),
+        decreases specs@.len() - i,
+    {
+        if !check_bfp2_sparse_safe(&specs[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn check_sparse_block_indices_safe(
+    total_blocks: u64,
+    active_blocks: u64,
+    block_indices: &[u64],
+) -> (res: bool)
+    ensures
+        res == spec_sparse_block_indices_safe(total_blocks, active_blocks, block_indices@),
+{
+    if total_blocks == 0 || active_blocks > total_blocks {
+        return false;
+    }
+    if (block_indices.len() as u64) != active_blocks {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < block_indices.len()
+        invariant
+            0 <= i <= block_indices@.len(),
+            total_blocks >= 1,
+            active_blocks <= total_blocks,
+            block_indices@.len() == active_blocks as int,
+            forall|k: int| 0 <= k < i ==> (#[trigger] block_indices@[k]) < total_blocks,
+            forall|a: int, b: int| 0 <= a < b < i ==> block_indices@[a] < block_indices@[b],
+        decreases block_indices@.len() - i,
+    {
+        let idx = block_indices[i];
+        if idx >= total_blocks {
+            return false;
+        }
+        if i > 0 && block_indices[i - 1] >= idx {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn check_bfp2_sparse_with_indices_safe(s: &Bfp2SparseSpec, block_indices: &[u64]) -> (res: bool)
+    ensures
+        res == spec_bfp2_sparse_with_indices_safe(*s, block_indices@),
+{
+    check_bfp2_sparse_safe(s)
+        && check_sparse_block_indices_safe(s.total_blocks, s.active_blocks, block_indices)
+}
+
+pub fn verify_core_schedule_v4(
+    spec: &TargetSpecCore,
+    frame: &L1Frame,
+    batch_size: u64,
+    active_tiles: u64,
+    regions: &[Region],
+    stage_caps: &[StageCap],
+    static_loops: &[StaticLoopSpec],
+    noc_ops: &[NocOp],
+    trisc_steps: &[TriscStep],
+    trisc_steps_v2: &[TriscStepV2],
+    overlays: &[OverlayOp],
+    overlays_v2: &[OverlayOpV2],
+    tier3_activations: &[Tier3ActivationSpec],
+    barrier_seqs: &[u64],
+    subgrid_barriers: &[SubgridBarrier],
+    dag_num_nodes: u32,
+    dag_ranks: &[u64],
+    dag_edges: &[CollectiveEdge],
+    summa_plans: &[Summa2DSpec],
+    spatial_halos: &[SpatialHaloSpec],
+    bfp2_sparse_specs: &[Bfp2SparseSpec],
+) -> (res: bool)
+    ensures
+        res ==> (
+            spec_l1_frame_valid(*frame, *spec)
+            && batch_size == 1
+            && 1 <= active_tiles <= spec.usable_tiles
+            && spec_regions_safe(*spec, regions@)
+            && spec_stage_contracts_safe(stage_caps@)
+            && spec_static_loops_safe(static_loops@)
+            && spec_noc_safe(*spec, noc_ops@)
+            && spec_trisc_safe(*spec, trisc_steps@)
+            && spec_trisc_v2_safe(*spec, trisc_steps_v2@)
+            && spec_overlays_safe(*spec, overlays@)
+            && spec_overlays_v2_safe(*spec, overlays_v2@)
+            && spec_tier3_activations_safe(*spec, tier3_activations@)
+            && spec_barriers_strictly_increasing(barrier_seqs@)
+            && spec_subgrid_barriers_safe(
+                subgrid_barriers@,
+                spec_mask_from_active_tiles(active_tiles),
+                spec.require_bounded_waits,
+            )
+            && spec_collective_dag_acyclic(dag_num_nodes, dag_ranks@, dag_edges@)
+            && spec_summa_2d_plans_safe(summa_plans@)
+            && spec_spatial_halos_safe(spatial_halos@)
+            && spec_bfp2_sparse_specs_safe(bfp2_sparse_specs@)
+        ),
+{
+    if !verify_core_schedule_v3(
+        spec,
+        frame,
+        batch_size,
+        active_tiles,
+        regions,
+        stage_caps,
+        static_loops,
+        noc_ops,
+        trisc_steps,
+        trisc_steps_v2,
+        overlays,
+        barrier_seqs,
+        subgrid_barriers,
+        dag_num_nodes,
+        dag_ranks,
+        dag_edges,
+        summa_plans,
+        spatial_halos,
+    ) {
+        return false;
+    }
+    if !check_overlays_v2_safe(spec, overlays_v2) {
+        return false;
+    }
+    if !check_tier3_activations_safe(spec, tier3_activations) {
+        return false;
+    }
+    if !check_bfp2_sparse_specs_safe(bfp2_sparse_specs) {
+        return false;
+    }
+    true
+}
+
 // =============================================================================
 // Universal Unbounded (∀) Blackhole p150 v0.1 + v0.2 (M1) Safety Metatheorems
 // (Zero Axioms, Zero Assumes, Zero Admits)
@@ -3288,6 +3863,488 @@ pub proof fn thm_spatial_halo_rejects_unaligned_or_small_l1(s: SpatialHaloSpec)
     ensures
         !spec_spatial_halo_safe(s),
 {}
+
+// =============================================================================
+// Universal Unbounded (∀) Blackhole p150 v0.4 (M3) Safety Metatheorems
+// (Zero Axioms, Zero Assumes, Zero Admits, Zero external_body)
+// =============================================================================
+
+/// Helper divisibility transitivity lemma: if a % m == 0 and m % d == 0 (m, d > 0), then a % d == 0.
+pub proof fn lemma_divisibility_trans(a: int, m: int, d: int)
+    requires
+        d > 0,
+        m > 0,
+        a % m == 0,
+        m % d == 0,
+    ensures
+        a % d == 0,
+{
+    let q1 = a / m;
+    let q2 = m / d;
+    assert(a == q1 * m && m == q2 * d) by (nonlinear_arith)
+        requires d > 0, m > 0, a % m == 0, m % d == 0, q1 == a / m, q2 == m / d;
+    assert(a == (q1 * q2) * d) by (nonlinear_arith)
+        requires a == q1 * m, m == q2 * d;
+    vstd::arithmetic::div_mod::lemma_mod_multiples_basic(q1 * q2, d);
+}
+
+/// Metatheorem 47 (M3 OverlayOpV2): Active-slot non-clobbering theorem.
+/// Any accepted double-buffered overlay loads into a slot strictly disjoint from
+/// the currently executing slot (`prev_executing_slot` when `<= 1`).
+pub proof fn thm_bh_overlay_v2_never_clobbers_active_slot(ov: OverlayOpV2)
+    requires
+        spec_overlay_op_v2_safe(spec_bh_p150(), ov),
+    ensures
+        ov.slot_idx <= 1,
+        ov.slot_idx != ov.prev_executing_slot,
+        ov.prev_executing_slot <= 1 ==> spec_ranges_disjoint(
+            spec_overlay_slot_addr(ov, ov.slot_idx),
+            spec_overlay_slot_addr(ov, ov.slot_idx) + (ov.slot_bytes as int),
+            spec_overlay_slot_addr(ov, ov.prev_executing_slot),
+            spec_overlay_slot_addr(ov, ov.prev_executing_slot) + (ov.slot_bytes as int),
+        ),
+{
+    if ov.prev_executing_slot <= 1 {
+        if ov.slot_idx == 0 {
+            assert(ov.prev_executing_slot == 1);
+        } else {
+            assert(ov.slot_idx == 1);
+            assert(ov.prev_executing_slot == 0);
+        }
+    }
+}
+
+/// Metatheorem 48 (M3 OverlayOpV2): Loading over the currently executing slot is rejected.
+pub proof fn thm_bh_overlay_v2_rejects_active_slot_clobber(ov: OverlayOpV2)
+    requires
+        ov.slot_idx == ov.prev_executing_slot,
+    ensures
+        !spec_overlay_op_v2_safe(spec_bh_p150(), ov),
+{}
+
+/// Metatheorem 49 (M3 OverlayOpV2): Out-of-range slot index (> 1) is rejected.
+pub proof fn thm_bh_overlay_v2_rejects_invalid_slot_idx(ov: OverlayOpV2)
+    requires
+        ov.slot_idx > 1,
+    ensures
+        !spec_overlay_op_v2_safe(spec_bh_p150(), ov),
+{}
+
+/// Metatheorem 50 (M3 OverlayOpV2): 48 KiB (49,152 B) overlay slot cap & positive load soundness.
+pub proof fn thm_bh_overlay_v2_48k_size_cap(ov: OverlayOpV2)
+    ensures
+        spec_overlay_op_v2_safe(spec_bh_p150(), ov)
+            ==> (0 < ov.load_bytes && ov.load_bytes <= ov.slot_bytes && ov.slot_bytes <= 49_152),
+        (ov.load_bytes == 0 || ov.load_bytes > ov.slot_bytes || ov.slot_bytes == 0 || ov.slot_bytes > 49_152)
+            ==> !spec_overlay_op_v2_safe(spec_bh_p150(), ov),
+{}
+
+/// Metatheorem 51 (M3 OverlayOpV2): Missing `RISCV_IC_INVALIDATE` is rejected on Blackhole.
+pub proof fn thm_bh_overlay_v2_rejects_missing_icache_inv(ov: OverlayOpV2)
+    requires
+        !ov.emits_icache_invalidate,
+    ensures
+        !spec_overlay_op_v2_safe(spec_bh_p150(), ov),
+{}
+
+/// Metatheorem 52 (M3 OverlayOpV2): Disjoint, 16B-aligned slots protected from ARC scratch `[0x10, 0x20)`.
+pub proof fn thm_bh_overlay_v2_slots_disjoint_and_arc_safe(ov: OverlayOpV2)
+    requires
+        spec_overlay_op_v2_safe(spec_bh_p150(), ov),
+    ensures
+        spec_ranges_disjoint(
+            ov.slot0_addr as int,
+            (ov.slot0_addr as int) + (ov.slot_bytes as int),
+            ov.slot1_addr as int,
+            (ov.slot1_addr as int) + (ov.slot_bytes as int),
+        ),
+        spec_ranges_disjoint(ov.slot0_addr as int, (ov.slot0_addr as int) + (ov.slot_bytes as int), 0x10, 0x20),
+        spec_ranges_disjoint(ov.slot1_addr as int, (ov.slot1_addr as int) + (ov.slot_bytes as int), 0x10, 0x20),
+        ov.slot0_addr % 16 == 0,
+        ov.slot1_addr % 16 == 0,
+        ov.slot_bytes % 16 == 0,
+        (ov.slot0_addr as int) + (ov.slot_bytes as int) <= 0x18_0000,
+        (ov.slot1_addr as int) + (ov.slot_bytes as int) <= 0x18_0000,
+{}
+
+/// Metatheorem 53 (M3 OverlayOpV2): Overlapping slots, unaligned slots, or ARC scratch overlap is rejected.
+pub proof fn thm_bh_overlay_v2_rejects_slot_overlap_or_unaligned(ov: OverlayOpV2)
+    requires
+        (ov.slot0_addr % 16) != 0
+            || (ov.slot1_addr % 16) != 0
+            || (ov.slot_bytes % 16) != 0
+            || ov.slot0_addr < 0x20
+            || ov.slot1_addr < 0x20
+            || !spec_ranges_disjoint(
+                ov.slot0_addr as int,
+                (ov.slot0_addr as int) + (ov.slot_bytes as int),
+                ov.slot1_addr as int,
+                (ov.slot1_addr as int) + (ov.slot_bytes as int),
+            ),
+    ensures
+        !spec_overlay_op_v2_safe(spec_bh_p150(), ov),
+{}
+
+/// Metatheorem 54 (M3 OverlayOpV2): Ping-pong step alternation `slot_idx = k % 2` NEVER clobbers
+/// the active code slot for any unbounded step `k: nat`.
+pub proof fn thm_bh_overlay_v2_ping_pong_alternation_safe(k: nat)
+    ensures
+        ({
+            let slot_idx: u8 = (k % 2) as u8;
+            let prev_slot: u8 = if k == 0 { 255u8 } else { ((k - 1) % 2) as u8 };
+            slot_idx <= 1 && slot_idx != prev_slot
+        }),
+{
+    if k > 0 {
+        let m = k % 2;
+        let pm = (k - 1) % 2;
+        assert((m == 0 && pm == 1) || (m == 1 && pm == 0));
+    }
+}
+
+/// Metatheorem 55 (M3 Tier3ActivationSpec): All 6 pairs of the 4 L1 zones are pairwise disjoint
+/// and strictly contained inside `[arena_base, arena_end)`.
+pub proof fn thm_tier3_4zone_all_pairs_disjoint(spec: TargetSpecCore, t: Tier3ActivationSpec)
+    requires
+        spec_tier3_activation_safe(spec, t),
+    ensures
+        spec_tier3_4zone_all_pairs_disjoint(t),
+        t.arena_base <= t.z1_base && t.z1_end <= t.arena_end,
+        t.arena_base <= t.z2_base && t.z2_end <= t.arena_end,
+        t.arena_base <= t.z3_base && t.z3_end <= t.arena_end,
+        t.arena_base <= t.z4_base && t.z4_end <= t.arena_end,
+{}
+
+/// Metatheorem 56 (M3 Tier3ActivationSpec): Total bytes across all 4 zones never exceed the arena,
+/// and every zone size is aligned to both `t.l1_align` and hardware `spec.l1_align`.
+pub proof fn thm_tier3_4zone_sum_and_alignment(spec: TargetSpecCore, t: Tier3ActivationSpec)
+    requires
+        spec_tier3_activation_safe(spec, t),
+    ensures
+        ((t.z1_end as int) - (t.z1_base as int))
+            + ((t.z2_end as int) - (t.z2_base as int))
+            + ((t.z3_end as int) - (t.z3_base as int))
+            + ((t.z4_end as int) - (t.z4_base as int))
+            <= (t.arena_end as int) - (t.arena_base as int),
+        ((t.z1_end as int) - (t.z1_base as int)) % (spec.l1_align as int) == 0,
+        ((t.z2_end as int) - (t.z2_base as int)) % (spec.l1_align as int) == 0,
+        ((t.z3_end as int) - (t.z3_base as int)) % (spec.l1_align as int) == 0,
+        ((t.z4_end as int) - (t.z4_base as int)) % (spec.l1_align as int) == 0,
+{
+    let a = t.l1_align as int;
+    let hw = spec.l1_align as int;
+    lemma_mod_sub_zero(t.z1_end as int, t.z1_base as int, a);
+    lemma_mod_sub_zero(t.z2_end as int, t.z2_base as int, a);
+    lemma_mod_sub_zero(t.z3_end as int, t.z3_base as int, a);
+    lemma_mod_sub_zero(t.z4_end as int, t.z4_base as int, a);
+    lemma_divisibility_trans((t.z1_end as int) - (t.z1_base as int), a, hw);
+    lemma_divisibility_trans((t.z2_end as int) - (t.z2_base as int), a, hw);
+    lemma_divisibility_trans((t.z3_end as int) - (t.z3_base as int), a, hw);
+    lemma_divisibility_trans((t.z4_end as int) - (t.z4_base as int), a, hw);
+}
+
+/// Metatheorem 57 (M3 Tier3ActivationSpec): All 4 L1 zones are disjoint from Blackhole ARC scratch `[0x10, 0x20)`.
+pub proof fn thm_tier3_4zone_arc_scratch_protected(t: Tier3ActivationSpec)
+    requires
+        spec_tier3_activation_safe(spec_bh_p150(), t),
+    ensures
+        spec_ranges_disjoint(t.z1_base as int, t.z4_end as int, 0x10, 0x20),
+        t.z4_end <= 0x18_0000,
+{}
+
+/// Metatheorem 58 (M3 Tier3ActivationSpec): Overlapping or out-of-order 4-Zone boundaries are rejected.
+pub proof fn thm_tier3_rejects_zone_overlap(t: Tier3ActivationSpec)
+    requires
+        t.arena_base > t.z1_base
+            || t.z1_base > t.z1_end
+            || t.z1_end > t.z2_base
+            || t.z2_base > t.z2_end
+            || t.z2_end > t.z3_base
+            || t.z3_base > t.z3_end
+            || t.z3_end > t.z4_base
+            || t.z4_base > t.z4_end
+            || t.z4_end > t.arena_end,
+    ensures
+        !spec_tier3_activation_safe(spec_bh_p150(), t),
+{}
+
+/// Metatheorem 59 (M3 Tier3ActivationSpec): Any unaligned 4-Zone boundary is rejected.
+pub proof fn thm_tier3_rejects_unaligned_zone(t: Tier3ActivationSpec)
+    requires
+        t.l1_align > 0,
+        (t.arena_base % t.l1_align) != 0
+            || (t.arena_end % t.l1_align) != 0
+            || (t.z1_base % t.l1_align) != 0
+            || (t.z1_end % t.l1_align) != 0
+            || (t.z2_base % t.l1_align) != 0
+            || (t.z2_end % t.l1_align) != 0
+            || (t.z3_base % t.l1_align) != 0
+            || (t.z3_end % t.l1_align) != 0
+            || (t.z4_base % t.l1_align) != 0
+            || (t.z4_end % t.l1_align) != 0,
+    ensures
+        !spec_tier3_activation_safe(spec_bh_p150(), t),
+{}
+
+/// Metatheorem 60 (M3 Tier3ActivationSpec): Strict Dual-NoC separation (NoC 1 spill WRITE, NoC 0 load READ).
+pub proof fn thm_tier3_dual_noc_isolation(t: Tier3ActivationSpec)
+    ensures
+        spec_tier3_activation_safe(spec_bh_p150(), t)
+            ==> (t.spill_noc_id == 1 && t.load_noc_id == 0 && t.spill_noc_id != t.load_noc_id),
+        (t.spill_noc_id != 1 || t.load_noc_id != 0)
+            ==> !spec_tier3_activation_safe(spec_bh_p150(), t),
+{}
+
+/// Metatheorem 61 (M3 Tier3ActivationSpec): Design (A) read-landing guard soundness on NoC 0 prefetch.
+/// Rejects `NONE`, `OUTSTANDING_ID`, `WR_ACK`, and mismatched `GLOBAL_LANDED_NOC1`.
+pub proof fn thm_tier3_load_design_a_guard_sound(t: Tier3ActivationSpec)
+    ensures
+        spec_tier3_activation_safe(spec_bh_p150(), t)
+            ==> (t.load_guard_kind == GUARD_GLOBAL_LANDED || t.load_guard_kind == GUARD_GLOBAL_LANDED_NOC0),
+        (t.load_guard_kind == GUARD_NONE
+            || t.load_guard_kind == GUARD_OUTSTANDING_ID
+            || t.load_guard_kind == GUARD_WR_ACK
+            || t.load_guard_kind == GUARD_GLOBAL_LANDED_NOC1)
+            ==> !spec_tier3_activation_safe(spec_bh_p150(), t),
+{}
+
+/// Metatheorem 62 (M3 Tier3ActivationSpec): SYS-1419 >=2 KiB + 64B alignment implies full
+/// bulk 16 KiB tail-safe chunking termination with zero sub-2 KiB tails on Blackhole p150.
+pub proof fn thm_tier3_dram_sys1419_and_bulk_chunks_safe(t: Tier3ActivationSpec)
+    requires
+        spec_tier3_activation_safe(spec_bh_p150(), t),
+    ensures
+        t.dram_bytes >= 2048,
+        (t.dram_bytes % 64) == 0,
+        (t.dram_offset % 64) == 0,
+        spec_dram_all_chunks_safe(t.dram_bytes as int, 16384, 2048, 64),
+{
+    lemma_divisibility_trans(t.dram_bytes as int, t.dram_align as int, 64);
+    lemma_divisibility_trans(t.dram_offset as int, t.dram_align as int, 64);
+    thm_sys1419_tail_chunk_all_safe(t.dram_bytes as int, 16384, 2048, 64);
+}
+
+/// Metatheorem 63 (M3 Tier3ActivationSpec): Undersized (< dram_min_req) or unaligned DRAM spill/load is rejected.
+pub proof fn thm_tier3_rejects_sys1419_or_unaligned_dram(t: Tier3ActivationSpec)
+    requires
+        t.dram_align > 0,
+        t.dram_bytes < t.dram_min_req
+            || t.dram_bytes < 2048
+            || (t.dram_bytes % t.dram_align) != 0
+            || (t.dram_offset % t.dram_align) != 0,
+    ensures
+        !spec_tier3_activation_safe(spec_bh_p150(), t),
+{}
+
+/// Metatheorem 64 (M3 Tier3ActivationSpec): Canonical Blackhole p150 4-Zone layout `[0x30000, 0x16E000)` is valid.
+pub proof fn thm_bh_p150_canonical_tier3_valid()
+    ensures
+        spec_tier3_activation_safe(spec_bh_p150(), spec_bh_p150_canonical_tier3()),
+        spec_tier3_4zone_all_pairs_disjoint(spec_bh_p150_canonical_tier3()),
+{}
+
+/// Metatheorem 65 (M3 Bfp2SparseSpec): Any format outside `{5=BF16, 6=BFP8, 7=BFP4, 15=BFP2}` is rejected.
+pub proof fn thm_bfp2_rejects_invalid_format(s: Bfp2SparseSpec)
+    requires
+        !spec_bfp2_weight_format_valid(s.weight_fmt),
+    ensures
+        !spec_bfp2_sparse_safe(s),
+{}
+
+/// Metatheorem 66 (M3 Bfp2SparseSpec): Native BFP2 (`weight_fmt == 15`) exact `80 B/face`
+/// sizing, 320B 4-tile alignment, and strict byte reduction vs BFP4 (144 B) and BFP8 (272 B).
+pub proof fn thm_bfp2_exact_80b_face_and_compression(s: Bfp2SparseSpec)
+    requires
+        spec_bfp2_sparse_safe(s),
+        s.weight_fmt == PACK_FMT_BFP2,
+    ensures
+        (s.strip_bytes as int) == (s.k_tiles as int) * 80,
+        (s.strip_bytes as int) % 320 == 0,
+        (s.strip_bytes as int) < (s.k_tiles as int) * 144,
+        (s.strip_bytes as int) < (s.k_tiles as int) * 272,
+{
+    let q = (s.k_tiles as int) / 4;
+    assert((s.k_tiles as int) == q * 4) by (nonlinear_arith)
+        requires s.k_tiles >= 4, (s.k_tiles % 4) == 0, q == (s.k_tiles as int) / 4;
+    assert((s.strip_bytes as int) == q * 320) by (nonlinear_arith)
+        requires (s.strip_bytes as int) == (s.k_tiles as int) * 80, (s.k_tiles as int) == q * 4;
+    assert((q * 320) % 320 == 0) by (nonlinear_arith);
+    assert((s.k_tiles as int) * 80 < (s.k_tiles as int) * 144) by (nonlinear_arith)
+        requires s.k_tiles >= 4;
+    assert((s.k_tiles as int) * 80 < (s.k_tiles as int) * 272) by (nonlinear_arith)
+        requires s.k_tiles >= 4;
+}
+
+/// Metatheorem 67 (M3 Bfp2SparseSpec): BFP2 strip byte mismatch (`strip_bytes != k_tiles * 80`) is rejected.
+pub proof fn thm_bfp2_rejects_strip_bytes_mismatch(s: Bfp2SparseSpec)
+    requires
+        s.weight_fmt == PACK_FMT_BFP2,
+        (s.strip_bytes as int) != (s.k_tiles as int) * 80,
+    ensures
+        !spec_bfp2_sparse_safe(s),
+{}
+
+/// Metatheorem 68 (M3 Bfp2SparseSpec): Invalid `k_tiles` (< 4 or not multiple of 4) is rejected.
+pub proof fn thm_bfp2_rejects_invalid_k_tiles(s: Bfp2SparseSpec)
+    requires
+        s.k_tiles < 4 || (s.k_tiles % 4) != 0,
+    ensures
+        !spec_bfp2_sparse_safe(s),
+{}
+
+/// Metatheorem 69 (M3 Bfp2SparseSpec): Block-16 Walsh-Hadamard rotation (`H_16`) dim must be 0 or 16.
+pub proof fn thm_bfp2_hadamard_block_dim_0_or_16(s: Bfp2SparseSpec)
+    ensures
+        spec_bfp2_sparse_safe(s) ==> (s.hadamard_block_dim == 0 || s.hadamard_block_dim == 16),
+        (s.hadamard_block_dim != 0 && s.hadamard_block_dim != 16) ==> !spec_bfp2_sparse_safe(s),
+{}
+
+/// Metatheorem 70 (M3 Bfp2SparseSpec): Physical 16x16 block-sparsity bounds (`1 <= total_blocks`, `active <= total`).
+pub proof fn thm_bfp2_sparse_block_bounds(s: Bfp2SparseSpec)
+    ensures
+        spec_bfp2_sparse_safe(s) ==> (s.total_blocks >= 1 && s.active_blocks <= s.total_blocks),
+        (s.total_blocks == 0 || s.active_blocks > s.total_blocks) ==> !spec_bfp2_sparse_safe(s),
+{}
+
+/// Metatheorem 71 (M3 Sparse Block Indices): Strictly increasing indices imply global pairwise uniqueness & in-bounds.
+pub proof fn thm_sparse_indices_strict_order_and_unique(
+    total_blocks: u64,
+    active_blocks: u64,
+    idxs: Seq<u64>,
+    i: int,
+    j: int,
+)
+    requires
+        spec_sparse_block_indices_safe(total_blocks, active_blocks, idxs),
+        0 <= i < idxs.len(),
+        0 <= j < idxs.len(),
+        i != j,
+    ensures
+        idxs[i] < total_blocks,
+        idxs[j] < total_blocks,
+        idxs[i] != idxs[j],
+        i < j ==> idxs[i] < idxs[j],
+{
+    if i < j {
+        assert(idxs[i] < idxs[j]);
+    } else {
+        assert(idxs[j] < idxs[i]);
+    }
+}
+
+/// Metatheorem 72 (M3 Sparse Block Indices): Duplicate or unsorted indices are always rejected.
+pub proof fn thm_sparse_indices_rejects_dup_or_unsorted(
+    total_blocks: u64,
+    active_blocks: u64,
+    idxs: Seq<u64>,
+    i: int,
+    j: int,
+)
+    requires
+        0 <= i < j < idxs.len(),
+        idxs[i] >= idxs[j],
+    ensures
+        !spec_sparse_block_indices_safe(total_blocks, active_blocks, idxs),
+{}
+
+/// Metatheorem 73 (M3 Sparse Block Indices): Out-of-bounds index or length mismatch is rejected.
+pub proof fn thm_sparse_indices_rejects_oob_or_len_mismatch(
+    total_blocks: u64,
+    active_blocks: u64,
+    idxs: Seq<u64>,
+    i: int,
+)
+    requires
+        (0 <= i < idxs.len() && idxs[i] >= total_blocks)
+            || idxs.len() != active_blocks as int,
+    ensures
+        !spec_sparse_block_indices_safe(total_blocks, active_blocks, idxs),
+{}
+
+/// Inductive Pigeonhole Lower Bound Lemma: Any strictly increasing sequence of u64s satisfies `idxs[i] >= i`.
+pub proof fn lemma_sparse_strict_mono_lower_bound(idxs: Seq<u64>, i: int)
+    requires
+        forall|a: int, b: int| 0 <= a < b < idxs.len() ==> idxs[a] < idxs[b],
+        0 <= i < idxs.len(),
+    ensures
+        (idxs[i] as int) >= i,
+    decreases i,
+{
+    if i > 0 {
+        lemma_sparse_strict_mono_lower_bound(idxs, i - 1);
+        assert(idxs[i - 1] < idxs[i]);
+    }
+}
+
+/// Metatheorem 74 (M3 Sparse Block Indices Pigeonhole Compression Soundness):
+/// Any strictly increasing in-bounds sparse block index list necessarily satisfies `idxs.len() <= total_blocks`
+/// and `idxs[i] >= i` for every position `i`.
+pub proof fn thm_sparse_indices_pigeonhole_bound(
+    total_blocks: u64,
+    active_blocks: u64,
+    idxs: Seq<u64>,
+)
+    requires
+        spec_sparse_block_indices_safe(total_blocks, active_blocks, idxs),
+    ensures
+        idxs.len() <= total_blocks as int,
+        forall|i: int| 0 <= i < idxs.len() ==> (#[trigger] idxs[i] as int) >= i,
+{
+    assert forall|i: int| 0 <= i < idxs.len() implies (#[trigger] idxs[i] as int) >= i by {
+        lemma_sparse_strict_mono_lower_bound(idxs, i);
+    };
+    if idxs.len() > 0 {
+        let last = idxs.len() - 1;
+        lemma_sparse_strict_mono_lower_bound(idxs, last);
+        assert(idxs[last] < total_blocks);
+    }
+}
+
+/// Metatheorem 75 (M3 Physical 16x16 Block Sparsity): Active BFP2 block footprint never exceeds dense footprint.
+pub proof fn thm_bfp2_sparse_footprint_bound(s: Bfp2SparseSpec)
+    requires
+        spec_bfp2_sparse_safe(s),
+    ensures
+        (s.active_blocks as int) * (BH_BFP2_FACE_BYTES as int)
+            <= (s.total_blocks as int) * (BH_BFP2_FACE_BYTES as int),
+{
+    assert((s.active_blocks as int) * 80 <= (s.total_blocks as int) * 80) by (nonlinear_arith)
+        requires s.active_blocks <= s.total_blocks;
+}
+
+/// Metatheorem 76 (M3 End-to-End Composition): Accepted v0.4 schedule guarantees all OverlayOpV2,
+/// Tier3ActivationSpec, and Bfp2SparseSpec universal Blackhole safety invariants simultaneously.
+pub proof fn thm_verify_v4_implies_overlay_tier3_bfp2_safe(
+    ovs_v2: Seq<OverlayOpV2>,
+    tier3: Seq<Tier3ActivationSpec>,
+    bfp2: Seq<Bfp2SparseSpec>,
+    i_ov: int,
+    i_t3: int,
+    i_b2: int,
+)
+    requires
+        spec_overlays_v2_safe(spec_bh_p150(), ovs_v2),
+        spec_tier3_activations_safe(spec_bh_p150(), tier3),
+        spec_bfp2_sparse_specs_safe(bfp2),
+        0 <= i_ov < ovs_v2.len(),
+        0 <= i_t3 < tier3.len(),
+        0 <= i_b2 < bfp2.len(),
+    ensures
+        ovs_v2[i_ov].slot_idx <= 1 && ovs_v2[i_ov].slot_idx != ovs_v2[i_ov].prev_executing_slot,
+        ovs_v2[i_ov].load_bytes <= BH_OVERLAY_SLOT_MAX_BYTES && ovs_v2[i_ov].emits_icache_invalidate,
+        spec_tier3_4zone_all_pairs_disjoint(tier3[i_t3]),
+        tier3[i_t3].spill_noc_id == 1 && tier3[i_t3].load_noc_id == 0,
+        spec_dram_all_chunks_safe(tier3[i_t3].dram_bytes as int, 16384, 2048, 64),
+        spec_bfp2_weight_format_valid(bfp2[i_b2].weight_fmt),
+        bfp2[i_b2].active_blocks <= bfp2[i_b2].total_blocks,
+{
+    assert(spec_overlay_op_v2_safe(spec_bh_p150(), ovs_v2[i_ov]));
+    assert(spec_tier3_activation_safe(spec_bh_p150(), tier3[i_t3]));
+    assert(spec_bfp2_sparse_safe(bfp2[i_b2]));
+    thm_bh_overlay_v2_never_clobbers_active_slot(ovs_v2[i_ov]);
+    thm_tier3_4zone_all_pairs_disjoint(spec_bh_p150(), tier3[i_t3]);
+    thm_tier3_dram_sys1419_and_bulk_chunks_safe(tier3[i_t3]);
+}
 
 fn main() {}
 

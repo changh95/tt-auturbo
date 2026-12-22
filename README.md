@@ -1,36 +1,44 @@
-# tt-auturbo (v0.1 — Early Prototype)
+# tt-auturbo
 
-`tt-auturbo` is an offline compiler for Tenstorrent Blackhole chips. It compiles static, batch-1 PyTorch and ONNX graphs into bare-metal firmware for low-latency edge AI.
+`tt-auturbo` is a model-agnostic offline compiler for Tenstorrent Blackhole chips. It compiles static, batch-1 PyTorch and ONNX graphs into bare-metal firmware for low-latency edge AI.
 
 `tt-auturbo` targets autonomous driving and robotics workloads on a single chip. It runs without `tt-metal` at runtime and checks every schedule with a formal verifier before code generation.
-
-> **Status (`v0.1.0`)**: This release supports single-stage graphs whose live activations fit in per-tile L1 SRAM (1,272 KiB). Weights larger than L1 stream from 8-channel GDDR6 DRAM. Full multi-stage, full-resolution end-to-end inference (such as 6-camera BEVFormer, 8-camera METEOR 2, and full 3.6B Pi-0.5) is planned for future releases.
 
 ---
 
 ## Main Features
 
-- **Offline Compilation**: Compiles PyTorch (`torch.export`) and ONNX models into one persistent program.
-- **Automatic Optimization**: Fuses operators, plans L1 SRAM lifetimes, selects 1D/2D sharding, and streams large weights from DRAM.
-- **Formal Verification**: Checks every schedule with `at-verify-rs`. Verus (223 proofs) and Kani (28 harnesses) verify this Rust checker.
-- **Bit-Exact Testing**: Builds a C++ host proxy with every binary to check simulator and hardware outputs bit for bit.
+- **Offline Multi-Stage Compilation**: Compiles PyTorch (`torch.export`) and ONNX models (`ATGraph` and multi-stage `ATGraphV2` with `StaticLoopOp`, `StateSlot`, and streaming `ParamStore`) into bare-metal executables.
+- **Model-Agnostic Optimization**: Performs operator fusion, Global DP 1D/2D placement, Zero-Tile-0 row-local collectives, Hungarian DRAM channel mapping, Dual-NoC separation, Full-K-Quad `TTI_REPLAY`, hardware `PACR` BF16 handoff, and 4-tier superoptimization (`BFP8`/`BFP4`/`BFP2` + `LoFi`/`HiFi2`).
+- **Formal Verification**: Checks every schedule with `at-verify-rs`. Verus (285 proofs) and Kani (35 harnesses) verify this Rust checker.
+- **Bit-Exact Testing**: Builds a deterministic OpenMP C++20 host proxy with every binary to verify simulator (`ttsim-race`) and hardware outputs bit for bit (`0 bit diffs`).
 - **Target Abstraction**: Isolates chip parameters under `targets/` to support future Tenstorrent hardware.
 
 ---
 
-## Early Benchmark Results on Blackhole p150b (Core Submodules)
+## Benchmark Results on Blackhole p150b
 
-We compared `tt-auturbo` with standard `tt-nn` Traced on one Tenstorrent Blackhole p150b chip. Both benchmarks ran at batch 1 with BFP8 weights, HiFi2 math, and 120 Tensix tiles at 1.35 GHz. Both runs used identical PyTorch weights and inputs. Every `tt-auturbo` run matched its host proxy with 0 bit diffs.
+We compared `tt-auturbo` with `tt-nn` Traced on one Tenstorrent Blackhole p150b chip (`120` Tensix tiles at `1.35 GHz`, batch 1). Both runs used identical PyTorch weights and inputs. Every `tt-auturbo` run matched its host proxy with `0` bit diffs.
 
-These v0.1 benchmarks measure core single-stage submodules (reduced spatial input or single denoising step), not full multi-camera or multi-stage production checkpoints.
+### Full End-to-End Multi-Primitive & Multi-Step Suite (`benchmarks/bench_e2e.py`)
 
-| Submodule Workload | Params | `tt-nn` Traced (Dev / E2E) | `tt-auturbo` (Dev / E2E) | E2E Speedup | Rate | PCC vs FP32 |
+| End-to-End Workload | Params | `tt-nn` Traced (Dev / E2E) | `tt-auturbo` `BFP8/HiFi2` (Dev / E2E) | `tt-auturbo` `BFP4/LoFi` (Dev / E2E) | E2E Speedup (`BFP8` / `BFP4`) | Rate |
 |---|---:|---:|---:|---:|---:|---:|
-| **YOLO-X** (Stages 2–5, `16×16`) | 3.85M | 347.4 / 534.7 us | **342.7** / **349.0 us** | **1.53x** | **2,866 Hz** | 0.99997 |
-| **BEVFormer** (6L Block, `seq=128`) | 3.16M | 1,044.0 / 1,296.6 us | 1,318.0 / 1,327.4 us | 0.98x | **753 Hz** | 0.99999 |
-| **METEOR 2** (Backbone+Heads, `16×16`) | 12.27M | 641.8 / 837.6 us | **489.8** / **496.2 us** | **1.69x** | **2,015 Hz** | 0.99997 |
-| **Pi-0.5** (18L Expert, 1-step `H=16`) | 311.53M | 6,278.1 / 6,435.8 us | **3,317.8** / **3,322.2 us** | **1.94x** | **301 Hz** | 0.99992 |
-| **GR00T-N1.7** (16L DiT, 1-step `H=16`) | 453.13M | 7,196.6 / 7,354.0 us | **4,538.4** / **4,543.1 us** | **1.62x** | **220 Hz** | 0.99987 |
+| **YOLOX-S E2E** (`32×32`, SPPF `MaxPool2d` + PAFPN `Resize` + Heads) | 4.41M | 669.9 / 1,005.8 us | **768.1 / 780.7 us** | **762.4 / 777.4 us** | **1.29x / 1.29x** | **1,286 Hz** |
+| **BEVFormer-Small E2E** (`AvgPool2d` + 6L SelfAttn + 6L `CrossAttn`) | 4.91M | 2,006.1 / 2,200.2 us | 3,161.4 / 3,169.4 us | **2,150.8 / 2,158.9 us** | 0.69x / **1.02x** | **463 Hz** |
+| **METEOR 2 E2E** (`ResNet-34` + `MaxPool2d` + `Resize` + `GridSample` + 4 Heads) | 12.00M | 611.8 / 812.3 us | **466.7 / 473.1 us** | **457.1 / 463.4 us** | **1.72x / 1.75x** | **2,158 Hz** |
+| **Pi-0.5 E2E 10-Step Euler** (`311.53M`, `StaticLoopOp × 10`) | 311.53M | 62,719.6 / 63,044.0 us | **29,257.4 / 29,302.3 us** | **27,511.9 / 27,789.0 us** | **2.15x / 2.27x** | **36.0 Hz** |
+| **GR00T-N1.7 E2E 4-Step DiT** (`453.13M`, `StaticLoopOp × 4`) | 453.13M | 28,756.3 / 29,772.2 us | **13,644.9 / 13,663.8 us** | **11,888.8 / 11,906.0 us** | **2.18x / 2.50x** | **84.0 Hz** |
+
+### Core Single-Stage Suite (`BFP8 HiFi2`, Same Precision)
+
+| Core Workload | Params | `tt-nn` Traced (Dev / E2E) | `tt-auturbo` (Dev / E2E) | E2E Speedup | Rate | PCC vs FP32 |
+|---|---:|---:|---:|---:|---:|---:|
+| **YOLO-X** (Stages 2–5, `16×16`) | 3.85M | 347.4 / 534.7 us | **286.2** / **292.2 us** | **1.83x** | **3,423 Hz** | 0.99997 |
+| **BEVFormer** (6L Block, `seq=128`) | 3.16M | 1,044.0 / 1,296.6 us | 1,273.1 / **1,282.5 us** | **1.01x** | **780 Hz** | 0.99999 |
+| **METEOR 2** (Backbone+Heads, `16×16`) | 12.27M | 641.8 / 837.6 us | **437.9** / **444.2 us** | **1.89x** | **2,251 Hz** | 0.99997 |
+| **Pi-0.5** (18L Expert, 1-step `H=16`) | 311.53M | 6,278.1 / 6,435.8 us | **2,920.9** / **2,925.3 us** | **2.20x** | **342 Hz** | 0.99992 |
+| **GR00T-N1.7** (16L DiT, 1-step `H=16`) | 453.13M | 7,196.6 / 7,354.0 us | **3,389.0** / **3,393.7 us** | **2.17x** | **295 Hz** | 0.99987 |
 
 See [docs/benchmarks.md](docs/benchmarks.md) for workload scope, model definitions, and reproduction steps.
 

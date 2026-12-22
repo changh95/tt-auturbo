@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Head-to-head tt-nn Traced baseline on Blackhole p150b for the canonical benchmark suite.
+"""Head-to-head tt-nn Traced baseline on Blackhole p150b for submodule and E2E suites.
 
 Runs the exact same deterministic PyTorch weights and batch=1 inputs defined in
-``benchmarks/models.py`` using ``ttnn`` (ETH 12x10 dispatch, BFP8 weights, HiFi2,
-FP32 accumulation, ``ttnn.begin_trace_capture`` / ``ttnn.execute_trace``) and
-reports device-only latency, E2E host->device->host latency, and PCC vs PyTorch FP32.
+``benchmarks/models.py`` (``--suite submodules``, default) or
+``benchmarks/e2e_models.py`` (``--suite e2e``) using ``ttnn`` (ETH 12x10 dispatch,
+BFP8 weights, HiFi2, FP32 accumulation, ``ttnn.begin_trace_capture`` /
+``ttnn.execute_trace``) and reports device-only latency, E2E host->device->host
+latency, and PCC vs PyTorch FP32.
 """
 
 from __future__ import annotations
@@ -17,11 +19,15 @@ import math
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 import torch.nn as nn
-import ttnn
+
+try:
+    import ttnn
+except ModuleNotFoundError:  # pragma: no cover - requires tt-metal environment (tt-env.sh)
+    ttnn = None  # type: ignore[assignment]
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -176,6 +182,150 @@ def _run_conv_layer(x_nhwc_flat: Any, lyr: Dict[str, Any], device: Any, ccfg: An
     if act == "relu":
         return ttnn.relu(y)
     return y
+
+
+def _run_max_pool2d(
+    x_nhwc_flat: Any,
+    h_in: int,
+    w_in: int,
+    c_in: int,
+    kernel_size: Tuple[int, int],
+    stride: Tuple[int, int],
+    padding: Tuple[int, int],
+    h_out: int,
+    w_out: int,
+) -> Any:
+    """Execute native ``ttnn.max_pool2d`` on flat [1, 1, H*W, C] TILE_LAYOUT tensor."""
+    x_rm = ttnn.to_layout(x_nhwc_flat, ttnn.ROW_MAJOR_LAYOUT)
+    y = ttnn.max_pool2d(
+        input_tensor=x_rm,
+        batch_size=1,
+        input_h=h_in,
+        input_w=w_in,
+        channels=c_in,
+        kernel_size=[kernel_size[0], kernel_size[1]],
+        stride=[stride[0], stride[1]],
+        padding=[padding[0], padding[1]],
+        dilation=[1, 1],
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        output_layout=ttnn.TILE_LAYOUT,
+    )
+    if tuple(y.shape) != (1, 1, h_out * w_out, c_in):
+        y = ttnn.reshape(y, (1, 1, h_out * w_out, c_in))
+    return y
+
+
+def _run_avg_pool2d(
+    x_nhwc_flat: Any,
+    h_in: int,
+    w_in: int,
+    c_in: int,
+    kernel_size: Tuple[int, int],
+    stride: Tuple[int, int],
+    padding: Tuple[int, int],
+    h_out: int,
+    w_out: int,
+    ccfg: Any,
+) -> Any:
+    """Execute native ``ttnn.avg_pool2d`` on flat [1, 1, H*W, C] TILE_LAYOUT tensor."""
+    x_rm = ttnn.to_layout(x_nhwc_flat, ttnn.ROW_MAJOR_LAYOUT)
+    y = ttnn.avg_pool2d(
+        input_tensor=x_rm,
+        batch_size=1,
+        input_h=h_in,
+        input_w=w_in,
+        channels=c_in,
+        kernel_size=[kernel_size[0], kernel_size[1]],
+        stride=[stride[0], stride[1]],
+        padding=[padding[0], padding[1]],
+        count_include_pad=True,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        compute_kernel_config=ccfg,
+        output_layout=ttnn.TILE_LAYOUT,
+    )
+    if tuple(y.shape) != (1, 1, h_out * w_out, c_in):
+        y = ttnn.reshape(y, (1, 1, h_out * w_out, c_in))
+    return y
+
+
+def _run_upsample(
+    x_nhwc_flat: Any,
+    h_in: int,
+    w_in: int,
+    c_in: int,
+    scale_h: int,
+    scale_w: int,
+    mode: str,
+    upsample_ccfg: Any,
+) -> Any:
+    """Execute native ``ttnn.upsample`` (nearest or bilinear) on flat [1, 1, H*W, C]."""
+    x_rm = ttnn.to_layout(x_nhwc_flat, ttnn.ROW_MAJOR_LAYOUT)
+    x_4d = ttnn.reshape(x_rm, (1, h_in, w_in, c_in))
+    if mode == "bilinear":
+        y_4d = ttnn.upsample(
+            x_4d,
+            scale_factor=(scale_h, scale_w),
+            mode="bilinear",
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            compute_kernel_config=upsample_ccfg,
+        )
+    else:
+        y_4d = ttnn.upsample(
+            x_4d,
+            scale_factor=(scale_h, scale_w),
+            mode="nearest",
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+    h_out = h_in * scale_h
+    w_out = w_in * scale_w
+    y_flat = ttnn.reshape(y_4d, (1, 1, h_out * w_out, c_in))
+    return ttnn.to_layout(y_flat, ttnn.TILE_LAYOUT)
+
+
+def _run_grid_sample(
+    x_nhwc_flat: Any,
+    grid_nhwc_flat: Any,
+    h_in: int,
+    w_in: int,
+    c_in: int,
+    h_out: int,
+    w_out: int,
+    mode: str = "bilinear",
+    padding_mode: str = "zeros",
+    align_corners: bool = False,
+) -> Any:
+    """Execute native ``ttnn.grid_sample`` on flat [1, 1, H*W, C] feature & [1, 1, Ho*Wo, 2] grid."""
+    grid_eff = grid_nhwc_flat
+    if padding_mode == "border":
+        # ttnn.grid_sample implements padding_mode='zeros'; clamping normalized coords
+        # to edge pixel centers reproduces PyTorch padding_mode='border' identically.
+        if align_corners:
+            grid_eff = ttnn.clamp(grid_eff, -1.0, 1.0)
+        elif h_in == w_in:
+            lim = float(w_in - 1) / float(w_in)
+            grid_eff = ttnn.clamp(grid_eff, -lim, lim)
+        else:
+            gx = ttnn.slice(grid_eff, [0, 0, 0, 0], [1, 1, h_out * w_out, 1])
+            gy = ttnn.slice(grid_eff, [0, 0, 0, 1], [1, 1, h_out * w_out, 2])
+            lim_x = float(w_in - 1) / float(w_in)
+            lim_y = float(h_in - 1) / float(h_in)
+            grid_eff = ttnn.concat(
+                [ttnn.clamp(gx, -lim_x, lim_x), ttnn.clamp(gy, -lim_y, lim_y)],
+                dim=-1,
+            )
+
+    x_4d = ttnn.reshape(ttnn.to_layout(x_nhwc_flat, ttnn.ROW_MAJOR_LAYOUT), (1, h_in, w_in, c_in))
+    g_rm = ttnn.to_layout(grid_eff, ttnn.ROW_MAJOR_LAYOUT)
+    g_4d = ttnn.typecast(ttnn.reshape(g_rm, (1, h_out, w_out, 2)), ttnn.float32)
+    y_4d = ttnn.grid_sample(
+        x_4d,
+        g_4d,
+        mode=mode,
+        padding_mode="zeros",
+        align_corners=align_corners,
+    )
+    y_flat = ttnn.reshape(y_4d, (1, 1, h_out * w_out, c_in))
+    return ttnn.to_layout(y_flat, ttnn.TILE_LAYOUT)
 
 
 def _bench_traced(
@@ -451,6 +601,308 @@ def _build_vla_ttnn(model: Any, seq: int, device: Any, ccfg: Any) -> Callable[[A
     return forward
 
 
+# =============================================================================
+# E2E tt-nn Traced Builders (--suite e2e, apples-to-apples BFP8 HiFi2)
+# =============================================================================
+
+
+def _build_yolox_e2e_ttnn(
+    model: Any,
+    device: Any,
+    ccfg: Any,
+    upsample_ccfg: Any,
+) -> Tuple[Callable[[Any], Any], Callable[[np.ndarray], np.ndarray]]:
+    """Build tt-nn Traced YOLOX-S E2E (32x32 Stem + MaxPool2d SPPF + PAFPN Resize + Decoupled Heads)."""
+    def p_cb(mod: Any, h: int, w: int) -> Dict[str, Any]:
+        wf, bf = _fold_conv_bn_fp32(mod.conv, mod.bn)
+        return _prep_conv2d_layer(wf, bf, h, w, mod.conv.stride[0], mod.conv.padding[0], device, ccfg)
+
+    def p_csp(mod: Any, h: int, w: int) -> Dict[str, Any]:
+        return {
+            "cv1": p_cb(mod.cv1, h, w),
+            "cv2": p_cb(mod.cv2, h, w),
+            "bt1": p_cb(mod.bt1, h, w),
+            "bt2": p_cb(mod.bt2, h, w),
+            "cv3": p_cb(mod.cv3, h, w),
+        }
+
+    stem_c = p_cb(model.stem_conv, 32, 32)
+    d2 = p_cb(model.down2, 16, 16)
+    c3 = p_csp(model.csp3, 8, 8)
+    d3 = p_cb(model.down3, 8, 8)
+    c4 = p_csp(model.csp4, 4, 4)
+    d4 = p_cb(model.down4, 4, 4)
+    c5 = p_csp(model.csp5, 4, 4)
+
+    sppf1 = p_cb(model.sppf_cv1, 4, 4)
+    sppf2 = p_cb(model.sppf_cv2, 4, 4)
+
+    fpn5 = p_cb(model.fpn_lat5, 4, 4)
+    pan3_l = p_csp(model.pan_p3, 8, 8)
+    bu_d = p_cb(model.bu_down, 8, 8)
+    pan4_l = p_csp(model.pan_p4, 4, 4)
+
+    hs = p_cb(model.head_stem, 4, 4)
+    cls_c = p_cb(model.cls_conv, 4, 4)
+    reg_c = p_cb(model.reg_conv, 4, 4)
+    cls_o = _prep_conv2d_layer(
+        model.cls_out.weight.detach().cpu().numpy(),
+        model.cls_out.bias.detach().cpu().numpy(),
+        4, 4, 1, 0, device, ccfg,
+    )
+    reg_o = _prep_conv2d_layer(
+        model.reg_out.weight.detach().cpu().numpy(),
+        model.reg_out.bias.detach().cpu().numpy(),
+        4, 4, 1, 0, device, ccfg,
+    )
+    obj_o = _prep_conv2d_layer(
+        model.obj_out.weight.detach().cpu().numpy(),
+        model.obj_out.bias.detach().cpu().numpy(),
+        4, 4, 1, 0, device, ccfg,
+    )
+
+    def run_csp(x: Any, c: Dict[str, Any]) -> Any:
+        a = _run_conv_layer(x, c["cv1"], device, ccfg, "silu")
+        a = ttnn.add(a, _run_conv_layer(_run_conv_layer(a, c["bt1"], device, ccfg, "silu"), c["bt2"], device, ccfg, "silu"))
+        b = _run_conv_layer(x, c["cv2"], device, ccfg, "silu")
+        return _run_conv_layer(ttnn.concat([a, b], dim=-1), c["cv3"], device, ccfg, "silu")
+
+    def forward(x: Any) -> Any:
+        s = _run_max_pool2d(
+            _run_conv_layer(x, stem_c, device, ccfg, "silu"),
+            32, 32, 64, (2, 2), (2, 2), (0, 0), 16, 16,
+        )
+        p3 = run_csp(_run_conv_layer(s, d2, device, ccfg, "silu"), c3)
+        p4 = run_csp(_run_conv_layer(p3, d3, device, ccfg, "silu"), c4)
+        c5_f = run_csp(_run_conv_layer(p4, d4, device, ccfg, "silu"), c5)
+
+        y0 = _run_conv_layer(c5_f, sppf1, device, ccfg, "silu")
+        y1 = _run_max_pool2d(y0, 4, 4, 256, (5, 5), (1, 1), (2, 2), 4, 4)
+        y2 = _run_max_pool2d(y1, 4, 4, 256, (5, 5), (1, 1), (2, 2), 4, 4)
+        y3 = _run_max_pool2d(y2, 4, 4, 256, (5, 5), (1, 1), (2, 2), 4, 4)
+        sppf = _run_conv_layer(ttnn.concat([y0, y1, y2, y3], dim=-1), sppf2, device, ccfg, "silu")
+
+        lat5 = _run_conv_layer(sppf, fpn5, device, ccfg, "silu")
+        up5 = _run_upsample(lat5, 4, 4, 128, 2, 2, "nearest", upsample_ccfg)
+        pan3 = run_csp(ttnn.concat([up5, p3], dim=-1), pan3_l)
+        bu = _run_conv_layer(pan3, bu_d, device, ccfg, "silu")
+        pan4 = run_csp(ttnn.concat([bu, lat5], dim=-1), pan4_l)
+
+        h_s = _run_conv_layer(pan4, hs, device, ccfg, "silu")
+        cls_f = _run_conv_layer(h_s, cls_c, device, ccfg, "silu")
+        reg_f = _run_conv_layer(h_s, reg_c, device, ccfg, "silu")
+        return ttnn.concat(
+            [
+                _run_conv_layer(cls_f, cls_o, device, ccfg, "none"),
+                _run_conv_layer(reg_f, reg_o, device, ccfg, "none"),
+                _run_conv_layer(reg_f, obj_o, device, ccfg, "none"),
+            ],
+            dim=-1,
+        )
+
+    return forward, lambda arr: arr.reshape(1, 4, 4, 96).transpose(0, 3, 1, 2)
+
+
+def _build_meteor2_e2e_ttnn(
+    model: Any,
+    device: Any,
+    ccfg: Any,
+    upsample_ccfg: Any,
+) -> Tuple[Callable[[Any], Any], Callable[[np.ndarray], np.ndarray]]:
+    """Build tt-nn Traced METEOR 2 E2E (MaxPool2d + Bilinear Resize + GridSample BEV Lift + 4 Heads)."""
+    def p_cb(mod: Any, h: int, w: int) -> Dict[str, Any]:
+        wf, bf = _fold_conv_bn_fp32(mod.conv, mod.bn)
+        return _prep_conv2d_layer(wf, bf, h, w, mod.conv.stride[0], mod.conv.padding[0], device, ccfg)
+
+    def p_rb(blk: Any, h: int, w: int) -> Dict[str, Any]:
+        s = blk.conv1.conv.stride[0]
+        ho, wo = (h + 2 - 3) // s + 1, (w + 2 - 3) // s + 1
+        w2, b2 = _fold_conv_bn_fp32(blk.conv2, blk.bn2)
+        d = {"c1": p_cb(blk.conv1, h, w), "c2": _prep_conv2d_layer(w2, b2, ho, wo, 1, 1, device, ccfg), "down": None}
+        if blk.down is not None:
+            wd, bd = _fold_conv_bn_fp32(blk.down[0], blk.down[1])
+            d["down"] = _prep_conv2d_layer(wd, bd, h, w, blk.down[0].stride[0], 0, device, ccfg)
+        return d
+
+    l20 = p_rb(model.layer2_0, 8, 8)
+    l30 = p_rb(model.layer3_0, 8, 8)
+    l31 = p_rb(model.layer3_1, 4, 4)
+    l40 = p_rb(model.layer4_0, 4, 4)
+    l41 = p_rb(model.layer4_1, 4, 4)
+
+    fl4 = p_cb(model.fpn_lat4, 4, 4)
+    fl2 = p_cb(model.fpn_lat2, 8, 8)
+    ff = p_cb(model.fpn_fuse, 8, 8)
+
+    grid_proj = _prep_conv2d_layer(
+        model.bev_grid_proj.weight.detach().cpu().numpy(), None, 8, 8, 1, 0, device, ccfg
+    )
+    bd1 = p_cb(model.bev_dec1, 4, 4)
+    bd2 = p_cb(model.bev_dec2, 4, 4)
+    bd3 = p_cb(model.bev_dec3, 4, 4)
+    hl = _prep_conv2d_layer(model.head_lane.weight.detach().cpu().numpy(), None, 4, 4, 1, 0, device, ccfg)
+    hd = _prep_conv2d_layer(model.head_depth.weight.detach().cpu().numpy(), None, 4, 4, 1, 0, device, ccfg)
+    hb = _prep_conv2d_layer(model.head_det3d.weight.detach().cpu().numpy(), None, 4, 4, 1, 0, device, ccfg)
+    he = _prep_conv2d_layer(model.head_e2e.weight.detach().cpu().numpy(), None, 4, 4, 1, 0, device, ccfg)
+
+    def run_rb(x: Any, rb: Dict[str, Any]) -> Any:
+        skip = _run_conv_layer(x, rb["down"], device, ccfg, "none") if rb["down"] is not None else x
+        h = _run_conv_layer(_run_conv_layer(x, rb["c1"], device, ccfg, "relu"), rb["c2"], device, ccfg, "none")
+        return ttnn.relu(ttnn.add(h, skip))
+
+    def forward(x: Any) -> Any:
+        c2 = run_rb(_run_max_pool2d(x, 16, 16, 64, (2, 2), (2, 2), (0, 0), 8, 8), l20)
+        c3 = run_rb(run_rb(c2, l30), l31)
+        c4 = run_rb(run_rb(c3, l40), l41)
+
+        p4 = _run_conv_layer(c4, fl4, device, ccfg, "relu")
+        p4_up = _run_upsample(p4, 4, 4, 160, 2, 2, "bilinear", upsample_ccfg)
+        fpn = _run_conv_layer(ttnn.add(p4_up, _run_conv_layer(c2, fl2, device, ccfg, "relu")), ff, device, ccfg, "relu")
+
+        bev_grid = ttnn.clamp(_run_conv_layer(fpn, grid_proj, device, ccfg, "none"), -0.95, 0.95)
+        bev_lifted = _run_grid_sample(
+            fpn,
+            bev_grid,
+            8, 8, 160, 8, 8,
+            mode="bilinear",
+            padding_mode="border",
+            align_corners=False,
+        )
+        bev_p = _run_max_pool2d(bev_lifted, 8, 8, 160, (2, 2), (2, 2), (0, 0), 4, 4)
+        b = _run_conv_layer(
+            _run_conv_layer(_run_conv_layer(bev_p, bd1, device, ccfg, "relu"), bd2, device, ccfg, "relu"),
+            bd3, device, ccfg, "relu",
+        )
+        return ttnn.concat(
+            [
+                _run_conv_layer(b, hl, device, ccfg, "none"),
+                _run_conv_layer(b, hd, device, ccfg, "none"),
+                _run_conv_layer(b, hb, device, ccfg, "none"),
+                _run_conv_layer(b, he, device, ccfg, "none"),
+            ],
+            dim=-1,
+        )
+
+    return forward, lambda arr: arr.reshape(1, 4, 4, 128).transpose(0, 3, 1, 2)
+
+
+def _build_bevformer_e2e_ttnn(model: Any, device: Any, ccfg: Any) -> Callable[[Any], Any]:
+    """Build tt-nn Traced BEVFormer-Small E2E (Conv Stem + AvgPool2d + 6L Self & CrossAttn)."""
+    def p_cb(mod: Any, h: int, w: int) -> Dict[str, Any]:
+        wf, bf = _fold_conv_bn_fp32(mod.conv, mod.bn)
+        return _prep_conv2d_layer(wf, bf, h, w, mod.conv.stride[0], mod.conv.padding[0], device, ccfg)
+
+    stem_c = p_cb(model.stem_conv, 16, 16)
+    bev_p = p_cb(model.bev_proj, 8, 16)
+    kv_d = p_cb(model.kv_down, 16, 16)
+
+    sq = 128
+    skv = 64
+    blk0 = model.layers[0]
+    hq = blk0.num_heads
+    dh = blk0.head_dim
+    dim = hq * dh
+    scale = 1.0 / math.sqrt(float(dh))
+
+    layers = []
+    for lyr in model.layers:
+        layers.append({
+            "n1w": _to_tt_vec(lyr.norm1.weight.detach().cpu().numpy(), device),
+            "n1b": _to_tt_vec(lyr.norm1.bias.detach().cpu().numpy(), device),
+            "wq": _to_tt_weight(lyr.wq.weight.detach().cpu().numpy(), device, ttnn.bfloat8_b),
+            "wk": _to_tt_weight(lyr.wk.weight.detach().cpu().numpy(), device, ttnn.bfloat8_b),
+            "wv": _to_tt_weight(lyr.wv.weight.detach().cpu().numpy(), device, ttnn.bfloat8_b),
+            "wo": _to_tt_weight(lyr.wo.weight.detach().cpu().numpy(), device, ttnn.bfloat8_b),
+            "ncqw": _to_tt_vec(lyr.norm_cq.weight.detach().cpu().numpy(), device),
+            "ncqb": _to_tt_vec(lyr.norm_cq.bias.detach().cpu().numpy(), device),
+            "nckvw": _to_tt_vec(lyr.norm_ckv.weight.detach().cpu().numpy(), device),
+            "nckvb": _to_tt_vec(lyr.norm_ckv.bias.detach().cpu().numpy(), device),
+            "wqc": _to_tt_weight(lyr.wq_c.weight.detach().cpu().numpy(), device, ttnn.bfloat8_b),
+            "wkc": _to_tt_weight(lyr.wk_c.weight.detach().cpu().numpy(), device, ttnn.bfloat8_b),
+            "wvc": _to_tt_weight(lyr.wv_c.weight.detach().cpu().numpy(), device, ttnn.bfloat8_b),
+            "woc": _to_tt_weight(lyr.wo_c.weight.detach().cpu().numpy(), device, ttnn.bfloat8_b),
+            "n2w": _to_tt_vec(lyr.norm2.weight.detach().cpu().numpy(), device),
+            "n2b": _to_tt_vec(lyr.norm2.bias.detach().cpu().numpy(), device),
+            "fc1": _to_tt_weight(lyr.fc1.weight.detach().cpu().numpy(), device, ttnn.bfloat8_b),
+            "fc2": _to_tt_weight(lyr.fc2.weight.detach().cpu().numpy(), device, ttnn.bfloat8_b),
+        })
+
+    fnw = _to_tt_vec(model.final_norm.weight.detach().cpu().numpy(), device)
+    fnb = _to_tt_vec(model.final_norm.bias.detach().cpu().numpy(), device)
+    w_cls = _to_tt_weight(model.cls_head.weight.detach().cpu().numpy(), device, ttnn.bfloat16)
+    w_reg = _to_tt_weight(model.reg_head.weight.detach().cpu().numpy(), device, ttnn.bfloat16)
+
+    def forward(x: Any) -> Any:
+        stem = _run_conv_layer(x, stem_c, device, ccfg, "relu")
+        bev_pooled = _run_avg_pool2d(stem, 16, 16, 64, (2, 1), (2, 1), (0, 0), 8, 16, ccfg)
+        bev_q = ttnn.reshape(_run_conv_layer(bev_pooled, bev_p, device, ccfg, "relu"), (1, sq, dim))
+        img_kv = ttnn.reshape(_run_conv_layer(stem, kv_d, device, ccfg, "relu"), (1, skv, dim))
+
+        h = bev_q
+        for b in layers:
+            # 1. Temporal Self-Attention (seq=128)
+            n1 = ttnn.layer_norm(h, weight=b["n1w"], bias=b["n1b"], epsilon=1e-5, compute_kernel_config=ccfg)
+            q = ttnn.transpose(ttnn.reshape(ttnn.linear(n1, b["wq"], compute_kernel_config=ccfg), (1, sq, hq, dh)), 1, 2)
+            k = ttnn.transpose(ttnn.reshape(ttnn.linear(n1, b["wk"], compute_kernel_config=ccfg), (1, sq, hq, dh)), 1, 2)
+            v = ttnn.transpose(ttnn.reshape(ttnn.linear(n1, b["wv"], compute_kernel_config=ccfg), (1, sq, hq, dh)), 1, 2)
+            sa = ttnn.transformer.scaled_dot_product_attention(q, k, v, is_causal=False, scale=scale, compute_kernel_config=ccfg)
+            sa = ttnn.reshape(ttnn.transpose(sa, 1, 2), (1, sq, dim))
+            h = ttnn.add(h, ttnn.linear(sa, b["wo"], compute_kernel_config=ccfg))
+
+            # 2. Spatial Cross-Attention (seq_q=128, seq_kv=64)
+            nq = ttnn.layer_norm(h, weight=b["ncqw"], bias=b["ncqb"], epsilon=1e-5, compute_kernel_config=ccfg)
+            nkv = ttnn.layer_norm(img_kv, weight=b["nckvw"], bias=b["nckvb"], epsilon=1e-5, compute_kernel_config=ccfg)
+            qc = ttnn.transpose(ttnn.reshape(ttnn.linear(nq, b["wqc"], compute_kernel_config=ccfg), (1, sq, hq, dh)), 1, 2)
+            kc = ttnn.transpose(ttnn.reshape(ttnn.linear(nkv, b["wkc"], compute_kernel_config=ccfg), (1, skv, hq, dh)), 1, 2)
+            vc = ttnn.transpose(ttnn.reshape(ttnn.linear(nkv, b["wvc"], compute_kernel_config=ccfg), (1, skv, hq, dh)), 1, 2)
+            scores = ttnn.mul(ttnn.matmul(qc, ttnn.transpose(kc, 2, 3), compute_kernel_config=ccfg), scale)
+            probs = ttnn.softmax(scores, dim=-1, compute_kernel_config=ccfg)
+            ca = ttnn.reshape(ttnn.transpose(ttnn.matmul(probs, vc, compute_kernel_config=ccfg), 1, 2), (1, sq, dim))
+            h = ttnn.add(h, ttnn.linear(ca, b["woc"], compute_kernel_config=ccfg))
+
+            # 3. FFN
+            n2 = ttnn.layer_norm(h, weight=b["n2w"], bias=b["n2b"], epsilon=1e-5, compute_kernel_config=ccfg)
+            h = ttnn.add(h, ttnn.linear(ttnn.relu(ttnn.linear(n2, b["fc1"], compute_kernel_config=ccfg)), b["fc2"], compute_kernel_config=ccfg))
+
+        n = ttnn.layer_norm(h, weight=fnw, bias=fnb, epsilon=1e-5, compute_kernel_config=ccfg)
+        return ttnn.concat(
+            [ttnn.linear(n, w_cls, compute_kernel_config=ccfg), ttnn.linear(n, w_reg, compute_kernel_config=ccfg)],
+            dim=-1,
+        )
+
+    return forward
+
+
+def _build_vla_euler_multistep_ttnn(
+    step_model: Any,
+    cond_table: np.ndarray,
+    seq: int,
+    device: Any,
+    ccfg: Any,
+) -> Callable[[Any], Any]:
+    """Build a resident multi-step Euler ODE loop on tt-nn Traced sharing expert weights across steps."""
+    expert_fn = _build_vla_ttnn(step_model.expert, seq=seq, device=device, ccfg=ccfg)
+    dt = float(step_model.dt)
+    cond_devs = [
+        ttnn.from_torch(
+            torch.from_numpy(np.ascontiguousarray(cond_table[s], dtype=np.float32)),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+        )
+        for s in range(int(cond_table.shape[0]))
+    ]
+
+    def forward(x: Any) -> Any:
+        h = x
+        for cond_dev in cond_devs:
+            vel = expert_fn(ttnn.add(h, cond_dev))
+            h = ttnn.add(h, ttnn.mul(vel, dt))
+        return h
+
+    return forward
+
+
 def run_ttnn_model(name: str, device: Any, ccfg: Any, iters_override: int | None = None) -> Dict[str, Any]:
     """Run one canonical benchmark model on Blackhole p150b via tt-nn Traced."""
     bspec = BENCHMARKS[name]
@@ -493,19 +945,134 @@ def run_ttnn_model(name: str, device: Any, ccfg: Any, iters_override: int | None
     }
 
 
-def main() -> int:
-    """CLI entry point for running tt-nn Traced baselines on Blackhole p150b."""
+def run_ttnn_e2e_model(
+    name: str,
+    device: Any,
+    ccfg: Any,
+    upsample_ccfg: Any,
+    iters_override: int | None = None,
+) -> Dict[str, Any]:
+    """Run one full E2E benchmark workload from ``benchmarks.e2e_models`` via tt-nn Traced."""
+    from benchmarks import e2e_models
+
+    bspec = e2e_models.E2E_BENCHMARKS[name]
+    iters = iters_override if iters_override is not None else bspec.default_iters
+
+    out_transform: Optional[Callable[[np.ndarray], np.ndarray]] = None
+    if name in ("pi05_e2e_10step", "groot_n17_e2e_4step"):
+        mod_factory = (
+            e2e_models.build_pi05_e2e_10step_module
+            if name == "pi05_e2e_10step"
+            else e2e_models.build_groot_n17_e2e_4step_module
+        )
+        step_model, x_init, cond_table = mod_factory()
+        n_params = count_params(step_model)
+        with torch.no_grad():
+            g_cur = x_init.clone()
+            for s in range(int(cond_table.shape[0])):
+                g_cur = step_model(g_cur, torch.from_numpy(cond_table[s]))
+            golden = g_cur.detach().cpu().numpy().astype(np.float32)
+
+        fn = _build_vla_euler_multistep_ttnn(
+            step_model, cond_table=cond_table, seq=int(x_init.shape[1]), device=device, ccfg=ccfg
+        )
+        x_in = x_init.contiguous()
+        del step_model
+        gc.collect()
+    else:
+        model, x = bspec.factory()
+        n_params = count_params(model)
+        with torch.no_grad():
+            golden = model(x).detach().cpu().numpy().astype(np.float32)
+
+        if name == "yolox_e2e":
+            fn, out_transform = _build_yolox_e2e_ttnn(model, device, ccfg, upsample_ccfg)
+            _, c_in, h_in, w_in = x.shape
+            x_in = x.permute(0, 2, 3, 1).reshape(1, 1, h_in * w_in, c_in).contiguous()
+        elif name == "meteor2_e2e":
+            fn, out_transform = _build_meteor2_e2e_ttnn(model, device, ccfg, upsample_ccfg)
+            _, c_in, h_in, w_in = x.shape
+            x_in = x.permute(0, 2, 3, 1).reshape(1, 1, h_in * w_in, c_in).contiguous()
+        elif name == "bevformer_e2e":
+            fn = _build_bevformer_e2e_ttnn(model, device, ccfg)
+            _, c_in, h_in, w_in = x.shape
+            x_in = x.permute(0, 2, 3, 1).reshape(1, 1, h_in * w_in, c_in).contiguous()
+        else:
+            raise ValueError(f"Unsupported E2E tt-nn benchmark {name!r}")
+
+        del model
+        gc.collect()
+
+    dev_us, e2e_us, pcc = _bench_traced(device, fn, x_in, golden, iters=iters, out_transform=out_transform)
+    print(
+        f"[tt-nn Traced E2E] {bspec.display_name:34s} ({n_params / 1e6:6.2f}M, {bspec.trip_count:2d}x) | "
+        f"dev={dev_us:9.2f} us | e2e={e2e_us:9.2f} us ({1e6 / e2e_us:7.1f} Hz) | PCC={pcc:.6f}"
+    )
+    return {
+        "name": name,
+        "suite": "e2e",
+        "display_name": bspec.display_name,
+        "trip_count": int(bspec.trip_count),
+        "params": n_params,
+        "ttnn_dev_us": round(dev_us, 2),
+        "ttnn_e2e_us": round(e2e_us, 2),
+        "ttnn_hz": round(1e6 / e2e_us, 1),
+        "ttnn_pcc": round(pcc, 6),
+    }
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser for ``benchmarks/bench_ttnn.py``."""
     parser = argparse.ArgumentParser(description="Head-to-head tt-nn Traced baseline on Blackhole p150b")
-    parser.add_argument("--models", nargs="+", default=BENCHMARK_ORDER, choices=BENCHMARK_ORDER)
+    parser.add_argument(
+        "--suite",
+        choices=["submodules", "e2e"],
+        default="submodules",
+        help="Benchmark suite to run (default: submodules)",
+    )
+    parser.add_argument(
+        "--models",
+        nargs="+",
+        default=None,
+        help="Subset of model names in the selected suite (defaults to all models in suite)",
+    )
     parser.add_argument("--iters", type=int, default=None)
     parser.add_argument("--json-out", type=Path, default=None)
-    args = parser.parse_args()
+    return parser
 
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """CLI entry point for running tt-nn Traced baselines on Blackhole p150b."""
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    if args.suite == "e2e":
+        from benchmarks.e2e_models import E2E_BENCHMARKS, E2E_ORDER
+
+        valid_models = list(E2E_ORDER)
+        selected_models = list(E2E_ORDER) if args.models is None else list(args.models)
+        unknown = [m for m in selected_models if m not in E2E_BENCHMARKS]
+    else:
+        valid_models = list(BENCHMARK_ORDER)
+        selected_models = list(BENCHMARK_ORDER) if args.models is None else list(args.models)
+        unknown = [m for m in selected_models if m not in BENCHMARKS]
+
+    if unknown:
+        parser.error(f"Unknown model(s) for --suite {args.suite}: {unknown}; valid: {valid_models}")
+
+    if ttnn is None:
+        raise RuntimeError(
+            "ttnn is not installed in this Python environment. "
+            "Activate tt-metal via 'source /home/ubuntu/experiments/tt-models/bin/tt-env.sh'."
+        )
+
+    trace_bytes = (128 if args.suite == "e2e" else 64) * 1024 * 1024
+    l1_small_bytes = 131072 if args.suite == "e2e" else 65536
     device = ttnn.open_device(
         device_id=0,
         dispatch_core_config=ttnn.DispatchCoreConfig(ttnn.DispatchCoreType.ETH),
-        l1_small_size=65536,
-        trace_region_size=64 * 1024 * 1024,
+        l1_small_size=l1_small_bytes,
+        trace_region_size=trace_bytes,
     )
     try:
         ccfg = ttnn.init_device_compute_kernel_config(
@@ -515,12 +1082,21 @@ def main() -> int:
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
         )
+        upsample_ccfg = ttnn.init_device_compute_kernel_config(
+            device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi2,
+            math_approx_mode=False,
+            fp32_dest_acc_en=False,
+        )
         grid = device.compute_with_storage_grid_size()
-        print(f"[tt-nn] Blackhole p150b ETH {grid.x}x{grid.y} = {grid.x * grid.y} cores, BFP8 HiFi2")
+        print(f"[tt-nn] Blackhole p150b ETH {grid.x}x{grid.y} = {grid.x * grid.y} cores, BFP8 HiFi2 (suite={args.suite})")
 
-        results = []
-        for m in args.models:
-            results.append(run_ttnn_model(m, device, ccfg, iters_override=args.iters))
+        results: List[Dict[str, Any]] = []
+        for m in selected_models:
+            if args.suite == "e2e":
+                results.append(run_ttnn_e2e_model(m, device, ccfg, upsample_ccfg, iters_override=args.iters))
+            else:
+                results.append(run_ttnn_model(m, device, ccfg, iters_override=args.iters))
             gc.collect()
     finally:
         ttnn.close_device(device)

@@ -39,6 +39,11 @@ pub const PACK_FMT_FP32: u8 = 0;
 pub const PACK_FMT_BF16: u8 = 5;
 pub const PACK_FMT_BFP8: u8 = 6;
 pub const PACK_FMT_BFP4: u8 = 7;
+pub const PACK_FMT_BFP2: u8 = 15;
+
+pub const BH_OVERLAY_SLOT_MAX_BYTES: u64 = 49_152;
+pub const BH_BFP2_FACE_BYTES: u64 = 80;
+pub const BH_HADAMARD_BLOCK_DIM: u64 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TargetSpecCore {
@@ -316,6 +321,54 @@ pub struct SpatialHaloSpec {
     pub halo_bottom: u64,
     pub row_bytes: u64,
     pub l1_budget: u64,
+}
+
+/// Blackhole v0.4 (M3) 48 KiB double-buffered ping-pong runtime code overlay descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverlayOpV2 {
+    pub slot_idx: u8,
+    pub prev_executing_slot: u8,
+    pub slot0_addr: u64,
+    pub slot1_addr: u64,
+    pub slot_bytes: u64,
+    pub load_bytes: u64,
+    pub emits_icache_invalidate: bool,
+    pub l1_end: u64,
+}
+
+/// Blackhole v0.4 (M3) 4-Zone L1 arena + Tier-3 GDDR6 activation spill/prefetch specification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tier3ActivationSpec {
+    pub arena_base: u64,
+    pub arena_end: u64,
+    pub z1_base: u64,
+    pub z1_end: u64,
+    pub z2_base: u64,
+    pub z2_end: u64,
+    pub z3_base: u64,
+    pub z3_end: u64,
+    pub z4_base: u64,
+    pub z4_end: u64,
+    pub spill_noc_id: u8,
+    pub load_noc_id: u8,
+    pub load_guard_kind: u8,
+    pub dram_bytes: u64,
+    pub dram_offset: u64,
+    pub dram_min_req: u64,
+    pub dram_align: u64,
+    pub l1_align: u64,
+}
+
+/// Blackhole v0.4 (M3/M4) native BFP2 (DataFormat=15), Block-16 Hadamard (H_16),
+/// and physical 16x16 face block-sparsity specification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bfp2SparseSpec {
+    pub weight_fmt: u8,
+    pub total_blocks: u64,
+    pub active_blocks: u64,
+    pub hadamard_block_dim: u64,
+    pub strip_bytes: u64,
+    pub k_tiles: u64,
 }
 
 /// True iff half-open ranges [a0, a1) and [b0, b1) overlap.
@@ -1224,6 +1277,305 @@ pub fn verify_core_schedule_v3(
     true
 }
 
+/// Level 2 (M3): 48 KiB double-buffered ping-pong runtime code overlay safety checker.
+/// Guarantees valid slot index (0 or 1), active-slot non-clobbering (`slot_idx != prev_executing_slot`),
+/// disjoint 16-byte-aligned slots inside `[arc_hi, l1_end]`, `0 < load_bytes <= slot_bytes <= 49152`,
+/// and mandatory `RISCV_IC_INVALIDATE` on Blackhole.
+#[inline]
+pub const fn check_overlay_op_v2_safe(spec: &TargetSpecCore, ov: &OverlayOpV2) -> bool {
+    if spec.l1_align == 0 || spec.arc_lo > spec.arc_hi {
+        return false;
+    }
+    if ov.slot_idx > 1 {
+        return false;
+    }
+    if ov.slot_idx == ov.prev_executing_slot {
+        return false;
+    }
+    if ov.slot_bytes == 0 || ov.slot_bytes > BH_OVERLAY_SLOT_MAX_BYTES {
+        return false;
+    }
+    if ov.load_bytes == 0 || ov.load_bytes > ov.slot_bytes {
+        return false;
+    }
+    if ov.l1_end > spec.l1_bytes || ov.l1_end < spec.arc_hi {
+        return false;
+    }
+    let s0_end = match ov.slot0_addr.checked_add(ov.slot_bytes) {
+        Some(e) => e,
+        None => return false,
+    };
+    let s1_end = match ov.slot1_addr.checked_add(ov.slot_bytes) {
+        Some(e) => e,
+        None => return false,
+    };
+    if ov.slot0_addr < spec.arc_hi || s0_end > ov.l1_end {
+        return false;
+    }
+    if ov.slot1_addr < spec.arc_hi || s1_end > ov.l1_end {
+        return false;
+    }
+    if (ov.slot0_addr % spec.l1_align) != 0
+        || (ov.slot1_addr % spec.l1_align) != 0
+        || (ov.slot_bytes % spec.l1_align) != 0
+    {
+        return false;
+    }
+    if !ranges_disjoint(ov.slot0_addr, s0_end, ov.slot1_addr, s1_end) {
+        return false;
+    }
+    if spec.require_overlay_icache && !ov.emits_icache_invalidate {
+        return false;
+    }
+    true
+}
+
+pub fn check_overlays_v2_safe(spec: &TargetSpecCore, ovs: &[OverlayOpV2]) -> bool {
+    let mut i = 0;
+    while i < ovs.len() {
+        if !check_overlay_op_v2_safe(spec, &ovs[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Level 1 (M3): Validates 4-Zone L1 monotonic disjointness and alignment inside `[arc_hi, l1_bytes]`.
+#[inline]
+pub const fn check_tier3_4zone_valid(spec: &TargetSpecCore, t: &Tier3ActivationSpec) -> bool {
+    if spec.l1_align == 0 || t.l1_align == 0 || (t.l1_align % spec.l1_align) != 0 {
+        return false;
+    }
+    if spec.arc_lo > spec.arc_hi {
+        return false;
+    }
+    if !(spec.arc_hi <= t.arena_base
+        && t.arena_base < t.arena_end
+        && t.arena_end <= spec.l1_bytes
+        && t.arena_base <= t.z1_base
+        && t.z1_base <= t.z1_end
+        && t.z1_end <= t.z2_base
+        && t.z2_base <= t.z2_end
+        && t.z2_end <= t.z3_base
+        && t.z3_base <= t.z3_end
+        && t.z3_end <= t.z4_base
+        && t.z4_base <= t.z4_end
+        && t.z4_end <= t.arena_end)
+    {
+        return false;
+    }
+    let a = t.l1_align;
+    (t.arena_base % a) == 0
+        && (t.arena_end % a) == 0
+        && (t.z1_base % a) == 0
+        && (t.z1_end % a) == 0
+        && (t.z2_base % a) == 0
+        && (t.z2_end % a) == 0
+        && (t.z3_base % a) == 0
+        && (t.z3_end % a) == 0
+        && (t.z4_base % a) == 0
+        && (t.z4_end % a) == 0
+}
+
+/// Level 1/2 (M3): Validates 4-Zone L1 layout + Tier-3 GDDR6 spill/prefetch Dual-NoC isolation,
+/// Design (A) read-landing guard, and SYS-1419 >=2 KiB + 64B alignment.
+#[inline]
+pub const fn check_tier3_activation_safe(spec: &TargetSpecCore, t: &Tier3ActivationSpec) -> bool {
+    if !check_tier3_4zone_valid(spec, t) {
+        return false;
+    }
+    if t.spill_noc_id != COLLECTIVE_CH_NOC1 {
+        return false;
+    }
+    if t.load_noc_id != COLLECTIVE_CH_NOC0 {
+        return false;
+    }
+    if spec.require_global_landed {
+        let guard_ok = t.load_guard_kind == GUARD_GLOBAL_LANDED
+            || t.load_guard_kind == GUARD_GLOBAL_LANDED_NOC0;
+        if !guard_ok {
+            return false;
+        }
+    }
+    if t.dram_min_req == 0
+        || t.dram_min_req < spec.dram_min_req
+        || t.dram_align == 0
+        || spec.dram_align == 0
+        || (t.dram_align % spec.dram_align) != 0
+    {
+        return false;
+    }
+    if t.dram_bytes < t.dram_min_req
+        || (t.dram_bytes % t.dram_align) != 0
+        || (t.dram_offset % t.dram_align) != 0
+    {
+        return false;
+    }
+    if t.dram_offset.checked_add(t.dram_bytes).is_none() {
+        return false;
+    }
+    true
+}
+
+pub fn check_tier3_activations_safe(spec: &TargetSpecCore, specs: &[Tier3ActivationSpec]) -> bool {
+    let mut i = 0;
+    while i < specs.len() {
+        if !check_tier3_activation_safe(spec, &specs[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// True iff `fmt` is a supported Blackhole weight format including BFP2 (`{5=BF16, 6=BFP8, 7=BFP4, 15=BFP2}`).
+#[inline]
+pub const fn bfp2_weight_format_valid(fmt: u8) -> bool {
+    fmt == PACK_FMT_BF16
+        || fmt == PACK_FMT_BFP8
+        || fmt == PACK_FMT_BFP4
+        || fmt == PACK_FMT_BFP2
+}
+
+/// Level 4 (M3/M4): Validates native BFP2 (`80 B/face`), Block-16 Hadamard (`0` or `16`),
+/// and physical 16x16 face block-sparsity bounds.
+#[inline]
+pub const fn check_bfp2_sparse_safe(s: &Bfp2SparseSpec) -> bool {
+    if !bfp2_weight_format_valid(s.weight_fmt) {
+        return false;
+    }
+    if s.k_tiles < BH_BFP_K_TILE_MULT || (s.k_tiles % BH_BFP_K_TILE_MULT) != 0 {
+        return false;
+    }
+    if s.weight_fmt == PACK_FMT_BFP2 {
+        let expected = match s.k_tiles.checked_mul(BH_BFP2_FACE_BYTES) {
+            Some(v) => v,
+            None => return false,
+        };
+        if s.strip_bytes != expected {
+            return false;
+        }
+    } else if s.strip_bytes == 0 {
+        return false;
+    }
+    if s.hadamard_block_dim != 0 && s.hadamard_block_dim != BH_HADAMARD_BLOCK_DIM {
+        return false;
+    }
+    if s.total_blocks == 0 || s.active_blocks > s.total_blocks {
+        return false;
+    }
+    true
+}
+
+pub fn check_bfp2_sparse_specs_safe(specs: &[Bfp2SparseSpec]) -> bool {
+    let mut i = 0;
+    while i < specs.len() {
+        if !check_bfp2_sparse_safe(&specs[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Level 4 (M3/M4): Validates that sparse active 16x16 block indices are strictly increasing
+/// (sorted + unique), in `[0, total_blocks)`, and match `active_blocks` in length.
+pub fn check_sparse_block_indices_safe(
+    total_blocks: u64,
+    active_blocks: u64,
+    block_indices: &[u64],
+) -> bool {
+    if total_blocks == 0 || active_blocks > total_blocks {
+        return false;
+    }
+    if (block_indices.len() as u64) != active_blocks {
+        return false;
+    }
+    let mut i = 0;
+    while i < block_indices.len() {
+        let idx = block_indices[i];
+        if idx >= total_blocks {
+            return false;
+        }
+        if i > 0 && block_indices[i - 1] >= idx {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// End-to-end v0.4 (M3) core verification combining all v0.1 + v0.2 + v0.3 + v0.4 invariants.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_core_schedule_v4(
+    spec: &TargetSpecCore,
+    frame: &L1Frame,
+    batch_size: u64,
+    active_tiles: u64,
+    regions: &[Region],
+    stage_caps: &[StageCap],
+    static_loops: &[StaticLoopSpec],
+    noc_ops: &[NocOp],
+    trisc_steps: &[TriscStep],
+    trisc_steps_v2: &[TriscStepV2],
+    overlays: &[OverlayOp],
+    overlays_v2: &[OverlayOpV2],
+    tier3_activations: &[Tier3ActivationSpec],
+    barrier_seqs: &[u64],
+    subgrid_barriers: &[SubgridBarrier],
+    dag_num_nodes: u32,
+    dag_ranks: &[u64],
+    dag_edges: &[CollectiveEdge],
+    summa_plans: &[Summa2DSpec],
+    spatial_halos: &[SpatialHaloSpec],
+    bfp2_sparse_specs: &[Bfp2SparseSpec],
+    sparse_block_plans: &[(u64, u64, &[u64])],
+    shard_plans: &[(u64, &[ShardSpan])],
+) -> bool {
+    if !verify_core_schedule_v3(
+        spec,
+        frame,
+        batch_size,
+        active_tiles,
+        regions,
+        stage_caps,
+        static_loops,
+        noc_ops,
+        trisc_steps,
+        trisc_steps_v2,
+        overlays,
+        barrier_seqs,
+        subgrid_barriers,
+        dag_num_nodes,
+        dag_ranks,
+        dag_edges,
+        summa_plans,
+        spatial_halos,
+        shard_plans,
+    ) {
+        return false;
+    }
+    if !check_overlays_v2_safe(spec, overlays_v2) {
+        return false;
+    }
+    if !check_tier3_activations_safe(spec, tier3_activations) {
+        return false;
+    }
+    if !check_bfp2_sparse_specs_safe(bfp2_sparse_specs) {
+        return false;
+    }
+    let mut i = 0;
+    while i < sparse_block_plans.len() {
+        let (total_b, active_b, idxs) = sparse_block_plans[i];
+        if !check_sparse_block_indices_safe(total_b, active_b, idxs) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 // =============================================================================
 // Kani Bounded Model Checking Proof Harnesses (CBMC + SAT/SMT)
 // Run via: cargo kani
@@ -2037,6 +2389,290 @@ pub mod kani_proofs {
             assert_ne!(dag_edges[0].src, dag_edges[0].dst);
         }
     }
+
+    fn any_overlay_op_v2() -> OverlayOpV2 {
+        OverlayOpV2 {
+            slot_idx: kani::any(),
+            prev_executing_slot: kani::any(),
+            slot0_addr: kani::any(),
+            slot1_addr: kani::any(),
+            slot_bytes: kani::any(),
+            load_bytes: kani::any(),
+            emits_icache_invalidate: kani::any(),
+            l1_end: kani::any(),
+        }
+    }
+
+    fn any_tier3_activation_spec() -> Tier3ActivationSpec {
+        // Use constant HW alignments (16 B L1, 64 B DRAM) so CBMC lowers `%` to bitmasks
+        // (unbounded arbitrary l1_align/dram_align is proved in Verus `verus_proofs.rs`).
+        Tier3ActivationSpec {
+            arena_base: kani::any(),
+            arena_end: kani::any(),
+            z1_base: kani::any(),
+            z1_end: kani::any(),
+            z2_base: kani::any(),
+            z2_end: kani::any(),
+            z3_base: kani::any(),
+            z3_end: kani::any(),
+            z4_base: kani::any(),
+            z4_end: kani::any(),
+            spill_noc_id: kani::any(),
+            load_noc_id: kani::any(),
+            load_guard_kind: kani::any(),
+            dram_bytes: kani::any(),
+            dram_offset: kani::any(),
+            dram_min_req: 2048,
+            dram_align: 64,
+            l1_align: 16,
+        }
+    }
+
+    fn any_bfp2_sparse_spec() -> Bfp2SparseSpec {
+        Bfp2SparseSpec {
+            weight_fmt: kani::any(),
+            total_blocks: kani::any(),
+            active_blocks: kani::any(),
+            hadamard_block_dim: kani::any(),
+            strip_bytes: kani::any(),
+            k_tiles: kani::any(),
+        }
+    }
+
+    #[kani::proof]
+    pub fn proof_overlay_v2_non_clobber_and_48k_soundness() {
+        let spec = TargetSpecCore::blackhole_p150();
+        let ov = any_overlay_op_v2();
+        if check_overlay_op_v2_safe(&spec, &ov) {
+            assert!(ov.slot_idx <= 1);
+            assert_ne!(ov.slot_idx, ov.prev_executing_slot);
+            assert!(ov.slot_bytes > 0 && ov.slot_bytes <= BH_OVERLAY_SLOT_MAX_BYTES);
+            assert!(ov.load_bytes > 0 && ov.load_bytes <= ov.slot_bytes);
+            assert!(ov.l1_end <= spec.l1_bytes);
+            let s0_end = ov.slot0_addr.checked_add(ov.slot_bytes).unwrap();
+            let s1_end = ov.slot1_addr.checked_add(ov.slot_bytes).unwrap();
+            assert!(ov.slot0_addr >= spec.arc_hi && s0_end <= ov.l1_end);
+            assert!(ov.slot1_addr >= spec.arc_hi && s1_end <= ov.l1_end);
+            assert_eq!(ov.slot0_addr % spec.l1_align, 0);
+            assert_eq!(ov.slot1_addr % spec.l1_align, 0);
+            assert_eq!(ov.slot_bytes % spec.l1_align, 0);
+            assert!(ranges_disjoint(ov.slot0_addr, s0_end, ov.slot1_addr, s1_end));
+            assert!(ranges_disjoint(ov.slot0_addr, s0_end, spec.arc_lo, spec.arc_hi));
+            assert!(ranges_disjoint(ov.slot1_addr, s1_end, spec.arc_lo, spec.arc_hi));
+            assert!(ov.emits_icache_invalidate);
+        }
+    }
+
+    #[kani::proof]
+    pub fn proof_overlay_v2_rejects_clobber_48k_or_missing_icache() {
+        let spec = TargetSpecCore::blackhole_p150();
+        let ov = any_overlay_op_v2();
+        kani::assume(
+            ov.slot_idx > 1
+                || ov.slot_idx == ov.prev_executing_slot
+                || ov.slot_bytes == 0
+                || ov.slot_bytes > BH_OVERLAY_SLOT_MAX_BYTES
+                || ov.load_bytes == 0
+                || ov.load_bytes > ov.slot_bytes
+                || !ov.emits_icache_invalidate,
+        );
+        assert!(!check_overlay_op_v2_safe(&spec, &ov));
+    }
+
+    #[kani::proof]
+    pub fn proof_tier3_4zone_disjoint_and_dual_noc_soundness() {
+        let spec = TargetSpecCore::blackhole_p150();
+        let t = any_tier3_activation_spec();
+        if check_tier3_activation_safe(&spec, &t) {
+            // All 6 zone pairs strictly disjoint and inside [arc_hi, l1_bytes].
+            assert!(t.arena_base >= spec.arc_hi && t.arena_end <= spec.l1_bytes);
+            assert!(ranges_disjoint(t.z1_base, t.z1_end, t.z2_base, t.z2_end));
+            assert!(ranges_disjoint(t.z1_base, t.z1_end, t.z3_base, t.z3_end));
+            assert!(ranges_disjoint(t.z1_base, t.z1_end, t.z4_base, t.z4_end));
+            assert!(ranges_disjoint(t.z2_base, t.z2_end, t.z3_base, t.z3_end));
+            assert!(ranges_disjoint(t.z2_base, t.z2_end, t.z4_base, t.z4_end));
+            assert!(ranges_disjoint(t.z3_base, t.z3_end, t.z4_base, t.z4_end));
+            assert!(ranges_disjoint(t.z1_base, t.z4_end, spec.arc_lo, spec.arc_hi));
+            // Dual-NoC isolation + Design (A) guard + SYS-1419 alignment.
+            assert_eq!(t.spill_noc_id, COLLECTIVE_CH_NOC1);
+            assert_eq!(t.load_noc_id, COLLECTIVE_CH_NOC0);
+            assert_ne!(t.spill_noc_id, t.load_noc_id);
+            assert!(
+                t.load_guard_kind == GUARD_GLOBAL_LANDED
+                    || t.load_guard_kind == GUARD_GLOBAL_LANDED_NOC0
+            );
+            assert_ne!(t.load_guard_kind, GUARD_GLOBAL_LANDED_NOC1);
+            assert_ne!(t.load_guard_kind, GUARD_OUTSTANDING_ID);
+            assert!(t.dram_bytes >= spec.dram_min_req);
+            assert_eq!(t.dram_bytes % spec.dram_align, 0);
+            assert_eq!(t.dram_offset % spec.dram_align, 0);
+            assert!(t.dram_offset.checked_add(t.dram_bytes).is_some());
+        }
+    }
+
+    #[kani::proof]
+    pub fn proof_tier3_rejects_wrong_noc_guard_or_sys1419() {
+        let spec = TargetSpecCore::blackhole_p150();
+        let t = any_tier3_activation_spec();
+        kani::assume(
+            t.spill_noc_id != COLLECTIVE_CH_NOC1
+                || t.load_noc_id != COLLECTIVE_CH_NOC0
+                || (t.load_guard_kind != GUARD_GLOBAL_LANDED
+                    && t.load_guard_kind != GUARD_GLOBAL_LANDED_NOC0)
+                || t.dram_bytes < 2048
+                || (t.dram_bytes % 64) != 0
+                || (t.dram_offset % 64) != 0,
+        );
+        assert!(!check_tier3_activation_safe(&spec, &t));
+    }
+
+    #[kani::proof]
+    pub fn proof_bfp2_sparse_and_indices_soundness_4() {
+        let s = any_bfp2_sparse_spec();
+        let idxs: [u64; 4] = kani::any();
+        if check_bfp2_sparse_safe(&s) {
+            assert!(bfp2_weight_format_valid(s.weight_fmt));
+            assert!(s.k_tiles >= 4 && s.k_tiles % 4 == 0);
+            if s.weight_fmt == PACK_FMT_BFP2 {
+                assert_eq!(s.strip_bytes, s.k_tiles * 80);
+                assert_eq!(s.strip_bytes % 320, 0);
+            } else {
+                assert!(s.strip_bytes > 0);
+            }
+            assert!(s.hadamard_block_dim == 0 || s.hadamard_block_dim == 16);
+            assert!(s.total_blocks >= 1 && s.active_blocks <= s.total_blocks);
+
+            if check_sparse_block_indices_safe(s.total_blocks, s.active_blocks, &idxs) {
+                assert_eq!(s.active_blocks, 4);
+                let i: usize = kani::any();
+                let j: usize = kani::any();
+                kani::assume(i < j && j < 4);
+                assert!(idxs[i] < idxs[j]);
+                assert!(idxs[j] < s.total_blocks);
+                assert_ne!(idxs[i], idxs[j]);
+            }
+        }
+    }
+
+    #[kani::proof]
+    pub fn proof_bfp2_sparse_rejects_bad_fmt_hadamard_or_dup_indices() {
+        let s = any_bfp2_sparse_spec();
+        let bad_spec = !bfp2_weight_format_valid(s.weight_fmt)
+            || s.k_tiles < 4
+            || (s.k_tiles % 4) != 0
+            || (s.hadamard_block_dim != 0 && s.hadamard_block_dim != 16)
+            || s.total_blocks == 0
+            || s.active_blocks > s.total_blocks
+            || (s.weight_fmt == PACK_FMT_BFP2
+                && s.k_tiles.checked_mul(80).map_or(true, |exp| s.strip_bytes != exp));
+        if bad_spec {
+            assert!(!check_bfp2_sparse_safe(&s));
+        }
+
+        let total: u64 = kani::any();
+        let idxs: [u64; 3] = kani::any();
+        let bad_idx = idxs[0] >= idxs[1]
+            || idxs[1] >= idxs[2]
+            || idxs[0] >= total
+            || idxs[1] >= total
+            || idxs[2] >= total;
+        if bad_idx {
+            assert!(!check_sparse_block_indices_safe(total, 3, &idxs));
+        }
+    }
+
+    #[kani::proof]
+    pub fn proof_verify_core_schedule_v4_end_to_end() {
+        let spec = TargetSpecCore::blackhole_p150();
+        let frame = any_l1_frame();
+        let batch_size: u64 = kani::any();
+        let active_tiles: u64 = kani::any();
+        let regs = [any_region(), any_region()];
+        let caps = [any_stage_cap()];
+        let loops = [StaticLoopSpec {
+            trip_count: (kani::any::<u8>() & 0x0F) as u64,
+            base_offset: (kani::any::<u16>() as u64) * 16,
+            step_stride: ((kani::any::<u8>() & 0x3F) as u64) * 16,
+            step_bytes: ((kani::any::<u8>() & 0x3F) as u64) * 16,
+            slot_capacity: kani::any::<u32>() as u64,
+            barrier_seq_start: kani::any::<u32>() as u64,
+            barrier_seq_delta: (kani::any::<u8>() & 0x0F) as u64,
+            ping_pong: kani::any(),
+            l1_align_bytes: 16,
+        }];
+        let nocs = [any_noc_op()];
+        let triscs = [any_trisc_step()];
+        let triscs_v2 = [any_trisc_step_v2()];
+        let ovs = [any_overlay_op()];
+        let ovs_v2 = [any_overlay_op_v2()];
+        let tier3 = [any_tier3_activation_spec()];
+        let bars: [u64; 2] = kani::any();
+        let subgrids = [any_subgrid_barrier(), any_subgrid_barrier()];
+        let dag_ranks: [u64; 3] = kani::any();
+        let dag_edges = [any_collective_edge()];
+        let summa = [Summa2DSpec {
+            p_rows: (kani::any::<u8>() & 0x0F) as u64,
+            p_cols: (kani::any::<u8>() & 0x0F) as u64,
+            active_tiles: kani::any::<u8>() as u64,
+            m_blocks: kani::any::<u16>() as u64,
+            n_blocks: kani::any::<u16>() as u64,
+            k_blocks: kani::any::<u16>() as u64,
+            a_mcast_noc: kani::any(),
+            w_mcast_noc: kani::any(),
+            l1_buf_bytes: kani::any::<u32>() as u64,
+            l1_budget: kani::any::<u32>() as u64,
+        }];
+        let halos = [SpatialHaloSpec {
+            h_in: (kani::any::<u8>() & 0x7F) as u64,
+            grid_rows: (kani::any::<u8>() & 0x0F) as u64,
+            halo_top: (kani::any::<u8>() & 0x0F) as u64,
+            halo_bottom: (kani::any::<u8>() & 0x0F) as u64,
+            row_bytes: ((kani::any::<u8>() & 0x3F) as u64) * 16,
+            l1_budget: kani::any::<u32>() as u64,
+        }];
+        let bfp2 = [any_bfp2_sparse_spec()];
+        let sparse_idxs: [u64; 2] = kani::any();
+        let sparse_plans = [(bfp2[0].total_blocks, bfp2[0].active_blocks, sparse_idxs.as_slice())];
+        let spans = [any_shard_span(), any_shard_span()];
+        let expected: u64 = kani::any();
+        let plans = [(expected, spans.as_slice())];
+
+        if verify_core_schedule_v4(
+            &spec,
+            &frame,
+            batch_size,
+            active_tiles,
+            &regs,
+            &caps,
+            &loops,
+            &nocs,
+            &triscs,
+            &triscs_v2,
+            &ovs,
+            &ovs_v2,
+            &tier3,
+            &bars,
+            &subgrids,
+            3,
+            &dag_ranks,
+            &dag_edges,
+            &summa,
+            &halos,
+            &bfp2,
+            &sparse_plans,
+            &plans,
+        ) {
+            assert_eq!(batch_size, 1);
+            assert!(active_tiles >= 1 && active_tiles <= 120);
+            assert!(ovs_v2[0].slot_idx <= 1 && ovs_v2[0].slot_idx != ovs_v2[0].prev_executing_slot);
+            assert!(ovs_v2[0].load_bytes <= BH_OVERLAY_SLOT_MAX_BYTES && ovs_v2[0].emits_icache_invalidate);
+            assert_eq!(tier3[0].spill_noc_id, 1);
+            assert_eq!(tier3[0].load_noc_id, 0);
+            assert!(tier3[0].dram_bytes >= 2048);
+            assert!(bfp2_weight_format_valid(bfp2[0].weight_fmt));
+            assert!(sparse_idxs[0] < sparse_idxs[1] && sparse_idxs[1] < bfp2[0].total_blocks);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2482,6 +3118,188 @@ mod tests {
         assert!(!verify_core_schedule_v3(
             &spec, &frame, 1, 4, &regs, &caps, &loops, &nocs, &triscs, &bad_v2, &ovs, &bars,
             &subgrids, 3, &dag_ranks, &dag_edges, &summa, &halos, &plans,
+        ));
+    }
+
+    #[test]
+    fn validates_overlay_op_v2_ping_pong_and_48k_cap() {
+        let spec = TargetSpecCore::blackhole_p150();
+        let ok = OverlayOpV2 {
+            slot_idx: 0,
+            prev_executing_slot: 1,
+            slot0_addr: 0x03_0000,
+            slot1_addr: 0x03_C000,
+            slot_bytes: BH_OVERLAY_SLOT_MAX_BYTES,
+            load_bytes: 49_152,
+            emits_icache_invalidate: true,
+            l1_end: 0x18_0000,
+        };
+        assert!(check_overlay_op_v2_safe(&spec, &ok));
+        assert!(check_overlay_op_v2_safe(&spec, &OverlayOpV2 { prev_executing_slot: 255, ..ok }));
+        assert!(check_overlay_op_v2_safe(&spec, &OverlayOpV2 { slot_idx: 1, prev_executing_slot: 0, ..ok }));
+
+        assert!(!check_overlay_op_v2_safe(&spec, &OverlayOpV2 { slot_idx: 2, ..ok }));
+        assert!(!check_overlay_op_v2_safe(&spec, &OverlayOpV2 { prev_executing_slot: 0, ..ok }));
+        assert!(!check_overlay_op_v2_safe(&spec, &OverlayOpV2 { slot_bytes: 49_168, ..ok }));
+        assert!(!check_overlay_op_v2_safe(&spec, &OverlayOpV2 { load_bytes: 49_153, ..ok }));
+        assert!(!check_overlay_op_v2_safe(&spec, &OverlayOpV2 { load_bytes: 0, ..ok }));
+        assert!(!check_overlay_op_v2_safe(&spec, &OverlayOpV2 { slot1_addr: 0x03_8000, ..ok }));
+        assert!(!check_overlay_op_v2_safe(&spec, &OverlayOpV2 { slot0_addr: 0x03_0004, ..ok }));
+        assert!(!check_overlay_op_v2_safe(&spec, &OverlayOpV2 { slot0_addr: 0x00_0010, ..ok }));
+        assert!(!check_overlay_op_v2_safe(&spec, &OverlayOpV2 { emits_icache_invalidate: false, ..ok }));
+    }
+
+    #[test]
+    fn validates_tier3_4zone_and_dual_noc_dram() {
+        let spec = TargetSpecCore::blackhole_p150();
+        let ok = Tier3ActivationSpec {
+            arena_base: 0x03_0000,
+            arena_end: 0x16_E000,
+            z1_base: 0x03_0000,
+            z1_end: 0x08_0000,
+            z2_base: 0x08_0000,
+            z2_end: 0x0A_0000,
+            z3_base: 0x0A_0000,
+            z3_end: 0x15_E000,
+            z4_base: 0x15_E000,
+            z4_end: 0x16_E000,
+            spill_noc_id: 1,
+            load_noc_id: 0,
+            load_guard_kind: GUARD_GLOBAL_LANDED_NOC0,
+            dram_bytes: 16_384,
+            dram_offset: 64,
+            dram_min_req: 2048,
+            dram_align: 64,
+            l1_align: 16,
+        };
+        assert!(check_tier3_activation_safe(&spec, &ok));
+        assert!(check_tier3_activation_safe(&spec, &Tier3ActivationSpec { load_guard_kind: GUARD_GLOBAL_LANDED, ..ok }));
+
+        assert!(!check_tier3_activation_safe(&spec, &Tier3ActivationSpec { z1_end: 0x09_0000, ..ok }));
+        assert!(!check_tier3_activation_safe(&spec, &Tier3ActivationSpec { z2_base: 0x08_0004, ..ok }));
+        assert!(!check_tier3_activation_safe(&spec, &Tier3ActivationSpec { spill_noc_id: 0, ..ok }));
+        assert!(!check_tier3_activation_safe(&spec, &Tier3ActivationSpec { load_noc_id: 1, ..ok }));
+        assert!(!check_tier3_activation_safe(&spec, &Tier3ActivationSpec { load_guard_kind: GUARD_OUTSTANDING_ID, ..ok }));
+        assert!(!check_tier3_activation_safe(&spec, &Tier3ActivationSpec { load_guard_kind: GUARD_GLOBAL_LANDED_NOC1, ..ok }));
+        assert!(!check_tier3_activation_safe(&spec, &Tier3ActivationSpec { dram_bytes: 1024, ..ok }));
+        assert!(!check_tier3_activation_safe(&spec, &Tier3ActivationSpec { dram_bytes: 2064, ..ok }));
+        assert!(!check_tier3_activation_safe(&spec, &Tier3ActivationSpec { dram_offset: 32, ..ok }));
+    }
+
+    #[test]
+    fn validates_bfp2_sparse_and_sorted_unique_indices() {
+        let ok_bfp2 = Bfp2SparseSpec {
+            weight_fmt: PACK_FMT_BFP2,
+            total_blocks: 16,
+            active_blocks: 4,
+            hadamard_block_dim: 16,
+            strip_bytes: 16 * 80,
+            k_tiles: 16,
+        };
+        assert!(check_bfp2_sparse_safe(&ok_bfp2));
+        assert!(check_bfp2_sparse_safe(&Bfp2SparseSpec { hadamard_block_dim: 0, ..ok_bfp2 }));
+        assert!(check_bfp2_sparse_safe(&Bfp2SparseSpec { weight_fmt: PACK_FMT_BFP4, strip_bytes: 16 * 144, ..ok_bfp2 }));
+        assert!(check_bfp2_sparse_safe(&Bfp2SparseSpec { weight_fmt: PACK_FMT_BFP8, strip_bytes: 16 * 272, ..ok_bfp2 }));
+        assert!(check_bfp2_sparse_safe(&Bfp2SparseSpec { weight_fmt: PACK_FMT_BF16, strip_bytes: 16 * 512, ..ok_bfp2 }));
+
+        assert!(!check_bfp2_sparse_safe(&Bfp2SparseSpec { weight_fmt: 0, ..ok_bfp2 }));
+        assert!(!check_bfp2_sparse_safe(&Bfp2SparseSpec { weight_fmt: 9, ..ok_bfp2 }));
+        assert!(!check_bfp2_sparse_safe(&Bfp2SparseSpec { k_tiles: 2, strip_bytes: 160, ..ok_bfp2 }));
+        assert!(!check_bfp2_sparse_safe(&Bfp2SparseSpec { k_tiles: 6, strip_bytes: 480, ..ok_bfp2 }));
+        assert!(!check_bfp2_sparse_safe(&Bfp2SparseSpec { strip_bytes: 16 * 80 + 16, ..ok_bfp2 }));
+        assert!(!check_bfp2_sparse_safe(&Bfp2SparseSpec { hadamard_block_dim: 8, ..ok_bfp2 }));
+        assert!(!check_bfp2_sparse_safe(&Bfp2SparseSpec { total_blocks: 0, active_blocks: 0, ..ok_bfp2 }));
+        assert!(!check_bfp2_sparse_safe(&Bfp2SparseSpec { active_blocks: 17, ..ok_bfp2 }));
+
+        assert!(check_sparse_block_indices_safe(16, 4, &[0, 3, 7, 15]));
+        assert!(check_sparse_block_indices_safe(16, 0, &[]));
+        assert!(!check_sparse_block_indices_safe(16, 4, &[0, 3, 3, 15]));
+        assert!(!check_sparse_block_indices_safe(16, 4, &[0, 7, 3, 15]));
+        assert!(!check_sparse_block_indices_safe(16, 4, &[0, 3, 7, 16]));
+        assert!(!check_sparse_block_indices_safe(16, 4, &[0, 3, 7]));
+    }
+
+    #[test]
+    fn validates_verify_core_schedule_v4_end_to_end() {
+        let spec = TargetSpecCore::blackhole_p150();
+        let frame = L1Frame::blackhole_p150();
+        let regs = [
+            Region { addr: 0x03_0000, size: 4096, life_start: 0, life_end: 2, persistent: false, is_firmware: false },
+            Region { addr: 0x04_0000, size: 4096, life_start: 0, life_end: 2, persistent: false, is_firmware: false },
+        ];
+        let caps = [
+            StageCap { stage_idx: 0, slot_id: 0, cap: CAP_WO, slice_offset: 0, slice_len: 2048, slot_capacity: 4096 },
+        ];
+        let loops = [StaticLoopSpec {
+            trip_count: 10, base_offset: 0, step_stride: 0, step_bytes: 1024, slot_capacity: 2048,
+            barrier_seq_start: 1, barrier_seq_delta: 2, ping_pong: true, l1_align_bytes: 16,
+        }];
+        let nocs = [NocOp {
+            direction: NOC_DIR_READ, noc_id: 0, is_dram_src: true, is_dram_dst: false, size_bytes: 4096,
+            guard_kind: GUARD_GLOBAL_LANDED_NOC0, linked_mcast: false, acked_mcast: true, bounded_wait: true, used_after: true,
+        }];
+        let triscs = [TriscStep { t0_trips: 4, t1_trips: 4, t2_trips: 4, single_cb_producer: true, bounded_wait: true }];
+        let triscs_v2 = [TriscStepV2 {
+            t0_trips: 4, t1_trips: 4, t2_trips: 4, replay_len: 16, substrip_k_tiles: 128, nt_rows: 32,
+            dual_dst: true, dst_rows_half0: 128, dst_rows_half1: 128, out_format: PACK_FMT_BF16,
+            single_cb_producer: true, bounded_wait: true,
+        }];
+        let ovs = [OverlayOp { slot_addr: 0x01_0000, size_bytes: 4096, icache_invalidated: true }];
+        let ovs_v2 = [
+            OverlayOpV2 {
+                slot_idx: 0, prev_executing_slot: 255, slot0_addr: 0x03_0000, slot1_addr: 0x03_C000,
+                slot_bytes: 49_152, load_bytes: 32_768, emits_icache_invalidate: true, l1_end: 0x18_0000,
+            },
+            OverlayOpV2 {
+                slot_idx: 1, prev_executing_slot: 0, slot0_addr: 0x03_0000, slot1_addr: 0x03_C000,
+                slot_bytes: 49_152, load_bytes: 49_152, emits_icache_invalidate: true, l1_end: 0x18_0000,
+            },
+        ];
+        let tier3 = [Tier3ActivationSpec {
+            arena_base: 0x03_0000, arena_end: 0x16_E000,
+            z1_base: 0x03_0000, z1_end: 0x08_0000,
+            z2_base: 0x08_0000, z2_end: 0x0A_0000,
+            z3_base: 0x0A_0000, z3_end: 0x15_E000,
+            z4_base: 0x15_E000, z4_end: 0x16_E000,
+            spill_noc_id: 1, load_noc_id: 0, load_guard_kind: GUARD_GLOBAL_LANDED_NOC0,
+            dram_bytes: 8192, dram_offset: 0, dram_min_req: 2048, dram_align: 64, l1_align: 16,
+        }];
+        let bars = [1, 2];
+        let subgrids = [
+            SubgridBarrier { seq_id: 1, mask: TileMask::from_tile(0).union(TileMask::from_tile(1)), bounded_wait: true },
+            SubgridBarrier { seq_id: 1, mask: TileMask::from_tile(2).union(TileMask::from_tile(3)), bounded_wait: true },
+        ];
+        let dag_ranks = [0, 1, 2];
+        let dag_edges = [
+            CollectiveEdge { src: 0, dst: 1, noc_id: 0 },
+            CollectiveEdge { src: 1, dst: 2, noc_id: 1 },
+        ];
+        let summa = [Summa2DSpec {
+            p_rows: 2, p_cols: 2, active_tiles: 4, m_blocks: 2, n_blocks: 2, k_blocks: 4,
+            a_mcast_noc: 0, w_mcast_noc: 1, l1_buf_bytes: 4096, l1_budget: 8192,
+        }];
+        let halos = [SpatialHaloSpec {
+            h_in: 16, grid_rows: 4, halo_top: 1, halo_bottom: 1, row_bytes: 256, l1_budget: 4096,
+        }];
+        let bfp2 = [Bfp2SparseSpec {
+            weight_fmt: PACK_FMT_BFP2, total_blocks: 8, active_blocks: 3, hadamard_block_dim: 16,
+            strip_bytes: 16 * 80, k_tiles: 16,
+        }];
+        let sparse_idxs = [0u64, 4, 7];
+        let sparse_plans = [(8u64, 3u64, sparse_idxs.as_slice())];
+        let spans = [ShardSpan { strip_start: 0, strip_count: 4 }];
+        let plans = [(4, spans.as_slice())];
+
+        assert!(verify_core_schedule_v4(
+            &spec, &frame, 1, 4, &regs, &caps, &loops, &nocs, &triscs, &triscs_v2, &ovs, &ovs_v2,
+            &tier3, &bars, &subgrids, 3, &dag_ranks, &dag_edges, &summa, &halos, &bfp2, &sparse_plans, &plans,
+        ));
+
+        // Mutating OverlayOpV2 to clobber active slot must fail v4 verification.
+        let bad_ov = [OverlayOpV2 { prev_executing_slot: 0, ..ovs_v2[0] }];
+        assert!(!verify_core_schedule_v4(
+            &spec, &frame, 1, 4, &regs, &caps, &loops, &nocs, &triscs, &triscs_v2, &ovs, &bad_ov,
+            &tier3, &bars, &subgrids, 3, &dag_ranks, &dag_edges, &summa, &halos, &bfp2, &sparse_plans, &plans,
         ));
     }
 }

@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-SUPPORTED_OPS = frozenset({
+V1_SUPPORTED_OPS = frozenset({
     "Linear",
     "MatMul",
     "BatchMatMul",
@@ -52,6 +52,23 @@ SUPPORTED_OPS = frozenset({
     "Pad",
     "ScatterMax",
 })
+
+M3_PRIMITIVE_OPS = frozenset({
+    "DepthwiseConv2d",
+    "Pool2d",
+    "Resize",
+    "GridSample",
+    "Gather",
+    "ScatterReduce",
+    "QKNorm",
+    "MRoPE",
+    "CrossAttn",
+    "DCNv2",
+    "MSDeformAttn",
+    "Embedding",
+})
+
+SUPPORTED_OPS = V1_SUPPORTED_OPS | M3_PRIMITIVE_OPS
 
 
 @dataclass

@@ -11,7 +11,8 @@ This guide covers local setup, everyday development commands, programmatic APIs,
 | `targets/` | Hardware specifications and calibrated cycle cost models | `targets/target_spec.py`, `targets/blackhole_p150/spec.json`, `cost_model.py` |
 | `ir/` | Hardware-agnostic `ATGraph` / `ATGraphV2`, distributed `DistLayout`, lazy `ParamStore`, and `ATSchedule` IRs | `ir/at_graph.py`, `ir/regions.py`, `ir/layout.py`, `ir/param_store.py`, `ir/at_schedule.py` |
 | `frontend/` | PyTorch/ONNX ingestion, FP32 folding, static loop LICM, and host/device partitioning | `frontend/export_torch.py`, `export_onnx.py`, `fold_fp32.py`, `loop_opt.py`, `partition_host_device.py` |
-| `optimizer/` | Fusion, Global DP placement, Zero-Tile-0 collectives/2D-SUMMA, spatial halo fusion, Hungarian DRAM mapping, L1/DRAM planner | `optimizer/scheduler.py`, `collective_planner.py`, `spatial_fusion.py`, `dram_mapper.py`, `placement_dp.py`, `l1_planner.py` |
+| `compiler/` | Multi-stage `ATGraphV2` orchestrator (`StageRegion`, `StaticLoopOp`, `StateSlot`, `ParamStore` streaming) | `compiler/multistage.py` |
+| `optimizer/` | Fusion, Global DP placement, Zero-Tile-0 collectives/2D-SUMMA, spatial halo fusion, 4-Zone/Tier-3 planner, Hungarian DRAM mapping, BFP2/`H_16`/sparsity/SVD/cache passes, 4-tier superoptimizer | `optimizer/scheduler.py`, `superopt.py`, `tier3_planner.py`, `hadamard_bfp2.py`, `block_sparsity.py`, `temporal_cache.py`, `collective_planner.py`, `spatial_fusion.py`, `dram_mapper.py`, `auto_quant.py` |
 | `verifier/` | Stage 4 formal schedule verifier (Rust `at-verify-rs` proved by Verus & Kani) | `verifier/at_verify.py`, `rust_verify.py`, `verifier/at_verify_rs/` |
 | `emitter/` | 32-lane hardware SFPU DAG compiler and Blackhole lockstep emitter | `emitter/sfpu_codegen.py`, `emitter/emit_p150.py` |
 | `runtime/` | Bare-metal 5-core RISC-V firmware (`BRISC`/`NCRISC`/`TRISC0..2`) and C++20 host runtime | `runtime/brisc_auturbo.cpp`, `ncrisc_auturbo.cpp`, `trisc_auturbo.cpp`, `auturbo_device.cpp` |
@@ -48,10 +49,10 @@ Paths to the SFPI RISC-V compiler (`riscv-tt-elf-g++`) and `ttsim-race` (`libtts
 | Task | Command |
 |---|---|
 | List registered targets | `python auturbo.py targets` |
-| Run full Python test suite (126 tests incl. 4 `ttsim-race` E2E builds) | `pytest tests/` |
-| Run fast unit + 58 mutation tests only (~3 s) | `pytest tests/ --ignore=tests/test_e2e_ttsim.py` |
-| Run Rust verification kernel unit tests (15 tests) | `cargo test --manifest-path verifier/at_verify_rs/Cargo.toml` |
-| Re-run Verus (223 Z3 proofs) + Kani (28 CBMC harnesses) | `python verifier/rust_verify.py --prove` |
+| Run full Python test suite (226 tests incl. 11 `ttsim-race` E2E builds) | `pytest tests/` |
+| Run fast unit + 82 mutation tests only (~5 s) | `pytest tests/ --ignore=tests/test_e2e_ttsim.py --ignore=tests/test_m4_turbo_ttsim.py` |
+| Run Rust verification kernel unit tests (19 tests) | `cargo test --manifest-path verifier/at_verify_rs/Cargo.toml` |
+| Re-run Verus (285 Z3 proofs) + Kani (35 CBMC harnesses) | `python verifier/rust_verify.py --prove` |
 | Manually verify a saved schedule JSON (`~6 ms`) | `verifier/at_verify_rs/target/release/at-verify-rs --spec targets/blackhole_p150/spec.json --schedule build/m/m.atschedule.json --graph build/m/m.atgraph.json` |
 | Compile all 5 benchmark models (CPU only) | `python benchmarks/bench_auturbo.py --mode compile --out build/bench5` |
 | Run Gate 2 `ttsim-race` on vision/BEV benchmarks | `python benchmarks/bench_auturbo.py --models yolox bevformer meteor2 --mode sim --out build/bench5` |

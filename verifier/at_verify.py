@@ -4,12 +4,13 @@
 Delegates to the Kani+Verus-proved Rust ``at-verify-rs`` binary when available
 (with a 100%-parity pure-Python fallback) and enforces all four verification levels
 before AT-Emit generates firmware:
-  Level 1: Static L1 & DRAM memory safety (5-band L1Frame, O(R log R) sweep-line
-           disjointness, 16-byte alignment, ARC scratch, StageContract framing,
-           O(1) StaticLoop bounds, SYS-1419 >=2 KiB)
+  Level 1: Static L1 & DRAM memory safety (5-band L1Frame, 4-Zone L1 arena, O(R log R)
+           sweep-line disjointness, 16-byte alignment, ARC scratch, StageContract framing,
+           O(1) StaticLoop bounds, Tier-3 GDDR6 activation streaming, SYS-1419 >=2 KiB)
   Level 2: Blackhole silicon hazard & Dual-NoC protocol soundness (NoC 0 DRAM READ /
            NoC 1 DRAM WRITE separation, per-NoC Design (A) GLOBAL_LANDED_NOC0/1 read
-           barriers, SYS-1419 tail-safe 16 KiB bulk chunking, overlay RISCV_IC_INVALIDATE,
+           barriers, SYS-1419 tail-safe 16 KiB bulk chunking, overlay RISCV_IC_INVALIDATE
+           and 48 KiB double-buffered OverlayOpV2 active-slot non-clobbering,
            single CB producer, equal TRISC0/1/2 trips, bounded waits, no unacked linked MCAST,
            and TriscStepV2 HW limits: TTI_REPLAY<=32, 65536-datum BFP, SETADCXX<=64, DST halves, PACR fmt)
   Level 3: Cross-tile deadlock freedom (Kahn monotonic barrier DAG acyclicity + full
@@ -17,6 +18,7 @@ before AT-Emit generates firmware:
            collective DAG acyclicity + O(1) StaticLoop barrier monotonicity)
   Level 4: Logical tensor semantic equivalence (tile padding, disjoint/complete sharding,
            SUMMA 2D exact grid + Dual-NoC A/W isolation, Spatial Halo 2D 1-hop bounds,
+           native BFP2 80 B/face + Block-16 Hadamard + physical 16x16 sparse block indices,
            fused op coverage against ATGraph)
 """
 
@@ -52,6 +54,18 @@ PACK_FMT_FP32 = 0
 PACK_FMT_BF16 = 5
 PACK_FMT_BFP8 = 6
 PACK_FMT_BFP4 = 7
+PACK_FMT_BFP2 = 15
+
+GUARD_NONE = 0
+GUARD_OUTSTANDING_ID = 1
+GUARD_GLOBAL_LANDED = 2
+GUARD_WR_ACK = 3
+GUARD_GLOBAL_LANDED_NOC0 = 4
+GUARD_GLOBAL_LANDED_NOC1 = 5
+
+BH_OVERLAY_SLOT_MAX_BYTES = 49_152
+BH_BFP2_FACE_BYTES = 80
+BH_HADAMARD_BLOCK_DIM = 16
 
 _U32_MAX = (1 << 32) - 1
 _U64_MAX = (1 << 64) - 1
@@ -218,6 +232,56 @@ class SpatialHaloSpec:
     l1_budget: int
 
 
+@dataclass(frozen=True)
+class OverlayOpV2:
+    """Blackhole v0.4 (M3) 48 KiB double-buffered ping-pong runtime code overlay descriptor."""
+
+    slot_idx: int
+    prev_executing_slot: int
+    slot0_addr: int
+    slot1_addr: int
+    slot_bytes: int
+    load_bytes: int
+    emits_icache_invalidate: bool
+    l1_end: int
+
+
+@dataclass(frozen=True)
+class Tier3ActivationSpec:
+    """Blackhole v0.4 (M3) 4-Zone L1 arena + Tier-3 GDDR6 activation spill/prefetch specification."""
+
+    arena_base: int
+    arena_end: int
+    z1_base: int
+    z1_end: int
+    z2_base: int
+    z2_end: int
+    z3_base: int
+    z3_end: int
+    z4_base: int
+    z4_end: int
+    spill_noc_id: int
+    load_noc_id: int
+    load_guard_kind: int
+    dram_bytes: int
+    dram_offset: int
+    dram_min_req: int
+    dram_align: int
+    l1_align: int
+
+
+@dataclass(frozen=True)
+class Bfp2SparseSpec:
+    """Blackhole v0.4 (M3/M4) native BFP2, Block-16 Hadamard, and 16x16 block-sparsity descriptor."""
+
+    weight_fmt: int
+    total_blocks: int
+    active_blocks: int
+    hadamard_block_dim: int
+    strip_bytes: int
+    k_tiles: int
+
+
 @dataclass
 class Violation:
     """Single formal rule violation reported by Stage 4 AT-Verify."""
@@ -327,6 +391,42 @@ def _pack_fmt_code(val: Any) -> int:
             "BFP8_B": PACK_FMT_BFP8,
             "BFP4": PACK_FMT_BFP4,
             "BFP4_B": PACK_FMT_BFP4,
+        }
+        return mapping.get(val.strip().upper(), 255)
+    return 255
+
+
+def _guard_code(val: Any) -> int:
+    if val is None:
+        return GUARD_NONE
+    if _is_int(val):
+        return int(val) if 0 <= val <= 254 else 255
+    if isinstance(val, str):
+        mapping = {
+            "NONE": GUARD_NONE,
+            "OUTSTANDING_ID": GUARD_OUTSTANDING_ID,
+            "GLOBAL_LANDED": GUARD_GLOBAL_LANDED,
+            "WR_ACK": GUARD_WR_ACK,
+            "GLOBAL_LANDED_NOC0": GUARD_GLOBAL_LANDED_NOC0,
+            "GLOBAL_LANDED_NOC1": GUARD_GLOBAL_LANDED_NOC1,
+        }
+        return mapping.get(val.strip().upper(), 255)
+    return 255
+
+
+def _bfp2_weight_fmt_code(val: Any) -> int:
+    if _is_int(val):
+        return int(val) if 0 <= val <= 254 else 255
+    if isinstance(val, str):
+        mapping = {
+            "BF16": PACK_FMT_BF16,
+            "BFLOAT16": PACK_FMT_BF16,
+            "BFP8": PACK_FMT_BFP8,
+            "BFP8_B": PACK_FMT_BFP8,
+            "BFP4": PACK_FMT_BFP4,
+            "BFP4_B": PACK_FMT_BFP4,
+            "BFP2": PACK_FMT_BFP2,
+            "BFP2_B": PACK_FMT_BFP2,
         }
         return mapping.get(val.strip().upper(), 255)
     return 255
@@ -627,6 +727,154 @@ def check_spatial_halo_safe(s: SpatialHaloSpec) -> bool:
     return strip_bytes <= s.l1_budget
 
 
+def check_overlay_op_v2_safe(spec: TargetSpec, ov: OverlayOpV2) -> bool:
+    """Check Blackhole v0.4 (M3) 48 KiB double-buffered ping-pong overlay safety."""
+    align = spec.memory.l1_align_bytes
+    arc_lo = spec.memory.arc_scratch_addr
+    arc_hi = arc_lo + spec.memory.arc_scratch_bytes
+    l1_bytes = spec.memory.l1_end_addr
+    if align <= 0 or arc_lo > arc_hi:
+        return False
+    if ov.slot_idx < 0 or ov.slot_idx > 1:
+        return False
+    if ov.slot_idx == ov.prev_executing_slot:
+        return False
+    if ov.slot_bytes <= 0 or ov.slot_bytes > BH_OVERLAY_SLOT_MAX_BYTES:
+        return False
+    if ov.load_bytes <= 0 or ov.load_bytes > ov.slot_bytes:
+        return False
+    if ov.l1_end > l1_bytes or ov.l1_end < arc_hi:
+        return False
+    s0_end = ov.slot0_addr + ov.slot_bytes
+    s1_end = ov.slot1_addr + ov.slot_bytes
+    if ov.slot0_addr < arc_hi or s0_end > _U64_MAX or s0_end > ov.l1_end:
+        return False
+    if ov.slot1_addr < arc_hi or s1_end > _U64_MAX or s1_end > ov.l1_end:
+        return False
+    if (ov.slot0_addr % align) != 0 or (ov.slot1_addr % align) != 0 or (ov.slot_bytes % align) != 0:
+        return False
+    if _ranges_overlap(ov.slot0_addr, s0_end, ov.slot1_addr, s1_end):
+        return False
+    if spec.hazards.require_overlay_icache_invalidate and not ov.emits_icache_invalidate:
+        return False
+    return True
+
+
+def check_tier3_4zone_valid(spec: TargetSpec, t: Tier3ActivationSpec) -> bool:
+    """Check 4-Zone L1 monotonic disjointness and alignment inside ``[arc_hi, l1_bytes]``."""
+    hw_align = spec.memory.l1_align_bytes
+    arc_lo = spec.memory.arc_scratch_addr
+    arc_hi = arc_lo + spec.memory.arc_scratch_bytes
+    l1_bytes = spec.memory.l1_end_addr
+    if hw_align <= 0 or t.l1_align <= 0 or (t.l1_align % hw_align) != 0 or arc_lo > arc_hi:
+        return False
+    if not (
+        arc_hi <= t.arena_base
+        and t.arena_base < t.arena_end
+        and t.arena_end <= l1_bytes
+        and t.arena_base <= t.z1_base
+        and t.z1_base <= t.z1_end
+        and t.z1_end <= t.z2_base
+        and t.z2_base <= t.z2_end
+        and t.z2_end <= t.z3_base
+        and t.z3_base <= t.z3_end
+        and t.z3_end <= t.z4_base
+        and t.z4_base <= t.z4_end
+        and t.z4_end <= t.arena_end
+    ):
+        return False
+    a = t.l1_align
+    return all(
+        (v % a) == 0
+        for v in (
+            t.arena_base,
+            t.arena_end,
+            t.z1_base,
+            t.z1_end,
+            t.z2_base,
+            t.z2_end,
+            t.z3_base,
+            t.z3_end,
+            t.z4_base,
+            t.z4_end,
+        )
+    )
+
+
+def check_tier3_activation_safe(spec: TargetSpec, t: Tier3ActivationSpec) -> bool:
+    """Check 4-Zone L1 layout + Tier-3 GDDR6 spill/prefetch Dual-NoC, Design (A), and SYS-1419 safety."""
+    if not check_tier3_4zone_valid(spec, t):
+        return False
+    if t.spill_noc_id != COLLECTIVE_CH_NOC1:
+        return False
+    if t.load_noc_id != COLLECTIVE_CH_NOC0:
+        return False
+    if spec.hazards.noc_read_landing_race and spec.hazards.require_global_landed_barrier:
+        if t.load_guard_kind not in (GUARD_GLOBAL_LANDED, GUARD_GLOBAL_LANDED_NOC0):
+            return False
+    hw_dmin = spec.memory.dram_min_req_bytes
+    hw_dalign = spec.memory.dram_align_bytes
+    if (
+        t.dram_min_req <= 0
+        or t.dram_min_req < hw_dmin
+        or t.dram_align <= 0
+        or hw_dalign <= 0
+        or (t.dram_align % hw_dalign) != 0
+    ):
+        return False
+    if (
+        t.dram_bytes < t.dram_min_req
+        or (t.dram_bytes % t.dram_align) != 0
+        or t.dram_offset < 0
+        or (t.dram_offset % t.dram_align) != 0
+        or (t.dram_offset + t.dram_bytes) > _U64_MAX
+    ):
+        return False
+    return True
+
+
+def bfp2_weight_format_valid(fmt: int) -> bool:
+    """Return True iff ``fmt`` is in ``{5=BF16, 6=BFP8, 7=BFP4, 15=BFP2}``."""
+    return fmt in (PACK_FMT_BF16, PACK_FMT_BFP8, PACK_FMT_BFP4, PACK_FMT_BFP2)
+
+
+def check_bfp2_sparse_safe(s: Bfp2SparseSpec) -> bool:
+    """Check native BFP2 (80 B/face), Block-16 Hadamard (0 or 16), and 16x16 block-sparsity bounds."""
+    if not bfp2_weight_format_valid(s.weight_fmt):
+        return False
+    if s.k_tiles < BH_BFP_K_TILE_MULT or (s.k_tiles % BH_BFP_K_TILE_MULT) != 0:
+        return False
+    if s.weight_fmt == PACK_FMT_BFP2:
+        expected = s.k_tiles * BH_BFP2_FACE_BYTES
+        if expected > _U64_MAX or s.strip_bytes != expected:
+            return False
+    elif s.strip_bytes <= 0:
+        return False
+    if s.hadamard_block_dim not in (0, BH_HADAMARD_BLOCK_DIM):
+        return False
+    if s.total_blocks < 1 or s.active_blocks < 0 or s.active_blocks > s.total_blocks:
+        return False
+    return True
+
+
+def check_sparse_block_indices_safe(
+    total_blocks: int,
+    active_blocks: int,
+    block_indices: Sequence[int],
+) -> bool:
+    """Check strictly increasing (sorted + unique), in-bounds active sparse 16x16 block indices."""
+    if total_blocks < 1 or active_blocks < 0 or active_blocks > total_blocks:
+        return False
+    if len(block_indices) != active_blocks:
+        return False
+    for i, idx in enumerate(block_indices):
+        if (not _is_int(idx)) or idx < 0 or idx >= total_blocks:
+            return False
+        if i > 0 and block_indices[i - 1] >= idx:
+            return False
+    return True
+
+
 def verify_schedule(
     schedule: ATSchedule,
     spec: TargetSpec,
@@ -925,6 +1173,118 @@ def verify_schedule_python(
             if tot_bar > _U64_MAX or (b_start + tot_bar) > _U64_MAX:
                 fail(3, "STATIC_LOOP_BARRIER_OVERFLOW", f"StaticLoop {label} barrier sequence overflows u64")
 
+    # Optional M3 Tier-3 4-Zone L1 + GDDR6 activation streaming specs (top-level or summary.tier3_activations).
+    raw_tier3: List[Any] = []
+    attr_tier3 = getattr(schedule, "tier3_activations", None)
+    if attr_tier3:
+        raw_tier3.extend(attr_tier3)
+    if isinstance(schedule.summary, dict) and isinstance(schedule.summary.get("tier3_activations"), list):
+        raw_tier3.extend(schedule.summary["tier3_activations"])
+
+    default_arena_base = int(spec.l1_layout_defaults.get("scratch_base", 0x03_0000))
+    default_arena_end = int(spec.l1_layout_defaults.get("trisc0_base", 0x16_E000))
+    req_global_landed = spec.hazards.noc_read_landing_race and spec.hazards.require_global_landed_barrier
+    hw_dmin = spec.memory.dram_min_req_bytes
+    hw_dalign = spec.memory.dram_align_bytes
+    for idx, item in enumerate(raw_tier3):
+        if not isinstance(item, (dict, Tier3ActivationSpec)) and not hasattr(item, "z1_base"):
+            fail(1, "TIER3_MALFORMED", f"Malformed tier3_activations entry: {item!r}")
+            continue
+        label = str(_get_field(item, "tensor_name", "") or f"tier3_{idx}")
+        ab_raw = _get_field(item, "arena_base", None)
+        ae_raw = _get_field(item, "arena_end", None)
+        ab = _parse_u64(ab_raw, default_arena_base) if ab_raw is not None else default_arena_base
+        ae = _parse_u64(ae_raw, default_arena_end) if ae_raw is not None else default_arena_end
+        z1b = _parse_u64(_get_field(item, "z1_base", 0), 0)
+        z1e = _parse_u64(_get_field(item, "z1_end", 0), 0)
+        z2b = _parse_u64(_get_field(item, "z2_base", 0), 0)
+        z2e = _parse_u64(_get_field(item, "z2_end", 0), 0)
+        z3b = _parse_u64(_get_field(item, "z3_base", 0), 0)
+        z3e = _parse_u64(_get_field(item, "z3_end", 0), 0)
+        z4b = _parse_u64(_get_field(item, "z4_base", 0), 0)
+        z4e = _parse_u64(_get_field(item, "z4_end", 0), 0)
+        db = _parse_u64(_get_field(item, "dram_bytes", 0), 0)
+        do = _parse_u64(_get_field(item, "dram_offset", 0), 0)
+        dmin_raw = _get_field(item, "dram_min_req", None)
+        dalign_raw = _get_field(item, "dram_align", None)
+        l1align_raw = _get_field(item, "l1_align", None)
+        dmin = _parse_u64(dmin_raw, hw_dmin) if dmin_raw is not None else hw_dmin
+        dalign = _parse_u64(dalign_raw, hw_dalign) if dalign_raw is not None else hw_dalign
+        t_l1align = _parse_u64(l1align_raw, l1_align) if l1align_raw is not None else l1_align
+        spill_noc = _noc_channel_code(_get_field(item, "spill_noc_id", COLLECTIVE_CH_NOC1), COLLECTIVE_CH_NOC1)
+        load_noc = _noc_channel_code(_get_field(item, "load_noc_id", COLLECTIVE_CH_NOC0), COLLECTIVE_CH_NOC0)
+        load_guard_raw = _get_field(item, "load_guard_kind", None)
+        load_guard = _guard_code(load_guard_raw)
+
+        if any(
+            v is None
+            for v in (ab, ae, z1b, z1e, z2b, z2e, z3b, z3e, z4b, z4e, db, do, dmin, dalign, t_l1align)
+        ):
+            fail(1, "TIER3_MALFORMED", f"Tier3ActivationSpec {label} has negative or out-of-range fields")
+
+        ts = Tier3ActivationSpec(
+            arena_base=ab if ab is not None else 0,
+            arena_end=ae if ae is not None else 0,
+            z1_base=z1b if z1b is not None else 0,
+            z1_end=z1e if z1e is not None else 0,
+            z2_base=z2b if z2b is not None else 0,
+            z2_end=z2e if z2e is not None else 0,
+            z3_base=z3b if z3b is not None else 0,
+            z3_end=z3e if z3e is not None else 0,
+            z4_base=z4b if z4b is not None else 0,
+            z4_end=z4e if z4e is not None else 0,
+            spill_noc_id=spill_noc,
+            load_noc_id=load_noc,
+            load_guard_kind=load_guard,
+            dram_bytes=db if db is not None else 0,
+            dram_offset=do if do is not None else 0,
+            dram_min_req=dmin if dmin is not None else 0,
+            dram_align=dalign if dalign is not None else 0,
+            l1_align=t_l1align if t_l1align is not None else 0,
+        )
+        if not check_tier3_4zone_valid(spec, ts):
+            fail(
+                1,
+                "TIER3_4ZONE_OVERLAP_OR_UNALIGNED",
+                f"Tier3ActivationSpec {label} violates 4-Zone L1 monotonic disjointness or {ts.l1_align}-byte alignment",
+            )
+        if ts.spill_noc_id != COLLECTIVE_CH_NOC1:
+            fail(
+                2,
+                "TIER3_SPILL_WRONG_NOC",
+                f"Tier3ActivationSpec {label} spill DRAM WRITE must use NoC 1 (got {ts.spill_noc_id})",
+            )
+        if ts.load_noc_id != COLLECTIVE_CH_NOC0:
+            fail(
+                2,
+                "TIER3_LOAD_WRONG_NOC",
+                f"Tier3ActivationSpec {label} load DRAM READ must use NoC 0 (got {ts.load_noc_id})",
+            )
+        if req_global_landed and ts.load_guard_kind not in (GUARD_GLOBAL_LANDED, GUARD_GLOBAL_LANDED_NOC0):
+            fail(
+                2,
+                "TIER3_LOAD_MISSING_GUARD",
+                f"Tier3ActivationSpec {label} DRAM READ load requires GLOBAL_LANDED or GLOBAL_LANDED_NOC0 (got {load_guard_raw!r})",
+            )
+        dram_bad = (
+            ts.dram_min_req == 0
+            or ts.dram_min_req < hw_dmin
+            or ts.dram_align == 0
+            or hw_dalign == 0
+            or (ts.dram_align % hw_dalign) != 0
+            or ts.dram_bytes < ts.dram_min_req
+            or (ts.dram_bytes % ts.dram_align) != 0
+            or (ts.dram_offset % ts.dram_align) != 0
+            or (ts.dram_offset + ts.dram_bytes) > _U64_MAX
+        )
+        if dram_bad:
+            fail(
+                1,
+                "TIER3_DRAM_SYS1419_OR_ALIGN",
+                f"Tier3ActivationSpec {label} violates SYS-1419 >= {ts.dram_min_req} B or {ts.dram_align}-byte alignment "
+                f"(dram_bytes={ts.dram_bytes}, dram_offset={ts.dram_offset})",
+            )
+
     # Verify per-layer L1 buffer addresses reside inside the unified [scratch_base .. trisc0_base) data arena.
     lay = spec.l1_layout_defaults
     arena_lo, arena_hi = lay["scratch_base"], lay["trisc0_base"]
@@ -1157,6 +1517,83 @@ def verify_schedule_python(
             fail(2, "CB_MULTIPLE_PRODUCERS", f"TriscStepV2 step {step_lbl} violates single CB producer rule")
         if hz.require_bounded_waits and not bounded:
             fail(2, "UNBOUNDED_TRISC_WAIT", f"TriscStepV2 step {step_lbl} lacks bounded wait")
+
+    # Optional M3 48 KiB Double-Buffered Ping-Pong OverlayOpV2 (top-level or summary.overlays_v2).
+    raw_overlays_v2: List[Any] = []
+    attr_overlays_v2 = getattr(schedule, "overlays_v2", None)
+    if attr_overlays_v2:
+        raw_overlays_v2.extend(attr_overlays_v2)
+    if isinstance(schedule.summary, dict) and isinstance(schedule.summary.get("overlays_v2"), list):
+        raw_overlays_v2.extend(schedule.summary["overlays_v2"])
+
+    for idx, item in enumerate(raw_overlays_v2):
+        if not isinstance(item, (dict, OverlayOpV2)) and not hasattr(item, "slot0_addr"):
+            fail(2, "OVERLAY_V2_MALFORMED", f"Malformed overlays_v2 entry: {item!r}")
+            continue
+        step_idx_raw = _get_field(item, "step_idx", idx)
+        step_lbl = step_idx_raw if (_is_int(step_idx_raw) and step_idx_raw >= 0) else idx
+        slot_u = _parse_u64(_get_field(item, "slot_idx", 0), 0)
+        prev_u = _parse_u64(_get_field(item, "prev_executing_slot", 255), 255)
+        s0 = _parse_u64(_get_field(item, "slot0_addr", 0), 0)
+        s1 = _parse_u64(_get_field(item, "slot1_addr", 0), 0)
+        sb = _parse_u64(_get_field(item, "slot_bytes", 0), 0)
+        lb = _parse_u64(_get_field(item, "load_bytes", 0), 0)
+        l1e_raw = _get_field(item, "l1_end", None)
+        l1e = _parse_u64(l1e_raw, l1_end) if l1e_raw is not None else l1_end
+        emits_icache = bool(_get_field(item, "emits_icache_invalidate", False))
+
+        prev_oob = prev_u is None or prev_u > 255
+        if any(v is None for v in (slot_u, s0, s1, sb, lb, l1e)) or prev_oob:
+            fail(2, "OVERLAY_V2_MALFORMED", f"OverlayOpV2 step {step_lbl} has negative or out-of-range fields")
+
+        slot_val = slot_u if slot_u is not None else 255
+        slot_u8 = slot_val if slot_val <= 255 else 255
+        prev_u8 = prev_u if (prev_u is not None and prev_u <= 255) else 255
+        s0_u = s0 if s0 is not None else 0
+        s1_u = s1 if s1 is not None else 0
+        sb_u = sb if sb is not None else 0
+        lb_u = lb if lb is not None else 0
+        l1e_u = l1e if l1e is not None else l1_end
+
+        if slot_val > 1:
+            fail(2, "BH_OVERLAY_INVALID_SLOT", f"OverlayOpV2 step {step_lbl} invalid slot_idx={slot_val} (must be 0 or 1)")
+        elif slot_u8 == prev_u8:
+            fail(2, "BH_OVERLAY_CLOBBERS_ACTIVE_SLOT", f"OverlayOpV2 step {step_lbl} slot_idx={slot_u8} clobbers active prev_executing_slot={prev_u8}")
+        if sb_u == 0 or sb_u > BH_OVERLAY_SLOT_MAX_BYTES or lb_u == 0 or lb_u > sb_u:
+            fail(
+                2,
+                "BH_OVERLAY_SIZE_EXCEEDS_48K",
+                f"OverlayOpV2 step {step_lbl} load_bytes={lb_u} / slot_bytes={sb_u} violates 1..={BH_OVERLAY_SLOT_MAX_BYTES} B (48 KiB) limit",
+            )
+        s0_end = s0_u + sb_u
+        s1_end = s1_u + sb_u
+        slots_bad = (
+            l1_align == 0
+            or l1e_u > l1_end
+            or l1e_u < arc_hi
+            or s0_u < arc_hi
+            or s1_u < arc_hi
+            or s0_end > _U64_MAX
+            or s1_end > _U64_MAX
+            or s0_end > l1e_u
+            or s1_end > l1e_u
+            or (s0_u % l1_align) != 0
+            or (s1_u % l1_align) != 0
+            or (sb_u % l1_align) != 0
+            or _ranges_overlap(s0_u, s0_end, s1_u, s1_end)
+        )
+        if slots_bad:
+            fail(
+                2,
+                "BH_OVERLAY_SLOTS_OVERLAP_OR_UNALIGNED",
+                f"OverlayOpV2 step {step_lbl} slots [0x{s0_u:x}, +0x{sb_u:x}) and [0x{s1_u:x}, +0x{sb_u:x}) overlap, unaligned, or OOB",
+            )
+        if hz.require_overlay_icache_invalidate and not emits_icache:
+            fail(
+                2,
+                "BH_OVERLAY_V2_MISSING_ICACHE_INV",
+                f"OverlayOpV2 step {step_lbl} missing mandatory RISCV_IC_INVALIDATE",
+            )
 
     if len(violations) == l2_v_before:
         passed.append("L2_BLACKHOLE_SILICON_HAZARD_AND_PROTOCOL_SOUNDNESS")
@@ -1435,7 +1872,19 @@ def verify_schedule_python(
             if lyr.src1_l1_addr == 0 or lyr.src2_l1_addr == 0:
                 fail(4, "ATTN_MISSING_KV", f"Layer {lyr.name} FLASH_ATTN missing K/V L1 address")
             continue
-        if lyr.op_kind in ("NORM", "GATED_ACT", "IM2COL", "CONCAT_C"):
+        if lyr.op_kind in (
+            "NORM",
+            "GATED_ACT",
+            "IM2COL",
+            "CONCAT_C",
+            "POOL2D",
+            "RESIZE",
+            "GRID_SAMPLE",
+            "GATHER",
+            "ADARMS_NORM",
+            "DRAM_SPILL",
+            "DRAM_LOAD",
+        ):
             if lyr.op_kind == "GATED_ACT" and lyr.src1_l1_addr == 0:
                 fail(4, "GATED_MISSING_SRC1", f"Layer {lyr.name} GATED_ACT missing src1")
             if lyr.op_kind == "IM2COL":
@@ -1448,6 +1897,31 @@ def verify_schedule_python(
             if lyr.op_kind == "CONCAT_C":
                 if lyr.src1_l1_addr == 0 or lyr.concat_c0 + lyr.concat_c1 != lyr.n_logical:
                     fail(4, "CONCAT_INVALID_CHANNELS", f"Layer {lyr.name} invalid ConcatC channels")
+            if lyr.op_kind == "POOL2D":
+                if lyr.im2col_kh <= 0 or lyr.im2col_kw <= 0 or lyr.im2col_sh <= 0 or lyr.im2col_sw <= 0:
+                    fail(4, "POOL2D_INVALID_PARAMS", f"Layer {lyr.name} invalid Pool2d kernel/stride")
+                if lyr.m_logical != lyr.im2col_h_out * lyr.im2col_w_out:
+                    fail(4, "POOL2D_OUT_ROWS", f"Layer {lyr.name} Pool2d m_logical != h_out * w_out")
+                if lyr.n_logical != lyr.im2col_c_in:
+                    fail(4, "POOL2D_OUT_CHANNELS", f"Layer {lyr.name} Pool2d n_logical != c_in")
+            if lyr.op_kind == "RESIZE":
+                if lyr.im2col_h_out <= 0 or lyr.im2col_w_out <= 0 or lyr.im2col_c_in <= 0:
+                    fail(4, "RESIZE_INVALID_PARAMS", f"Layer {lyr.name} invalid Resize output shape")
+                if lyr.m_logical != lyr.im2col_h_out * lyr.im2col_w_out:
+                    fail(4, "RESIZE_OUT_ROWS", f"Layer {lyr.name} Resize m_logical != h_out * w_out")
+                if lyr.n_logical != lyr.im2col_c_in:
+                    fail(4, "RESIZE_OUT_CHANNELS", f"Layer {lyr.name} Resize n_logical != c_in")
+            if lyr.op_kind == "GRID_SAMPLE":
+                if lyr.src1_l1_addr == 0:
+                    fail(4, "GRID_SAMPLE_MISSING_GRID", f"Layer {lyr.name} GridSample missing grid L1 addr")
+                if lyr.m_logical != lyr.im2col_h_out * lyr.im2col_w_out:
+                    fail(4, "GRID_SAMPLE_OUT_ROWS", f"Layer {lyr.name} GridSample m_logical != h_out * w_out")
+            if lyr.op_kind == "GATHER":
+                if lyr.src1_l1_addr == 0 and lyr.aux_l1_bytes <= 0:
+                    fail(4, "GATHER_MISSING_SOURCE", f"Layer {lyr.name} Gather missing table/index source")
+            if lyr.op_kind in ("ADARMS_NORM", "DRAM_SPILL", "DRAM_LOAD"):
+                if lyr.m_logical <= 0 or lyr.n_logical <= 0:
+                    fail(4, "EXT_OP_INVALID_SHAPE", f"Layer {lyr.name} {lyr.op_kind} non-positive shape")
             continue
 
         if lyr.k_padded < lyr.k_logical or lyr.k_padded % k_mult != 0:
@@ -1632,6 +2106,107 @@ def verify_schedule_python(
             strip_bytes = total_rows * rb_u
             if total_rows > _U64_MAX or strip_bytes > _U64_MAX or strip_bytes > bud_u:
                 fail(4, "SPATIAL_HALO_L1_OVERFLOW", f"SpatialHalo {label} padded strip exceeds l1_budget={bud_u} B")
+
+    # Optional M3/M4 BFP2 + Block-16 Hadamard + Physical 16x16 Block-Sparsity specs
+    # (top-level or summary.bfp2_sparse_specs).
+    raw_bfp2: List[Any] = []
+    attr_bfp2 = getattr(schedule, "bfp2_sparse_specs", None)
+    if attr_bfp2:
+        raw_bfp2.extend(attr_bfp2)
+    if isinstance(schedule.summary, dict) and isinstance(schedule.summary.get("bfp2_sparse_specs"), list):
+        raw_bfp2.extend(schedule.summary["bfp2_sparse_specs"])
+
+    for idx, item in enumerate(raw_bfp2):
+        if not isinstance(item, (dict, Bfp2SparseSpec)) and not hasattr(item, "weight_fmt"):
+            fail(4, "BFP2_SPARSE_MALFORMED", f"Malformed bfp2_sparse_specs entry: {item!r}")
+            continue
+        label = str(_get_field(item, "layer_name", "") or f"bfp2_{idx}")
+        w_fmt_raw = _get_field(item, "weight_fmt", None)
+        w_fmt = _bfp2_weight_fmt_code(w_fmt_raw)
+        tot = _parse_u64(_get_field(item, "total_blocks", 0), 0)
+        act = _parse_u64(_get_field(item, "active_blocks", 0), 0)
+        had = _parse_u64(_get_field(item, "hadamard_block_dim", 0), 0)
+        sb = _parse_u64(_get_field(item, "strip_bytes", 0), 0)
+        kt = _parse_u64(_get_field(item, "k_tiles", 0), 0)
+
+        if any(v is None for v in (tot, act, had, sb, kt)):
+            fail(4, "BFP2_SPARSE_MALFORMED", f"Bfp2SparseSpec {label} has negative or out-of-range fields")
+
+        tot_u = tot if tot is not None else 0
+        act_u = act if act is not None else 0
+        had_u = had if had is not None else 0
+        sb_u = sb if sb is not None else 0
+        kt_u = kt if kt is not None else 0
+
+        if not bfp2_weight_format_valid(w_fmt):
+            fail(4, "BH_INVALID_BFP2_FORMAT", f"Bfp2SparseSpec {label} unsupported weight_fmt {w_fmt_raw!r} (expected BF16=5, BFP8=6, BFP4=7, BFP2=15)")
+        if kt_u < BH_BFP_K_TILE_MULT or (kt_u % BH_BFP_K_TILE_MULT) != 0:
+            fail(4, "BH_BFP2_INVALID_K_TILES", f"Bfp2SparseSpec {label} k_tiles={kt_u} must be >= 4 and multiple of 4")
+        if w_fmt == PACK_FMT_BFP2:
+            exp_bytes = kt_u * BH_BFP2_FACE_BYTES
+            if exp_bytes > _U64_MAX or sb_u != exp_bytes:
+                fail(
+                    4,
+                    "BH_BFP2_STRIP_BYTES_MISMATCH",
+                    f"Bfp2SparseSpec {label} BFP2 strip_bytes={sb_u} != k_tiles ({kt_u}) * 80",
+                )
+        elif sb_u == 0:
+            fail(4, "BH_BFP2_STRIP_BYTES_MISMATCH", f"Bfp2SparseSpec {label} strip_bytes must be > 0")
+        if had_u not in (0, BH_HADAMARD_BLOCK_DIM):
+            fail(4, "BH_HADAMARD_INVALID_DIM", f"Bfp2SparseSpec {label} hadamard_block_dim={had_u} must be 0 or 16 (H_16)")
+        emitted_oob = False
+        if tot_u == 0 or act_u > tot_u:
+            emitted_oob = True
+            fail(
+                4,
+                "BH_SPARSE_BLOCK_OOB",
+                f"Bfp2SparseSpec {label} active_blocks={act_u} / total_blocks={tot_u} violates 1 <= total and active <= total",
+            )
+
+        raw_idxs = _get_field(item, "block_indices", None)
+        if raw_idxs is not None:
+            if not isinstance(raw_idxs, list):
+                fail(4, "BFP2_SPARSE_MALFORMED", f"Bfp2SparseSpec {label} block_indices must be a list")
+            else:
+                parsed_idxs: List[int] = []
+                idx_malformed = False
+                for rv in raw_idxs:
+                    if rv is None:
+                        idx_malformed = True
+                    else:
+                        v = _parse_u64(rv, 0)
+                        if v is None:
+                            idx_malformed = True
+                        else:
+                            parsed_idxs.append(v)
+                if idx_malformed:
+                    fail(4, "BFP2_SPARSE_MALFORMED", f"Bfp2SparseSpec {label} block_indices contains null or negative values")
+                else:
+                    if len(parsed_idxs) != act_u:
+                        fail(
+                            4,
+                            "BH_SPARSE_BLOCK_INDEX_LEN_MISMATCH",
+                            f"Bfp2SparseSpec {label} block_indices len={len(parsed_idxs)} != active_blocks={act_u}",
+                        )
+                    oob_hit = False
+                    order_hit = False
+                    for i, v in enumerate(parsed_idxs):
+                        if v >= tot_u:
+                            oob_hit = True
+                        if i > 0 and parsed_idxs[i - 1] >= v:
+                            order_hit = True
+                    if oob_hit and not emitted_oob:
+                        fail(
+                            4,
+                            "BH_SPARSE_BLOCK_OOB",
+                            f"Bfp2SparseSpec {label} block_indices contains index >= total_blocks={tot_u}",
+                        )
+                    if order_hit:
+                        fail(
+                            4,
+                            "BH_SPARSE_BLOCK_INDICES_UNSORTED_OR_DUP",
+                            f"Bfp2SparseSpec {label} block_indices must be strictly increasing (sorted and unique)",
+                        )
 
     if len(violations) == l4_v_before:
         passed.append("L4_TENSOR_SEMANTIC_EQUIVALENCE")

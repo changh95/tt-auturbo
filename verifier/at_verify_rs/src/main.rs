@@ -5,13 +5,15 @@
 //!   at-verify-rs --spec targets/blackhole_p150/spec.json --schedule model.atschedule.json [--graph model.atgraph.json] [--json]
 
 use at_verify_rs::kernel::{
-    self, CollectiveEdge, L1Frame, NocOp, OverlayOp, Region, ShardSpan, SpatialHaloSpec, StageCap,
-    StaticLoopSpec, SubgridBarrier, Summa2DSpec, TargetSpecCore, TileMask, TriscStep, TriscStepV2,
-    AT_MAX_TILES, BH_BFP_K_TILE_MULT, BH_BFP_MAX_SUBSTRIP_K_TILES, BH_DST_HALF_MAX_ROWS,
-    BH_REPLAY_BUF_MAX, BH_SETADCXX_MAX_ROWS, BH_SETADCXX_ROW_MULT, CAP_APPEND_SLICE, CAP_NONE,
-    CAP_PING_PONG, CAP_RO, CAP_WO, COLLECTIVE_CH_CREDIT, COLLECTIVE_CH_NOC0, COLLECTIVE_CH_NOC1,
-    GUARD_GLOBAL_LANDED, GUARD_GLOBAL_LANDED_NOC0, GUARD_GLOBAL_LANDED_NOC1, GUARD_NONE,
-    GUARD_OUTSTANDING_ID, GUARD_WR_ACK, NOC_DIR_MCAST, NOC_DIR_READ, NOC_DIR_WRITE, PACK_FMT_BF16,
+    self, Bfp2SparseSpec, CollectiveEdge, L1Frame, NocOp, OverlayOp, OverlayOpV2, Region,
+    ShardSpan, SpatialHaloSpec, StageCap, StaticLoopSpec, SubgridBarrier, Summa2DSpec,
+    TargetSpecCore, Tier3ActivationSpec, TileMask, TriscStep, TriscStepV2, AT_MAX_TILES,
+    BH_BFP2_FACE_BYTES, BH_BFP_K_TILE_MULT, BH_BFP_MAX_SUBSTRIP_K_TILES, BH_DST_HALF_MAX_ROWS,
+    BH_HADAMARD_BLOCK_DIM, BH_OVERLAY_SLOT_MAX_BYTES, BH_REPLAY_BUF_MAX, BH_SETADCXX_MAX_ROWS,
+    BH_SETADCXX_ROW_MULT, CAP_APPEND_SLICE, CAP_NONE, CAP_PING_PONG, CAP_RO, CAP_WO,
+    COLLECTIVE_CH_CREDIT, COLLECTIVE_CH_NOC0, COLLECTIVE_CH_NOC1, GUARD_GLOBAL_LANDED,
+    GUARD_GLOBAL_LANDED_NOC0, GUARD_GLOBAL_LANDED_NOC1, GUARD_NONE, GUARD_OUTSTANDING_ID,
+    GUARD_WR_ACK, NOC_DIR_MCAST, NOC_DIR_READ, NOC_DIR_WRITE, PACK_FMT_BF16, PACK_FMT_BFP2,
     PACK_FMT_BFP4, PACK_FMT_BFP8, PACK_FMT_FP32,
 };
 use serde::{Deserialize, Serialize};
@@ -237,8 +239,96 @@ struct SpatialHaloJson {
     l1_budget: serde_json::Value,
 }
 
+#[derive(Debug, Deserialize, Clone)]
+struct OverlayOpV2Json {
+    #[serde(default)]
+    step_idx: i64,
+    #[serde(default)]
+    slot_idx: serde_json::Value,
+    #[serde(default = "default_u8_max_val")]
+    prev_executing_slot: serde_json::Value,
+    #[serde(default)]
+    slot0_addr: serde_json::Value,
+    #[serde(default)]
+    slot1_addr: serde_json::Value,
+    #[serde(default)]
+    slot_bytes: serde_json::Value,
+    #[serde(default)]
+    load_bytes: serde_json::Value,
+    #[serde(default)]
+    emits_icache_invalidate: bool,
+    #[serde(default)]
+    l1_end: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct Tier3ActivationJson {
+    #[serde(default)]
+    tensor_name: String,
+    #[serde(default)]
+    arena_base: Option<serde_json::Value>,
+    #[serde(default)]
+    arena_end: Option<serde_json::Value>,
+    #[serde(default)]
+    z1_base: serde_json::Value,
+    #[serde(default)]
+    z1_end: serde_json::Value,
+    #[serde(default)]
+    z2_base: serde_json::Value,
+    #[serde(default)]
+    z2_end: serde_json::Value,
+    #[serde(default)]
+    z3_base: serde_json::Value,
+    #[serde(default)]
+    z3_end: serde_json::Value,
+    #[serde(default)]
+    z4_base: serde_json::Value,
+    #[serde(default)]
+    z4_end: serde_json::Value,
+    #[serde(default = "default_one_val")]
+    spill_noc_id: serde_json::Value,
+    #[serde(default)]
+    load_noc_id: serde_json::Value,
+    #[serde(default)]
+    load_guard_kind: serde_json::Value,
+    #[serde(default)]
+    dram_bytes: serde_json::Value,
+    #[serde(default)]
+    dram_offset: serde_json::Value,
+    #[serde(default)]
+    dram_min_req: Option<serde_json::Value>,
+    #[serde(default)]
+    dram_align: Option<serde_json::Value>,
+    #[serde(default)]
+    l1_align: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct Bfp2SparseJson {
+    #[serde(default)]
+    layer_name: String,
+    #[serde(default)]
+    weight_fmt: serde_json::Value,
+    #[serde(default)]
+    total_blocks: serde_json::Value,
+    #[serde(default)]
+    active_blocks: serde_json::Value,
+    #[serde(default)]
+    hadamard_block_dim: serde_json::Value,
+    #[serde(default)]
+    strip_bytes: serde_json::Value,
+    #[serde(default)]
+    k_tiles: serde_json::Value,
+    #[serde(default)]
+    block_indices: Option<Vec<serde_json::Value>>,
+}
+
 fn default_one_val() -> serde_json::Value {
     serde_json::Value::from(1u64)
+}
+
+fn default_u8_max_val() -> serde_json::Value {
+    serde_json::Value::from(255u64)
 }
 
 /// Parses a JSON integer into `Ok(u64)`, distinguishing null (default 0), negative, or >u64::MAX.
@@ -286,6 +376,12 @@ struct ScheduleJson {
     summa_2d_plans: Vec<Summa2DJson>,
     #[serde(default)]
     spatial_halos: Vec<SpatialHaloJson>,
+    #[serde(default)]
+    overlays_v2: Vec<OverlayOpV2Json>,
+    #[serde(default)]
+    tier3_activations: Vec<Tier3ActivationJson>,
+    #[serde(default)]
+    bfp2_sparse_specs: Vec<Bfp2SparseJson>,
     #[serde(default)]
     summary: serde_json::Value,
 }
@@ -542,6 +638,41 @@ fn pack_fmt_code(v: &serde_json::Value) -> u8 {
             "BF16" | "BFLOAT16" => PACK_FMT_BF16,
             "BFP8" | "BFP8_B" => PACK_FMT_BFP8,
             "BFP4" | "BFP4_B" => PACK_FMT_BFP4,
+            _ => 255,
+        };
+    }
+    255
+}
+
+fn guard_code_val(v: &serde_json::Value) -> u8 {
+    if v.is_null() {
+        return GUARD_NONE;
+    }
+    if let Some(n) = v.as_i64() {
+        if (0..=254).contains(&n) {
+            return n as u8;
+        }
+        return 255;
+    }
+    if let Some(s) = v.as_str() {
+        return guard_code(&s.trim().to_ascii_uppercase());
+    }
+    255
+}
+
+fn bfp2_weight_fmt_code(v: &serde_json::Value) -> u8 {
+    if let Some(n) = v.as_i64() {
+        if (0..=254).contains(&n) {
+            return n as u8;
+        }
+        return 255;
+    }
+    if let Some(s) = v.as_str() {
+        return match s.trim().to_ascii_uppercase().as_str() {
+            "BF16" | "BFLOAT16" => PACK_FMT_BF16,
+            "BFP8" | "BFP8_B" => PACK_FMT_BFP8,
+            "BFP4" | "BFP4_B" => PACK_FMT_BFP4,
+            "BFP2" | "BFP2_B" => PACK_FMT_BFP2,
             _ => 255,
         };
     }
@@ -1077,6 +1208,157 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
         });
     }
 
+    // Optional M3 Tier-3 4-Zone L1 + GDDR6 activation streaming specs (top-level or summary.tier3_activations).
+    let mut raw_tier3: Vec<Tier3ActivationJson> = sched.tier3_activations.clone();
+    if let Some(arr) = sched.summary.get("tier3_activations").and_then(|v| v.as_array()) {
+        for item in arr {
+            match serde_json::from_value::<Tier3ActivationJson>(item.clone()) {
+                Ok(parsed) => raw_tier3.push(parsed),
+                Err(e) => {
+                    fail!(1, "TIER3_MALFORMED", format!("Malformed summary.tier3_activations entry: {}", e));
+                }
+            }
+        }
+    }
+    let default_arena_base = *spec.l1_layout_defaults.get("scratch_base").unwrap_or(&0x03_0000);
+    let default_arena_end = *spec.l1_layout_defaults.get("trisc0_base").unwrap_or(&0x16_E000);
+    let mut core_tier3_activations: Vec<Tier3ActivationSpec> = Vec::with_capacity(raw_tier3.len());
+    for (idx, t) in raw_tier3.iter().enumerate() {
+        let label = if t.tensor_name.is_empty() {
+            format!("tier3_{}", idx)
+        } else {
+            t.tensor_name.clone()
+        };
+        let ab_res = match &t.arena_base {
+            Some(v) => parse_json_u64(v, default_arena_base),
+            None => Ok(default_arena_base),
+        };
+        let ae_res = match &t.arena_end {
+            Some(v) => parse_json_u64(v, default_arena_end),
+            None => Ok(default_arena_end),
+        };
+        let z1b_res = parse_json_u64(&t.z1_base, 0);
+        let z1e_res = parse_json_u64(&t.z1_end, 0);
+        let z2b_res = parse_json_u64(&t.z2_base, 0);
+        let z2e_res = parse_json_u64(&t.z2_end, 0);
+        let z3b_res = parse_json_u64(&t.z3_base, 0);
+        let z3e_res = parse_json_u64(&t.z3_end, 0);
+        let z4b_res = parse_json_u64(&t.z4_base, 0);
+        let z4e_res = parse_json_u64(&t.z4_end, 0);
+        let db_res = parse_json_u64(&t.dram_bytes, 0);
+        let do_res = parse_json_u64(&t.dram_offset, 0);
+        let dmin_res = match &t.dram_min_req {
+            Some(v) => parse_json_u64(v, spec.memory.dram_min_req_bytes),
+            None => Ok(spec.memory.dram_min_req_bytes),
+        };
+        let dalign_res = match &t.dram_align {
+            Some(v) => parse_json_u64(v, spec.memory.dram_align_bytes),
+            None => Ok(spec.memory.dram_align_bytes),
+        };
+        let l1align_res = match &t.l1_align {
+            Some(v) => parse_json_u64(v, spec.memory.l1_align_bytes),
+            None => Ok(spec.memory.l1_align_bytes),
+        };
+        let spill_noc = noc_channel_code(&t.spill_noc_id, COLLECTIVE_CH_NOC1);
+        let load_noc = noc_channel_code(&t.load_noc_id, COLLECTIVE_CH_NOC0);
+        let load_guard = guard_code_val(&t.load_guard_kind);
+
+        let mut t_bad = false;
+        if ab_res.is_err()
+            || ae_res.is_err()
+            || z1b_res.is_err()
+            || z1e_res.is_err()
+            || z2b_res.is_err()
+            || z2e_res.is_err()
+            || z3b_res.is_err()
+            || z3e_res.is_err()
+            || z4b_res.is_err()
+            || z4e_res.is_err()
+            || db_res.is_err()
+            || do_res.is_err()
+            || dmin_res.is_err()
+            || dalign_res.is_err()
+            || l1align_res.is_err()
+        {
+            t_bad = true;
+            fail!(1, "TIER3_MALFORMED", format!("Tier3ActivationSpec {} has negative or out-of-range fields", label));
+        }
+
+        let ts = Tier3ActivationSpec {
+            arena_base: ab_res.unwrap_or(0),
+            arena_end: ae_res.unwrap_or(0),
+            z1_base: z1b_res.unwrap_or(0),
+            z1_end: z1e_res.unwrap_or(0),
+            z2_base: z2b_res.unwrap_or(0),
+            z2_end: z2e_res.unwrap_or(0),
+            z3_base: z3b_res.unwrap_or(0),
+            z3_end: z3e_res.unwrap_or(0),
+            z4_base: z4b_res.unwrap_or(0),
+            z4_end: z4e_res.unwrap_or(0),
+            spill_noc_id: spill_noc,
+            load_noc_id: load_noc,
+            load_guard_kind: load_guard,
+            dram_bytes: db_res.unwrap_or(0),
+            dram_offset: do_res.unwrap_or(0),
+            dram_min_req: dmin_res.unwrap_or(0),
+            dram_align: dalign_res.unwrap_or(0),
+            l1_align: l1align_res.unwrap_or(0),
+        };
+        if !kernel::check_tier3_4zone_valid(&core_spec, &ts) {
+            fail!(
+                1,
+                "TIER3_4ZONE_OVERLAP_OR_UNALIGNED",
+                format!("Tier3ActivationSpec {} violates 4-Zone L1 monotonic disjointness or {}-byte alignment", label, ts.l1_align),
+            );
+        }
+        if ts.spill_noc_id != COLLECTIVE_CH_NOC1 {
+            fail!(
+                2,
+                "TIER3_SPILL_WRONG_NOC",
+                format!("Tier3ActivationSpec {} spill DRAM WRITE must use NoC 1 (got {})", label, ts.spill_noc_id),
+            );
+        }
+        if ts.load_noc_id != COLLECTIVE_CH_NOC0 {
+            fail!(
+                2,
+                "TIER3_LOAD_WRONG_NOC",
+                format!("Tier3ActivationSpec {} load DRAM READ must use NoC 0 (got {})", label, ts.load_noc_id),
+            );
+        }
+        if core_spec.require_global_landed
+            && !(ts.load_guard_kind == GUARD_GLOBAL_LANDED || ts.load_guard_kind == GUARD_GLOBAL_LANDED_NOC0)
+        {
+            fail!(
+                2,
+                "TIER3_LOAD_MISSING_GUARD",
+                format!("Tier3ActivationSpec {} DRAM READ load requires GLOBAL_LANDED or GLOBAL_LANDED_NOC0 (got {:?})", label, t.load_guard_kind),
+            );
+        }
+        let dram_bad = ts.dram_min_req == 0
+            || ts.dram_min_req < core_spec.dram_min_req
+            || ts.dram_align == 0
+            || core_spec.dram_align == 0
+            || (ts.dram_align % core_spec.dram_align) != 0
+            || ts.dram_bytes < ts.dram_min_req
+            || (ts.dram_bytes % ts.dram_align) != 0
+            || (ts.dram_offset % ts.dram_align) != 0
+            || ts.dram_offset.checked_add(ts.dram_bytes).is_none();
+        if dram_bad {
+            fail!(
+                1,
+                "TIER3_DRAM_SYS1419_OR_ALIGN",
+                format!(
+                    "Tier3ActivationSpec {} violates SYS-1419 >= {} B or {}-byte alignment (dram_bytes={}, dram_offset={})",
+                    label, ts.dram_min_req, ts.dram_align, ts.dram_bytes, ts.dram_offset
+                ),
+            );
+        }
+        core_tier3_activations.push(Tier3ActivationSpec {
+            spill_noc_id: if t_bad { 255 } else { ts.spill_noc_id },
+            ..ts
+        });
+    }
+
     let arena_lo = *spec.l1_layout_defaults.get("scratch_base").unwrap_or(&0x03_0000) as i64;
     let arena_hi = *spec.l1_layout_defaults.get("trisc0_base").unwrap_or(&0x16_E000) as i64;
     for lyr in &sched.layers {
@@ -1403,6 +1685,109 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
             bounded_wait: st.bounded_wait,
         });
     }
+
+    // Optional M3 48 KiB Double-Buffered Ping-Pong OverlayOpV2 (top-level or summary.overlays_v2).
+    let mut raw_overlays_v2: Vec<OverlayOpV2Json> = sched.overlays_v2.clone();
+    if let Some(arr) = sched.summary.get("overlays_v2").and_then(|v| v.as_array()) {
+        for item in arr {
+            match serde_json::from_value::<OverlayOpV2Json>(item.clone()) {
+                Ok(parsed) => raw_overlays_v2.push(parsed),
+                Err(e) => {
+                    fail!(2, "OVERLAY_V2_MALFORMED", format!("Malformed summary.overlays_v2 entry: {}", e));
+                }
+            }
+        }
+    }
+    let mut core_overlays_v2: Vec<OverlayOpV2> = Vec::with_capacity(raw_overlays_v2.len());
+    for (idx, ov) in raw_overlays_v2.iter().enumerate() {
+        let step_lbl = if ov.step_idx >= 0 { ov.step_idx } else { idx as i64 };
+        let slot_res = parse_json_u64(&ov.slot_idx, 0);
+        let prev_res = parse_json_u64(&ov.prev_executing_slot, 255);
+        let s0_res = parse_json_u64(&ov.slot0_addr, 0);
+        let s1_res = parse_json_u64(&ov.slot1_addr, 0);
+        let sb_res = parse_json_u64(&ov.slot_bytes, 0);
+        let lb_res = parse_json_u64(&ov.load_bytes, 0);
+        let l1e_res = match &ov.l1_end {
+            Some(v) => parse_json_u64(v, spec.memory.l1_end_addr),
+            None => Ok(spec.memory.l1_end_addr),
+        };
+
+        let mut ov_bad = false;
+        let prev_oob = prev_res.as_ref().map_or(true, |&v| v > 255);
+        if slot_res.is_err()
+            || prev_oob
+            || s0_res.is_err()
+            || s1_res.is_err()
+            || sb_res.is_err()
+            || lb_res.is_err()
+            || l1e_res.is_err()
+        {
+            ov_bad = true;
+            fail!(2, "OVERLAY_V2_MALFORMED", format!("OverlayOpV2 step {} has negative or out-of-range fields", step_lbl));
+        }
+        let slot_u64 = slot_res.unwrap_or(255);
+        let slot_u8 = if slot_u64 <= 255 { slot_u64 as u8 } else { 255 };
+        let prev_u8 = prev_res.ok().filter(|&v| v <= 255).map_or(255, |v| v as u8);
+        let s0 = s0_res.unwrap_or(0);
+        let s1 = s1_res.unwrap_or(0);
+        let sb = sb_res.unwrap_or(0);
+        let lb = lb_res.unwrap_or(0);
+        let l1e = l1e_res.unwrap_or(spec.memory.l1_end_addr);
+
+        if slot_u64 > 1 {
+            fail!(2, "BH_OVERLAY_INVALID_SLOT", format!("OverlayOpV2 step {} invalid slot_idx={} (must be 0 or 1)", step_lbl, slot_u64));
+        } else if slot_u8 == prev_u8 {
+            fail!(2, "BH_OVERLAY_CLOBBERS_ACTIVE_SLOT", format!("OverlayOpV2 step {} slot_idx={} clobbers active prev_executing_slot={}", step_lbl, slot_u8, prev_u8));
+        }
+        if sb == 0 || sb > BH_OVERLAY_SLOT_MAX_BYTES || lb == 0 || lb > sb {
+            fail!(
+                2,
+                "BH_OVERLAY_SIZE_EXCEEDS_48K",
+                format!("OverlayOpV2 step {} load_bytes={} / slot_bytes={} violates 1..={} B (48 KiB) limit", step_lbl, lb, sb, BH_OVERLAY_SLOT_MAX_BYTES),
+            );
+        }
+        let align = core_spec.l1_align;
+        let s0_end = s0.checked_add(sb);
+        let s1_end = s1.checked_add(sb);
+        let slots_bad = align == 0
+            || l1e > core_spec.l1_bytes
+            || l1e < core_spec.arc_hi
+            || s0 < core_spec.arc_hi
+            || s1 < core_spec.arc_hi
+            || s0_end.map_or(true, |e| e > l1e)
+            || s1_end.map_or(true, |e| e > l1e)
+            || (s0 % align) != 0
+            || (s1 % align) != 0
+            || (sb % align) != 0
+            || match (s0_end, s1_end) {
+                (Some(e0), Some(e1)) => !kernel::ranges_disjoint(s0, e0, s1, e1),
+                _ => true,
+            };
+        if slots_bad {
+            fail!(
+                2,
+                "BH_OVERLAY_SLOTS_OVERLAP_OR_UNALIGNED",
+                format!("OverlayOpV2 step {} slots [0x{:x}, +0x{:x}) and [0x{:x}, +0x{:x}) overlap, unaligned, or OOB", step_lbl, s0, sb, s1, sb),
+            );
+        }
+        if core_spec.require_overlay_icache && !ov.emits_icache_invalidate {
+            fail!(
+                2,
+                "BH_OVERLAY_V2_MISSING_ICACHE_INV",
+                format!("OverlayOpV2 step {} missing mandatory RISCV_IC_INVALIDATE", step_lbl),
+            );
+        }
+        core_overlays_v2.push(OverlayOpV2 {
+            slot_idx: if ov_bad { 255 } else { slot_u8 },
+            prev_executing_slot: prev_u8,
+            slot0_addr: s0,
+            slot1_addr: s1,
+            slot_bytes: sb,
+            load_bytes: lb,
+            emits_icache_invalidate: ov.emits_icache_invalidate,
+            l1_end: l1e,
+        });
+    }
     if violations.len() == l2_v_before {
         passed.push("L2_BLACKHOLE_SILICON_HAZARD_AND_PROTOCOL_SOUNDNESS".to_string());
     }
@@ -1722,7 +2107,8 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
                 }
                 continue;
             }
-            "NORM" | "GATED_ACT" | "IM2COL" | "CONCAT_C" => {
+            "NORM" | "GATED_ACT" | "IM2COL" | "CONCAT_C" | "POOL2D" | "RESIZE"
+            | "GRID_SAMPLE" | "GATHER" | "ADARMS_NORM" | "DRAM_SPILL" | "DRAM_LOAD" => {
                 if lyr.op_kind == "GATED_ACT" && lyr.src1_l1_addr == 0 {
                     fail!(4, "GATED_MISSING_SRC1", format!("Layer {} GATED_ACT missing src1", lyr.name));
                 }
@@ -1740,6 +2126,46 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
                 if lyr.op_kind == "CONCAT_C" {
                     if lyr.src1_l1_addr == 0 || lyr.concat_c0 + lyr.concat_c1 != lyr.n_logical {
                         fail!(4, "CONCAT_INVALID_CHANNELS", format!("Layer {} invalid ConcatC channels", lyr.name));
+                    }
+                }
+                if lyr.op_kind == "POOL2D" {
+                    if lyr.im2col_kh <= 0 || lyr.im2col_kw <= 0 || lyr.im2col_sh <= 0 || lyr.im2col_sw <= 0 {
+                        fail!(4, "POOL2D_INVALID_PARAMS", format!("Layer {} invalid Pool2d kernel/stride", lyr.name));
+                    }
+                    if lyr.m_logical != lyr.im2col_h_out * lyr.im2col_w_out {
+                        fail!(4, "POOL2D_OUT_ROWS", format!("Layer {} Pool2d m_logical != h_out * w_out", lyr.name));
+                    }
+                    if lyr.n_logical != lyr.im2col_c_in {
+                        fail!(4, "POOL2D_OUT_CHANNELS", format!("Layer {} Pool2d n_logical != c_in", lyr.name));
+                    }
+                }
+                if lyr.op_kind == "RESIZE" {
+                    if lyr.im2col_h_out <= 0 || lyr.im2col_w_out <= 0 || lyr.im2col_c_in <= 0 {
+                        fail!(4, "RESIZE_INVALID_PARAMS", format!("Layer {} invalid Resize output shape", lyr.name));
+                    }
+                    if lyr.m_logical != lyr.im2col_h_out * lyr.im2col_w_out {
+                        fail!(4, "RESIZE_OUT_ROWS", format!("Layer {} Resize m_logical != h_out * w_out", lyr.name));
+                    }
+                    if lyr.n_logical != lyr.im2col_c_in {
+                        fail!(4, "RESIZE_OUT_CHANNELS", format!("Layer {} Resize n_logical != c_in", lyr.name));
+                    }
+                }
+                if lyr.op_kind == "GRID_SAMPLE" {
+                    if lyr.src1_l1_addr == 0 {
+                        fail!(4, "GRID_SAMPLE_MISSING_GRID", format!("Layer {} GridSample missing grid L1 addr", lyr.name));
+                    }
+                    if lyr.m_logical != lyr.im2col_h_out * lyr.im2col_w_out {
+                        fail!(4, "GRID_SAMPLE_OUT_ROWS", format!("Layer {} GridSample m_logical != h_out * w_out", lyr.name));
+                    }
+                }
+                if lyr.op_kind == "GATHER" {
+                    if lyr.src1_l1_addr == 0 && lyr.aux_l1_bytes <= 0 {
+                        fail!(4, "GATHER_MISSING_SOURCE", format!("Layer {} Gather missing table/index source", lyr.name));
+                    }
+                }
+                if matches!(lyr.op_kind.as_str(), "ADARMS_NORM" | "DRAM_SPILL" | "DRAM_LOAD") {
+                    if lyr.m_logical <= 0 || lyr.n_logical <= 0 {
+                        fail!(4, "EXT_OP_INVALID_SHAPE", format!("Layer {} {} non-positive shape", lyr.name, lyr.op_kind));
                     }
                 }
                 continue;
@@ -2045,16 +2471,166 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
         });
     }
 
+    // Optional M3/M4 BFP2 + Block-16 Hadamard + Physical 16x16 Block-Sparsity specs
+    // (top-level or summary.bfp2_sparse_specs).
+    let mut raw_bfp2: Vec<Bfp2SparseJson> = sched.bfp2_sparse_specs.clone();
+    if let Some(arr) = sched.summary.get("bfp2_sparse_specs").and_then(|v| v.as_array()) {
+        for item in arr {
+            match serde_json::from_value::<Bfp2SparseJson>(item.clone()) {
+                Ok(parsed) => raw_bfp2.push(parsed),
+                Err(e) => {
+                    fail!(4, "BFP2_SPARSE_MALFORMED", format!("Malformed summary.bfp2_sparse_specs entry: {}", e));
+                }
+            }
+        }
+    }
+    let mut core_bfp2_sparse_specs: Vec<Bfp2SparseSpec> = Vec::with_capacity(raw_bfp2.len());
+    let mut core_sparse_block_plans_owned: Vec<(u64, u64, Vec<u64>)> = Vec::new();
+    for (idx, sp) in raw_bfp2.iter().enumerate() {
+        let label = if sp.layer_name.is_empty() {
+            format!("bfp2_{}", idx)
+        } else {
+            sp.layer_name.clone()
+        };
+        let w_fmt = bfp2_weight_fmt_code(&sp.weight_fmt);
+        let tot_res = parse_json_u64(&sp.total_blocks, 0);
+        let act_res = parse_json_u64(&sp.active_blocks, 0);
+        let had_res = parse_json_u64(&sp.hadamard_block_dim, 0);
+        let sb_res = parse_json_u64(&sp.strip_bytes, 0);
+        let kt_res = parse_json_u64(&sp.k_tiles, 0);
+
+        let mut sp_bad = false;
+        if tot_res.is_err()
+            || act_res.is_err()
+            || had_res.is_err()
+            || sb_res.is_err()
+            || kt_res.is_err()
+        {
+            sp_bad = true;
+            fail!(4, "BFP2_SPARSE_MALFORMED", format!("Bfp2SparseSpec {} has negative or out-of-range fields", label));
+        }
+        let total_blocks = tot_res.unwrap_or(0);
+        let active_blocks = act_res.unwrap_or(0);
+        let hadamard_block_dim = had_res.unwrap_or(0);
+        let strip_bytes = sb_res.unwrap_or(0);
+        let k_tiles = kt_res.unwrap_or(0);
+
+        if !kernel::bfp2_weight_format_valid(w_fmt) {
+            fail!(4, "BH_INVALID_BFP2_FORMAT", format!("Bfp2SparseSpec {} unsupported weight_fmt {:?} (expected BF16=5, BFP8=6, BFP4=7, BFP2=15)", label, sp.weight_fmt));
+        }
+        if k_tiles < BH_BFP_K_TILE_MULT || (k_tiles % BH_BFP_K_TILE_MULT) != 0 {
+            fail!(4, "BH_BFP2_INVALID_K_TILES", format!("Bfp2SparseSpec {} k_tiles={} must be >= 4 and multiple of 4", label, k_tiles));
+        }
+        if w_fmt == PACK_FMT_BFP2 {
+            let exp_opt = k_tiles.checked_mul(BH_BFP2_FACE_BYTES);
+            if exp_opt.map_or(true, |exp| strip_bytes != exp) {
+                fail!(
+                    4,
+                    "BH_BFP2_STRIP_BYTES_MISMATCH",
+                    format!("Bfp2SparseSpec {} BFP2 strip_bytes={} != k_tiles ({}) * 80", label, strip_bytes, k_tiles),
+                );
+            }
+        } else if strip_bytes == 0 {
+            fail!(
+                4,
+                "BH_BFP2_STRIP_BYTES_MISMATCH",
+                format!("Bfp2SparseSpec {} strip_bytes must be > 0", label),
+            );
+        }
+        if hadamard_block_dim != 0 && hadamard_block_dim != BH_HADAMARD_BLOCK_DIM {
+            fail!(
+                4,
+                "BH_HADAMARD_INVALID_DIM",
+                format!("Bfp2SparseSpec {} hadamard_block_dim={} must be 0 or 16 (H_16)", label, hadamard_block_dim),
+            );
+        }
+        let mut emitted_oob = false;
+        if total_blocks == 0 || active_blocks > total_blocks {
+            emitted_oob = true;
+            fail!(
+                4,
+                "BH_SPARSE_BLOCK_OOB",
+                format!("Bfp2SparseSpec {} active_blocks={} / total_blocks={} violates 1 <= total and active <= total", label, active_blocks, total_blocks),
+            );
+        }
+        if let Some(ref raw_idxs) = sp.block_indices {
+            let mut parsed_idxs: Vec<u64> = Vec::with_capacity(raw_idxs.len());
+            let mut idx_malformed = false;
+            for rv in raw_idxs {
+                if rv.is_null() {
+                    idx_malformed = true;
+                } else {
+                    match parse_json_u64(rv, 0) {
+                        Ok(v) => parsed_idxs.push(v),
+                        Err(_) => idx_malformed = true,
+                    }
+                }
+            }
+            if idx_malformed {
+                fail!(4, "BFP2_SPARSE_MALFORMED", format!("Bfp2SparseSpec {} block_indices contains null or negative values", label));
+            } else {
+                if (parsed_idxs.len() as u64) != active_blocks {
+                    fail!(
+                        4,
+                        "BH_SPARSE_BLOCK_INDEX_LEN_MISMATCH",
+                        format!("Bfp2SparseSpec {} block_indices len={} != active_blocks={}", label, parsed_idxs.len(), active_blocks),
+                    );
+                }
+                let mut oob_hit = false;
+                let mut order_hit = false;
+                for i in 0..parsed_idxs.len() {
+                    if parsed_idxs[i] >= total_blocks {
+                        oob_hit = true;
+                    }
+                    if i > 0 && parsed_idxs[i - 1] >= parsed_idxs[i] {
+                        order_hit = true;
+                    }
+                }
+                if oob_hit && !emitted_oob {
+                    fail!(
+                        4,
+                        "BH_SPARSE_BLOCK_OOB",
+                        format!("Bfp2SparseSpec {} block_indices contains index >= total_blocks={}", label, total_blocks),
+                    );
+                }
+                if order_hit {
+                    fail!(
+                        4,
+                        "BH_SPARSE_BLOCK_INDICES_UNSORTED_OR_DUP",
+                        format!("Bfp2SparseSpec {} block_indices must be strictly increasing (sorted and unique)", label),
+                    );
+                }
+            }
+            core_sparse_block_plans_owned.push((
+                if idx_malformed { 0 } else { total_blocks },
+                active_blocks,
+                parsed_idxs,
+            ));
+        }
+        core_bfp2_sparse_specs.push(Bfp2SparseSpec {
+            weight_fmt: if sp_bad { 255 } else { w_fmt },
+            total_blocks,
+            active_blocks,
+            hadamard_block_dim,
+            strip_bytes,
+            k_tiles,
+        });
+    }
+
     if violations.len() == l4_v_before {
         passed.push("L4_TENSOR_SEMANTIC_EQUIVALENCE".to_string());
     }
 
-    // Double-check against the Kani+Verus-proved v0.3 core decision kernel.
+    // Double-check against the Kani+Verus-proved v0.4 core decision kernel.
     let core_shard_refs: Vec<(u64, &[ShardSpan])> = core_shard_plans_owned
         .iter()
         .map(|(exp, vec)| (*exp, vec.as_slice()))
         .collect();
-    let core_ok = kernel::verify_core_schedule_v3(
+    let core_sparse_block_refs: Vec<(u64, u64, &[u64])> = core_sparse_block_plans_owned
+        .iter()
+        .map(|(tot, act, vec)| (*tot, *act, vec.as_slice()))
+        .collect();
+    let core_ok = kernel::verify_core_schedule_v4(
         &core_spec,
         &core_frame,
         sched.batch_size.max(0) as u64,
@@ -2066,6 +2642,8 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
         &core_triscs,
         &core_triscs_v2,
         &core_overlays,
+        &core_overlays_v2,
+        &core_tier3_activations,
         &core_barriers,
         &core_subgrid_barriers,
         core_dag_num_nodes,
@@ -2073,6 +2651,8 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
         &core_dag_edges,
         &core_summa_plans,
         &core_spatial_halos,
+        &core_bfp2_sparse_specs,
+        &core_sparse_block_refs,
         &core_shard_refs,
     );
     if !core_ok && violations.is_empty() {

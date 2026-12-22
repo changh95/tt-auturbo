@@ -17,6 +17,7 @@ execution families into ONE Descriptor-Driven Persistent Megakernel schedule:
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
@@ -40,7 +41,7 @@ from emitter.sfpu_codegen import (
     sub,
     var,
 )
-from ir.at_graph import ATGraph, OpNode
+from ir.at_graph import ATGraph, OpNode, TensorDesc
 from ir.at_schedule import (
     ATSchedule,
     FusedLayerPlan,
@@ -64,16 +65,12 @@ from optimizer.placement_dp import (
     is_row_local_allgather_eligible,
     solve_global_placements,
 )
-from targets.blackhole_p150.cost_model import (
-    estimate_flash_attn_layer,
-    estimate_fpu_flash_attn_layer,
-)
 from targets.target_spec import TargetSpec
 
 
 @dataclass
 class _RawStep:
-    op_kind: str  # LINEAR_FUSED | NORM | ROPE | FLASH_ATTN | GATED_ACT | IM2COL | CONCAT_C
+    op_kind: str  # LINEAR_FUSED | NORM | ROPE | FLASH_ATTN | GATED_ACT | IM2COL | CONCAT_C | BMM | POOL2D | RESIZE | GRID_SAMPLE | GATHER | ADARMS_NORM | DRAM_SPILL | DRAM_LOAD
     source_op_ids: List[str]
     input_tensor: str
     output_tensor: str
@@ -108,6 +105,57 @@ class _RawStep:
     bias_in_k: bool = False
     extra_bias_params: List[Optional[str]] = field(default_factory=list)
     next_bias_in_k: bool = False
+    aux_bytes: int = 0
+    dram_channel: int = 0
+    dram_offset: int = 0
+
+
+def _flash_attn_opt_tph(active_tiles: int, hq: int, seq_q: int, d_pad: int) -> int:
+    """Exact mirror of `at_flash_attn_opt_tph` in `runtime/auturbo_math.h`."""
+    if hq <= 0 or active_tiles < hq:
+        return 1
+    max_tph = active_tiles // hq
+    if max_tph <= 1 or seq_q < 8:
+        return max_tph
+    min_rows = (seq_q + max_tph - 1) // max_tph
+    min_padded = align_up(min_rows, 8)
+    max_rows_cap = min_padded
+    if d_pad > 0 and min_rows * d_pad <= 512:
+        max_rows_cap = min(max_rows_cap, 512 // d_pad)
+    max_rows_cap = max(max_rows_cap, min_rows)
+    best_tph = (seq_q + max_rows_cap - 1) // max_rows_cap
+    return max(1, min(max_tph, best_tph))
+
+
+def _infer_hwc(shape: List[int], attrs: Dict[str, object], h_key: str, w_key: str, c_key: str) -> Tuple[int, int, int]:
+    c = int(attrs.get(c_key, shape[-1]))
+    if h_key in attrs and w_key in attrs:
+        return int(attrs[h_key]), int(attrs[w_key]), c
+    if len(shape) == 4:
+        return int(shape[1]), int(shape[2]), int(shape[3])
+    m = 1
+    for d in shape[:-1]:
+        m *= d
+    side = int(math.isqrt(m))
+    if side * side == m:
+        return side, side, c
+    return 1, m, c
+
+
+def _pair_attr(attrs: Dict[str, object], h_keys: Tuple[str, ...], w_keys: Tuple[str, ...],
+               pair_key: str, default: int) -> Tuple[int, int]:
+    vh = next((attrs[k] for k in h_keys if k in attrs), None)
+    vw = next((attrs[k] for k in w_keys if k in attrs), None)
+    if vh is not None or vw is not None:
+        h_val = int(vh if vh is not None else vw)
+        w_val = int(vw if vw is not None else vh)
+        return h_val, w_val
+    if pair_key in attrs:
+        pv = attrs[pair_key]
+        if isinstance(pv, (list, tuple)):
+            return int(pv[0]), int(pv[1] if len(pv) > 1 else pv[0])
+        return int(pv), int(pv)
+    return default, default
 
 
 _UNARY_SFPU_OPS = frozenset({
@@ -170,7 +218,7 @@ def _walk_back_to_linear(
         return None, []
 
 
-def _lower_dag_to_steps(graph: ATGraph) -> List[_RawStep]:
+def _lower_dag_to_steps(graph: ATGraph, tensor_map: Dict[str, TensorDesc]) -> List[_RawStep]:
     """Fuse opportunistic Linear chains while preserving arbitrary DAG branches (QKV, Gate/Up, Residuals)."""
     consumers: Dict[str, List[OpNode]] = defaultdict(list)
     prod_of: Dict[str, OpNode] = {}
@@ -197,7 +245,7 @@ def _lower_dag_to_steps(graph: ATGraph) -> List[_RawStep]:
                 and pg.op_id not in fused_gu_gate_ids and pg.op_id not in fused_gu_skip_ids
                 and pu.op_id not in fused_gu_gate_ids and pu.op_id not in fused_gu_skip_ids
                 and pg.inputs[0] == pu.inputs[0]
-                and graph.tensors[pg.outputs[0]].shape == graph.tensors[pu.outputs[0]].shape
+                and tensor_map[pg.outputs[0]].shape == tensor_map[pu.outputs[0]].shape
             ):
                 # Ensure `anchor` is whichever of (pg, pu) appears earlier in topological order.
                 if node_order[pu.op_id] < node_order[pg.op_id] and n.op_type in ("Mul", "Add"):
@@ -365,9 +413,14 @@ def _lower_dag_to_steps(graph: ATGraph) -> List[_RawStep]:
             )
             continue
 
-        # 4. ScaledDotProductAttn (Head-aligned 2D Local-SRAM FlashAttention)
-        if n.op_type == "ScaledDotProductAttn":
+        # 4. ScaledDotProductAttn / CrossAttn (Head-aligned 2D Local-SRAM or FPU FlashAttention)
+        if n.op_type in ("ScaledDotProductAttn", "CrossAttn"):
             consumed_ids.add(n.op_id)
+            hq = int(n.attrs["num_q_heads"])
+            hkv = int(n.attrs.get("num_kv_heads", hq))
+            _, q_cols = _tensor_rows_cols(tensor_map[n.inputs[0]].shape)
+            dh = int(n.attrs.get("head_dim", q_cols // max(1, hq)))
+            scale_val = float(n.attrs.get("scale", 1.0 / math.sqrt(max(1, dh))))
             steps.append(
                 _RawStep(
                     op_kind="FLASH_ATTN",
@@ -376,11 +429,11 @@ def _lower_dag_to_steps(graph: ATGraph) -> List[_RawStep]:
                     src1_tensor=n.inputs[1],
                     src2_tensor=n.inputs[2],
                     output_tensor=n.outputs[0],
-                    num_q_heads=int(n.attrs["num_q_heads"]),
-                    num_kv_heads=int(n.attrs["num_kv_heads"]),
-                    head_dim=int(n.attrs["head_dim"]),
+                    num_q_heads=hq,
+                    num_kv_heads=hkv,
+                    head_dim=dh,
                     causal=bool(n.attrs.get("causal", False)),
-                    attn_scale=float(n.attrs["scale"]),
+                    attn_scale=scale_val,
                 )
             )
             continue
@@ -453,8 +506,8 @@ def _lower_dag_to_steps(graph: ATGraph) -> List[_RawStep]:
             consumed_ids.add(n.op_id)
             if len(n.inputs) != 2:
                 raise NotImplementedError("Concat currently supports 2 inputs per op")
-            c0 = graph.tensors[n.inputs[0]].shape[-1]
-            c1 = graph.tensors[n.inputs[1]].shape[-1]
+            c0 = tensor_map[n.inputs[0]].shape[-1]
+            c1 = tensor_map[n.inputs[1]].shape[-1]
             steps.append(
                 _RawStep(
                     op_kind="CONCAT_C",
@@ -468,12 +521,215 @@ def _lower_dag_to_steps(graph: ATGraph) -> List[_RawStep]:
             )
             continue
 
+        # 8. M3 Extended Vision/Spatial/VLA Primitives
+        if n.op_type in ("Pool2d", "MaxPool2d", "AvgPool2d"):
+            consumed_ids.add(n.op_id)
+            h_in, w_in, c_in = _infer_hwc(tensor_map[n.inputs[0]].shape, n.attrs, "h_in", "w_in", "c_in")
+            h_out, w_out, _ = _infer_hwc(tensor_map[n.outputs[0]].shape, n.attrs, "h_out", "w_out", "c_in")
+            kh, kw = _pair_attr(n.attrs, ("kh", "kernel_h"), ("kw", "kernel_w"), "kernel_size", 2)
+            sh, sw = _pair_attr(n.attrs, ("stride_h", "sh"), ("stride_w", "sw"), "stride", kh)
+            ph, pw = _pair_attr(n.attrs, ("pad_h", "ph"), ("pad_w", "pw"), "padding", 0)
+            pmode = str(
+                n.attrs.get("pool_mode", n.attrs.get("mode", "avg" if n.op_type == "AvgPool2d" else "max"))
+            ).lower()
+            if pmode == "max":
+                gmode = "MAX"
+            else:
+                gmode = "AVG" if bool(n.attrs.get("count_include_pad", True)) else "AVG_NOPAD"
+            steps.append(
+                _RawStep(
+                    op_kind="POOL2D",
+                    source_op_ids=[n.op_id],
+                    input_tensor=n.inputs[0],
+                    output_tensor=n.outputs[0],
+                    gated_mode=gmode,
+                    attn_scale=1.0 / float(max(1, kh * kw)),
+                    im2col_attrs={
+                        "h_in": h_in, "w_in": w_in, "c_in": c_in,
+                        "h_out": h_out, "w_out": w_out,
+                        "kh": kh, "kw": kw, "stride_h": sh, "stride_w": sw, "pad_h": ph, "pad_w": pw,
+                    },
+                )
+            )
+            continue
+
+        if n.op_type in ("Resize", "Upsample"):
+            consumed_ids.add(n.op_id)
+            h_in, w_in, c_in = _infer_hwc(tensor_map[n.inputs[0]].shape, n.attrs, "h_in", "w_in", "c_in")
+            h_out, w_out, _ = _infer_hwc(tensor_map[n.outputs[0]].shape, n.attrs, "h_out", "w_out", "c_in")
+            rmode = str(n.attrs.get("mode", "nearest")).lower()
+            ac = bool(n.attrs.get("align_corners", False))
+            if rmode == "nearest":
+                gmode = "NEAREST"
+                sy, sx = 0.0, 0.0
+            elif ac:
+                gmode = "BILINEAR_AC"
+                sy = float(h_in - 1) / float(h_out - 1) if h_out > 1 else 0.0
+                sx = float(w_in - 1) / float(w_out - 1) if w_out > 1 else 0.0
+            else:
+                gmode = "BILINEAR"
+                sy = float(h_in) / float(max(1, h_out))
+                sx = float(w_in) / float(max(1, w_out))
+            steps.append(
+                _RawStep(
+                    op_kind="RESIZE",
+                    source_op_ids=[n.op_id],
+                    input_tensor=n.inputs[0],
+                    output_tensor=n.outputs[0],
+                    gated_mode=gmode,
+                    attn_scale=sy,
+                    norm_eps=sx,
+                    im2col_attrs={"h_in": h_in, "w_in": w_in, "c_in": c_in, "h_out": h_out, "w_out": w_out},
+                )
+            )
+            continue
+
+        if n.op_type == "GridSample":
+            consumed_ids.add(n.op_id)
+            h_in, w_in, c_in = _infer_hwc(tensor_map[n.inputs[0]].shape, n.attrs, "h_in", "w_in", "c_in")
+            h_out, w_out, _ = _infer_hwc(tensor_map[n.outputs[0]].shape, n.attrs, "h_out", "w_out", "c_in")
+            pad_mode = str(n.attrs.get("padding_mode", "zeros")).lower()
+            ac = bool(n.attrs.get("align_corners", False))
+            is_border = pad_mode == "border"
+            gmode = ("BORDER_AC" if is_border else "ZEROS_AC") if ac else ("BORDER" if is_border else "ZEROS")
+            steps.append(
+                _RawStep(
+                    op_kind="GRID_SAMPLE",
+                    source_op_ids=[n.op_id],
+                    input_tensor=n.inputs[0],
+                    src1_tensor=n.inputs[1],
+                    output_tensor=n.outputs[0],
+                    gated_mode=gmode,
+                    im2col_attrs={"h_in": h_in, "w_in": w_in, "c_in": c_in, "h_out": h_out, "w_out": w_out},
+                )
+            )
+            continue
+
+        if n.op_type in ("Gather", "Embedding"):
+            consumed_ids.add(n.op_id)
+            if len(n.inputs) == 1 and "weight" in n.params:
+                idx_t = n.inputs[0]
+                _, c_dim = _tensor_rows_cols(tensor_map[n.outputs[0]].shape)
+                vocab = int(n.attrs.get("vocab_size", n.attrs.get("num_embeddings", 0)))
+                idx_dt = str(tensor_map[idx_t].dtype).upper()
+                gmode = "IDX_U32" if idx_dt in ("INT32", "I32", "UINT32", "U32", "INT64", "I64") else "IDX_FP32"
+                steps.append(
+                    _RawStep(
+                        op_kind="GATHER",
+                        source_op_ids=[n.op_id],
+                        input_tensor=idx_t,
+                        output_tensor=n.outputs[0],
+                        weight_param=n.params["weight"],
+                        gated_mode=gmode,
+                        im2col_attrs={"h_in": vocab, "c_in": c_dim},
+                        aux_bytes=vocab * c_dim * 4,
+                    )
+                )
+            else:
+                tbl_t, idx_t = n.inputs[0], n.inputs[1]
+                vocab, c_dim = _tensor_rows_cols(tensor_map[tbl_t].shape)
+                idx_dt = str(tensor_map[idx_t].dtype).upper()
+                gmode = "IDX_U32" if idx_dt in ("INT32", "I32", "UINT32", "U32", "INT64", "I64") else "IDX_FP32"
+                steps.append(
+                    _RawStep(
+                        op_kind="GATHER",
+                        source_op_ids=[n.op_id],
+                        input_tensor=tbl_t,
+                        src1_tensor=idx_t,
+                        output_tensor=n.outputs[0],
+                        gated_mode=gmode,
+                        im2col_attrs={"h_in": vocab, "c_in": c_dim},
+                    )
+                )
+            continue
+
+        if n.op_type == "AdaRMSNorm":
+            consumed_ids.add(n.op_id)
+            x_t = n.inputs[0]
+            sc_t = n.inputs[1] if len(n.inputs) >= 2 else None
+            sh_t = n.inputs[2] if len(n.inputs) >= 3 else None
+            m_x, k_x = _tensor_rows_cols(tensor_map[x_t].shape)
+            per_row = False
+            if sc_t is not None:
+                m_sc, _ = _tensor_rows_cols(tensor_map[sc_t].shape)
+                per_row = (m_sc > 1) and (m_sc == m_x)
+            elif sh_t is not None:
+                m_sh, _ = _tensor_rows_cols(tensor_map[sh_t].shape)
+                per_row = (m_sh > 1) and (m_sh == m_x)
+            w_param = n.params.get("weight", "")
+            steps.append(
+                _RawStep(
+                    op_kind="ADARMS_NORM",
+                    source_op_ids=[n.op_id],
+                    input_tensor=x_t,
+                    src1_tensor=sc_t,
+                    src2_tensor=sh_t,
+                    output_tensor=n.outputs[0],
+                    weight_param=w_param,
+                    norm_eps=float(n.attrs.get("eps", 1e-5)),
+                    gated_mode="PER_ROW" if per_row else "BCAST",
+                    aux_bytes=(k_x * 4) if w_param else 0,
+                )
+            )
+            continue
+
+        if n.op_type == "DepthwiseConv2d":
+            consumed_ids.add(n.op_id)
+            h_in, w_in, c_in = _infer_hwc(tensor_map[n.inputs[0]].shape, n.attrs, "h_in", "w_in", "c_in")
+            h_out, w_out, _ = _infer_hwc(tensor_map[n.outputs[0]].shape, n.attrs, "h_out", "w_out", "c_in")
+            kh, kw = _pair_attr(n.attrs, ("kh", "kernel_h"), ("kw", "kernel_w"), "kernel_size", 3)
+            sh, sw = _pair_attr(n.attrs, ("stride_h", "sh"), ("stride_w", "sw"), "stride", 1)
+            ph, pw = _pair_attr(n.attrs, ("pad_h", "ph"), ("pad_w", "pw"), "padding", kh // 2)
+            col_t = f"{n.op_id}_dw_im2col"
+            tensor_map[col_t] = TensorDesc(col_t, [1, h_out * w_out, kh * kw * c_in], "FP32")
+            steps.append(
+                _RawStep(
+                    op_kind="IM2COL",
+                    source_op_ids=[],
+                    input_tensor=n.inputs[0],
+                    output_tensor=col_t,
+                    im2col_attrs={
+                        "h_in": h_in, "w_in": w_in, "c_in": c_in,
+                        "h_out": h_out, "w_out": w_out,
+                        "kh": kh, "kw": kw, "stride_h": sh, "stride_w": sw, "pad_h": ph, "pad_w": pw,
+                    },
+                )
+            )
+            steps.append(
+                _fuse_linear_tail(
+                    n, col_t, [n.op_id], "NONE", 1e-5,
+                    consumers, graph_outputs, consumed_ids, prod_of, node_order,
+                )
+            )
+            continue
+
+        if n.op_type in ("DramSpill", "DramLoad"):
+            consumed_ids.add(n.op_id)
+            ch = int(n.attrs.get("dram_channel", 0)) & 7
+            off = int(n.attrs.get("dram_offset", 0))
+            steps.append(
+                _RawStep(
+                    op_kind="DRAM_SPILL" if n.op_type == "DramSpill" else "DRAM_LOAD",
+                    source_op_ids=[n.op_id],
+                    input_tensor=n.inputs[0],
+                    output_tensor=n.outputs[0],
+                    gated_mode=f"CH{ch}",
+                    dram_channel=ch,
+                    dram_offset=off,
+                )
+            )
+            continue
+
         raise NotImplementedError(f"AT-Turbo DAG scheduler: unsupported op {n.op_type!r} ({n.op_id})")
 
     return steps
 
 
-def _fuse_horizontal_linears(steps: List[_RawStep], graph: ATGraph, spec: TargetSpec) -> List[_RawStep]:
+def _fuse_horizontal_linears(
+    steps: List[_RawStep],
+    tensor_map: Dict[str, TensorDesc],
+    spec: TargetSpec,
+) -> List[_RawStep]:
     """General Horizontal Fanout Linear Fusion: merge up to 3 pure sibling Linear steps sharing x_tiled.
 
     Automatically fuses Q/K/V attention projections, multi-branch 1x1 convs, and multi-head policy outputs
@@ -493,7 +749,7 @@ def _fuse_horizontal_linears(steps: List[_RawStep], graph: ATGraph, spec: Target
             or bool(st.extra_output_tensors)
         ):
             return False
-        _, n_log = _tensor_rows_cols(graph.tensors[st.output_tensor].shape)
+        _, n_log = _tensor_rows_cols(tensor_map[st.output_tensor].shape)
         return (n_log > 0) and ((n_log % tile_d) == 0)
 
     merged: List[_RawStep] = []
@@ -552,7 +808,7 @@ def _fuse_horizontal_linears(steps: List[_RawStep], graph: ATGraph, spec: Target
     return merged
 
 
-def _fuse_horizontal_ropes(steps: List[_RawStep], graph: ATGraph) -> List[_RawStep]:
+def _fuse_horizontal_ropes(steps: List[_RawStep], tensor_map: Dict[str, TensorDesc]) -> List[_RawStep]:
     """General Horizontal Sibling RoPE Fusion: merge two independent RoPE steps sharing (seq, head_dim, theta)."""
     merged: List[_RawStep] = []
     skip: set[int] = set()
@@ -576,7 +832,7 @@ def _fuse_horizontal_ropes(steps: List[_RawStep], graph: ATGraph) -> List[_RawSt
                 and cand.input_tensor != st.output_tensor
                 and cand.head_dim == st.head_dim
                 and float(cand.rope_theta) == float(st.rope_theta)
-                and graph.tensors[cand.input_tensor].shape[:-1] == graph.tensors[st.input_tensor].shape[:-1]
+                and tensor_map[cand.input_tensor].shape[:-1] == tensor_map[st.input_tensor].shape[:-1]
             ):
                 partner_j = j
                 break
@@ -632,7 +888,12 @@ def _fuse_single_consumer_norms(steps: List[_RawStep], graph: ATGraph) -> List[_
     return [st for i, st in enumerate(steps) if i not in remove_idx]
 
 
-def _mark_xtiled_producer_consumer(steps: List[_RawStep], graph: ATGraph, spec: TargetSpec) -> None:
+def _mark_xtiled_producer_consumer(
+    steps: List[_RawStep],
+    graph: ATGraph,
+    tensor_map: Dict[str, TensorDesc],
+    spec: TargetSpec,
+) -> None:
     """Enable direct-to-x_tiled BF16 handoff on NORM and LINEAR_FUSED steps when statically safe."""
     graph_outputs = set(graph.outputs)
     tile_d = spec.compute.tile_dim
@@ -673,7 +934,7 @@ def _mark_xtiled_producer_consumer(steps: List[_RawStep], graph: ATGraph, spec: 
             for k in range(i + 1, max_cidx)
         )
 
-        m_out_st, _ = _tensor_rows_cols(graph.tensors[st.output_tensor].shape)
+        m_out_st, _ = _tensor_rows_cols(tensor_map[st.output_tensor].shape)
         if st.op_kind == "NORM":
             cons_biases = {steps[cidx].bias_in_k for cidx, _ in cons} if all_lin_input else set()
             st.norm_to_xtiled = all_lin_input and (not xt_clobbered) and (m_out_st <= 64) and (len(cons_biases) == 1)
@@ -690,7 +951,7 @@ def _mark_xtiled_producer_consumer(steps: List[_RawStep], graph: ATGraph, spec: 
             st.norm_to_xtiled = can_im2col_xt
             st.next_bias_in_k = steps[i + 1].bias_in_k if can_im2col_xt else False
         elif st.op_kind in ("LINEAR_FUSED", "FLASH_ATTN"):
-            m_out, n_log = _tensor_rows_cols(graph.tensors[st.output_tensor].shape)
+            m_out, n_log = _tensor_rows_cols(tensor_map[st.output_tensor].shape)
             n_pad = spec.pad_n(n_log)
             next_bias = steps[i + 1].bias_in_k if (len(cons) == 1 and cons[0][0] == i + 1) else False
             k_pad_next = spec.pad_k(n_log + (1 if next_bias else 0))
@@ -816,24 +1077,27 @@ def schedule_graph(
     max_tiles: Optional[int] = None,
     protect_last_layer_bf16: bool = True,
     max_pin_bytes_per_tile: Optional[int] = None,
+    precision_map: Optional[Dict[str, Tuple[str, int]]] = None,
 ) -> ATSchedule:
     """Compile a general multi-branch SSA ATGraph into a Persistent Megakernel ATSchedule."""
     graph.validate()
     wfmt_default = weight_format or spec.compute.default_weight_format
     fid_default = fidelity or spec.compute.default_fidelity
+    fmt_rank = {"BFP4": 0, "BFP8": 1, "BF16": 2}
+    tensor_map: Dict[str, TensorDesc] = dict(graph.tensors)
 
-    steps = _lower_dag_to_steps(graph)
+    steps = _lower_dag_to_steps(graph, tensor_map)
     if not steps:
         raise ValueError("Graph contains zero schedulable steps")
-    steps = _fuse_horizontal_linears(steps, graph, spec)
-    steps = _fuse_horizontal_ropes(steps, graph)
+    steps = _fuse_horizontal_linears(steps, tensor_map, spec)
+    steps = _fuse_horizontal_ropes(steps, tensor_map)
     steps = _fuse_single_consumer_norms(steps, graph)
     # Fold Linear biases homogeneously into column k_logical of W so all biased layers
     # execute bias + activation (SiLU/ReLU/GELU/custom DAG) in FPU + 32-lane hardware SFPU.
     for st in steps:
         if st.op_kind == "LINEAR_FUSED" and st.bias_param is not None and st.weight_param2 is None:
             st.bias_in_k = True
-    _mark_xtiled_producer_consumer(steps, graph, spec)
+    _mark_xtiled_producer_consumer(steps, graph, tensor_map, spec)
 
     # Identify last LINEAR_FUSED index for optional BF16 output head protection.
     last_linear_idx = max((i for i, st in enumerate(steps) if st.op_kind == "LINEAR_FUSED"), default=-1)
@@ -845,11 +1109,16 @@ def schedule_graph(
     max_m_padded = spec.compute.min_m_group_rows
 
     for i, st in enumerate(steps):
-        m_in, k_log = _tensor_rows_cols(graph.tensors[st.input_tensor].shape)
-        m_out, n0_log = _tensor_rows_cols(graph.tensors[st.output_tensor].shape)
-        extra_n_logs = [_tensor_rows_cols(graph.tensors[et].shape)[1] for et in st.extra_output_tensors]
+        m_in, k_log = _tensor_rows_cols(tensor_map[st.input_tensor].shape)
+        m_out, n0_log = _tensor_rows_cols(tensor_map[st.output_tensor].shape)
+        extra_n_logs = [_tensor_rows_cols(tensor_map[et].shape)[1] for et in st.extra_output_tensors]
         n_log = n0_log + sum(extra_n_logs)
         m_log = m_out
+        if st.op_kind == "FLASH_ATTN" and st.src1_tensor is not None:
+            seq_kv, _ = _tensor_rows_cols(tensor_map[st.src1_tensor].shape)
+            k_log = seq_kv
+        elif st.op_kind == "GATHER":
+            k_log = min(65535, int(st.im2col_attrs.get("h_in", k_log)))
         m_pad = spec.pad_m(m_log)
         if st.op_kind == "LINEAR_FUSED" and st.bias_in_k:
             k_pad = spec.pad_k(k_log + 1)
@@ -858,17 +1127,30 @@ def schedule_graph(
         elif st.op_kind == "IM2COL" and st.norm_to_xtiled:
             k_pad = spec.pad_k(n_log + (1 if st.next_bias_in_k else 0))
         else:
-            k_pad = spec.pad_k(k_log)
+            k_pad = spec.pad_k(max(1, k_log))
         n_pad = spec.pad_n(n_log)
 
         if st.op_kind == "LINEAR_FUSED":
-            if st.precision_hint:
-                l_fmt = st.precision_hint
-            elif protect_last_layer_bf16 and i == last_linear_idx:
-                l_fmt = "BF16"
+            matched_prec = (
+                [precision_map[oid] for oid in st.source_op_ids if oid in precision_map]
+                if precision_map
+                else []
+            )
+            if matched_prec:
+                l_fmt = max((str(f).upper() for f, _ in matched_prec), key=lambda p: fmt_rank.get(p, 1))
+                l_fid = max(int(fid) for _, fid in matched_prec)
+                if l_fmt not in fmt_rank:
+                    raise ValueError(f"Unsupported weight format {l_fmt!r} in precision_map for {st.source_op_ids}")
+                if not (1 <= l_fid <= 4):
+                    raise ValueError(f"Unsupported fidelity {l_fid} in precision_map for {st.source_op_ids}")
             else:
-                l_fmt = wfmt_default
-            l_fid = st.fidelity_hint if st.fidelity_hint is not None else fid_default
+                if st.precision_hint:
+                    l_fmt = st.precision_hint
+                elif protect_last_layer_bf16 and i == last_linear_idx:
+                    l_fmt = "BF16"
+                else:
+                    l_fmt = wfmt_default
+                l_fid = st.fidelity_hint if st.fidelity_hint is not None else fid_default
             max_parallelism = max(max_parallelism, m_log * (n_pad // spec.compute.tile_dim))
             max_k_padded = max(max_k_padded, k_pad)
             max_m_padded = max(max_m_padded, m_pad)
@@ -877,6 +1159,8 @@ def schedule_graph(
             l_fid = 2 if st.op_kind in ("BMM", "FLASH_ATTN") else 1
             if st.op_kind in ("FLASH_ATTN", "ROPE", "BMM"):
                 max_parallelism = max(max_parallelism, st.num_q_heads * m_log)
+            elif st.op_kind in ("POOL2D", "RESIZE", "GRID_SAMPLE", "GATHER", "ADARMS_NORM"):
+                max_parallelism = max(max_parallelism, m_log)
 
         step_dims.append((m_log, m_pad, k_log, k_pad, n_log, n_pad, l_fmt, l_fid, extra_n_logs))
 
@@ -889,9 +1173,9 @@ def schedule_graph(
     )
 
     # Compute exact SSA tensor lifetimes [birth_step, last_use_step] across the DAG.
-    birth: Dict[str, int] = {graph.inputs[0]: 0}
-    last_use: Dict[str, int] = {graph.inputs[0]: 0}
-    ordered_tensors: List[str] = [graph.inputs[0]]
+    birth: Dict[str, int] = {inp: 0 for inp in graph.inputs}
+    last_use: Dict[str, int] = {inp: 0 for inp in graph.inputs}
+    ordered_tensors: List[str] = list(graph.inputs)
 
     for i, st in enumerate(steps):
         for t in (st.input_tensor, st.src1_tensor, st.src2_tensor, st.residual_tensor):
@@ -905,12 +1189,20 @@ def schedule_graph(
     last_use[graph.outputs[0]] = len(steps) - 1
 
     virtual_xt_outputs = {
-        st.output_tensor for st in steps if st.op_kind == "IM2COL" and st.norm_to_xtiled
+        st.output_tensor
+        for st in steps
+        if (st.op_kind == "IM2COL" and st.norm_to_xtiled) or st.op_kind == "DRAM_SPILL"
     }
+    dram_load_outputs = {st.output_tensor for st in steps if st.op_kind == "DRAM_LOAD"}
     tensor_lifetimes: List[Tuple[str, int, int, int]] = []
     for tname in ordered_tensors:
-        td = graph.tensors[tname]
-        nbytes = 64 if tname in virtual_xt_outputs else (td.numel() * 4)
+        td = tensor_map[tname]
+        if tname in virtual_xt_outputs:
+            nbytes = 64
+        elif tname in dram_load_outputs:
+            nbytes = align_up(max(td.numel() * 4, spec.memory.dram_min_req_bytes), spec.memory.dram_align_bytes)
+        else:
+            nbytes = td.numel() * 4
         tensor_lifetimes.append((tname, nbytes, birth[tname], last_use[tname]))
 
     # Compute exact per-step x_tiled bytes and FPU vs Local-SRAM FlashAttn choice before DP.
@@ -923,33 +1215,94 @@ def schedule_graph(
             kt_c = max(4, k_pad // spec.compute.tile_dim)
             exact_xt_bytes = max(exact_xt_bytes, kt_c * g8_c * 256)
 
+    handoff_est = sum(
+        align_up((step_dims[i][5] * 4) if (st.bias_param and not st.bias_in_k) else 0, 64)
+        + align_up((step_dims[i][0] * st.head_dim * 4) if st.op_kind == "ROPE" else st.aux_bytes, 64)
+        for i, st in enumerate(steps)
+    )
+    max_slot_bytes = 2048
+    base_1d_weight_bytes = 0
+    for i, st in enumerate(steps):
+        if st.op_kind == "LINEAR_FUSED":
+            _m, _mp, _k, k_pad, _n, n_pad, l_fmt, _fid, _ex = step_dims[i]
+            gu_mult = 2 if st.weight_param2 is not None else 1
+            slot_b = spec.strip_bytes(l_fmt, k_pad) * gu_mult
+            max_slot_bytes = max(max_slot_bytes, align_up(slot_b + 2048, 64))
+            n_strips = n_pad // spec.compute.tile_dim
+            base_1d_weight_bytes += align_up(((n_strips + active_tiles - 1) // active_tiles) * slot_b, 64)
+    min_dram_ping_bytes = max(16384, max_slot_bytes)
+
+    # Probe baseline scratch footprint before FPU dynamic scratch so FPU FlashAttention
+    # checks exact L1 scratch arena availability purely from target hardware geometry.
+    base_so_strips = max(
+        4,
+        max(
+            (step_dims[i][5] // spec.compute.tile_dim for i, s in enumerate(steps) if s.op_kind == "LINEAR_FUSED"),
+            default=1,
+        ) // max(1, active_tiles) + 1,
+    )
+    base_probe_scratch = allocate_ssa_scratch(
+        spec=spec,
+        tensor_lifetimes=tensor_lifetimes,
+        max_k_padded=max_k_padded,
+        max_m_padded=max_m_padded,
+        max_strips_per_tile=base_so_strips,
+        num_steps=len(steps),
+        fpu_dyn_bytes=0,
+        exact_x_tiled_bytes=exact_xt_bytes,
+    )
+    avail_fpu_dyn = max(
+        0,
+        spec.l1_layout_defaults["trisc0_base"]
+        - base_probe_scratch.scratch_end_addr
+        - handoff_est
+        - 2 * min_dram_ping_bytes
+        - 32 * 1024,
+    )
+
     attn_fpu_flags: List[bool] = [False] * len(steps)
     fpu_dyn_bytes = 0
+    max_fpu_attn_so_bytes = 0
     for i, st in enumerate(steps):
         m_log, m_pad, k_log, k_pad, n_log, n_pad, l_fmt, l_fid, _extra_ns = step_dims[i]
         if st.op_kind == "FLASH_ATTN":
-            c_sram = estimate_flash_attn_layer(spec, m_log, st.num_q_heads, st.head_dim, active_tiles)
-            c_fpu = estimate_fpu_flash_attn_layer(
-                spec, m_log, st.num_q_heads, st.num_kv_heads, st.head_dim, active_tiles, st.causal
-            )
+            seq_q = m_log
+            seq_kv = k_log if k_log > 0 else m_log
             kt_d = max(4, ((st.head_dim + 63) // 64) * 4)
             d_strips = max(1, (st.head_dim + 15) // 16)
-            tph = max(1, active_tiles // st.num_q_heads) if active_tiles >= st.num_q_heads else 1
-            bq_max = min(64, (m_log + tph - 1) // tph)
+            d_pad = d_strips * 16
+            k_blk_strips = min(4, (seq_kv + 15) // 16)
+            tph = _flash_attn_opt_tph(active_tiles, st.num_q_heads, seq_q, d_pad)
+            bq_max = min(64, (seq_q + tph - 1) // tph)
             nt_max = align_up(bq_max, 8)
+            v_head_pad_bytes = align_up(d_strips * 4 * 512, 64) if k_blk_strips < 4 else 0
             need = (
-                align_up(st.num_kv_heads * 4 * kt_d * 512, 64)
-                + align_up(st.num_kv_heads * d_strips * 4 * 512, 64)
+                align_up(st.num_kv_heads * k_blk_strips * kt_d * 512, 64)
+                + align_up(st.num_kv_heads * d_strips * k_blk_strips * 512, 64)
+                + v_head_pad_bytes
                 + align_up(kt_d * nt_max * 32, 64)
                 + align_up(4 * nt_max * 32, 64)
                 + align_up(2 * nt_max * 64, 64)
-                + align_up(bq_max * d_strips * 16 * 4, 64)
-                + align_up(2 * bq_max * 4, 64) + 64
+                + align_up(bq_max * d_pad * 4, 64)
+                + 2 * align_up(bq_max * 4, 64)
             )
-            use_fpu = (m_log * st.head_dim > 512) and (c_fpu < c_sram) and (need <= 256 * 1024 or m_log > 32)
+            so_need = d_strips * nt_max * 64
+            so_extra = max(0, so_need - base_probe_scratch.strip_out_bytes)
+            use_fpu = (
+                (seq_q >= 16)
+                and (seq_kv >= 16)
+                and (st.head_dim >= 16)
+                and ((st.head_dim % 16) == 0)
+                and (st.num_q_heads >= 1)
+                and (st.num_kv_heads >= 1)
+                and ((st.num_q_heads % st.num_kv_heads) == 0)
+                and (active_tiles >= st.num_q_heads)
+                and (need + so_extra <= avail_fpu_dyn)
+            )
             attn_fpu_flags[i] = use_fpu
             if use_fpu:
                 fpu_dyn_bytes = max(fpu_dyn_bytes, need)
+                max_fpu_attn_so_bytes = max(max_fpu_attn_so_bytes, so_need)
                 max_m_padded = max(max_m_padded, nt_max)
                 max_k_padded = max(max_k_padded, max(64, kt_d * 16))
         elif st.op_kind == "BMM":
@@ -965,21 +1318,23 @@ def schedule_graph(
             max_m_padded = max(max_m_padded, nt_max)
             max_k_padded = max(max_k_padded, max(64, kt_k * 16))
 
+    m_chunk_so = min(64, max_m_padded)
+    fpu_attn_so_strips = (
+        (max_fpu_attn_so_bytes + m_chunk_so * 64 - 1) // (m_chunk_so * 64)
+        if max_fpu_attn_so_bytes > 0
+        else 1
+    )
+
     # Probe scratch high-water mark so Placement DP knows exact L1 weight headroom.
     probe_scratch = allocate_ssa_scratch(
         spec=spec,
         tensor_lifetimes=tensor_lifetimes,
         max_k_padded=max_k_padded,
         max_m_padded=max_m_padded,
-        max_strips_per_tile=max(4, max((step_dims[i][5] // spec.compute.tile_dim for i, s in enumerate(steps) if s.op_kind == "LINEAR_FUSED"), default=1) // max(1, active_tiles) + 1),
+        max_strips_per_tile=max(base_so_strips, fpu_attn_so_strips),
         num_steps=len(steps),
         fpu_dyn_bytes=fpu_dyn_bytes,
         exact_x_tiled_bytes=exact_xt_bytes,
-    )
-    handoff_est = sum(
-        align_up((step_dims[i][5] * 4) if (st.bias_param and not st.bias_in_k) else 0, 64)
-        + align_up((step_dims[i][0] * st.head_dim * 4) if st.op_kind == "ROPE" else 0, 64)
-        for i, st in enumerate(steps)
     )
     # Leave 64 KiB safety margin for strip_out growth + 64B per-layer alignment padding.
     l1_weight_budget = max(0, spec.l1_layout_defaults["trisc0_base"] - probe_scratch.scratch_end_addr - handoff_est - 64 * 1024)
@@ -989,17 +1344,6 @@ def schedule_graph(
     # Global DP placement optimization with exact post-scratch L1 budget refinement
     # so L1-fittable models avoid unintended DRAM spills from 2D weight replication.
     base_regions = build_base_persistent_regions(spec)
-    max_slot_bytes = 2048
-    base_1d_weight_bytes = 0
-    for i, st in enumerate(steps):
-        if st.op_kind == "LINEAR_FUSED":
-            _m, _mp, _k, k_pad, _n, n_pad, l_fmt, _fid, _ex = step_dims[i]
-            gu_mult = 2 if st.weight_param2 is not None else 1
-            slot_b = spec.strip_bytes(l_fmt, k_pad) * gu_mult
-            max_slot_bytes = max(max_slot_bytes, align_up(slot_b + 2048, 64))
-            n_strips = n_pad // spec.compute.tile_dim
-            base_1d_weight_bytes += align_up(((n_strips + active_tiles - 1) // active_tiles) * slot_b, 64)
-    min_dram_ping_bytes = max(16384, max_slot_bytes)
 
     cur_weight_budget = l1_weight_budget
     cur_xt_max_bytes = MULTI_GROUP_XT_MAX_BYTES
@@ -1017,7 +1361,7 @@ def schedule_graph(
 
         per_step_shards: List[List[Tuple[int, int, int]]] = []
         handoff_weight_reqs: List[Tuple[int, int, int, int, int]] = []
-        max_strips_per_tile_global = 1
+        max_strips_per_tile_global = max(1, fpu_attn_so_strips)
         rope_table_owner: Dict[Tuple[int, int, float], int] = {}
         rope_shared_from: Dict[int, int] = {}
 
@@ -1066,7 +1410,7 @@ def schedule_graph(
                     handoff_weight_reqs.append((i, 0, 0, aux_bytes, reuse_count))
             else:
                 per_step_shards.append([(t, 0, 0) for t in range(active_tiles)])
-                handoff_weight_reqs.append((i, 0, 0, 0, reuse_count))
+                handoff_weight_reqs.append((i, 0, 0, st.aux_bytes, reuse_count))
 
         min_xt_bytes = 0
         min_cb_bytes = 0
@@ -1107,10 +1451,41 @@ def schedule_graph(
                         min_xt_bytes = max(min_xt_bytes, xt_out_b)
                         min_cb_bytes = max(min_cb_bytes, xt_out_b)
 
+        # Reclaim dead FP32 L1 buffers for tensors handed off purely via BF16 x_tiled
+        # (host proxy routes out_to_xtiled tensors through virt_xto_buf; device uses addr purely as xt_hit tag).
+        graph_outputs_set_tmp = set(graph.outputs)
+        all_non_in_refs: Set[str] = set()
+        tensor_cons_steps: Dict[str, List[int]] = defaultdict(list)
+        for idx_c, st_c in enumerate(steps):
+            tensor_cons_steps[st_c.input_tensor].append(idx_c)
+            if st_c.src1_tensor is not None:
+                all_non_in_refs.add(st_c.src1_tensor)
+                tensor_cons_steps[st_c.src1_tensor].append(idx_c)
+            if st_c.src2_tensor is not None:
+                all_non_in_refs.add(st_c.src2_tensor)
+                tensor_cons_steps[st_c.src2_tensor].append(idx_c)
+            if st_c.residual_tensor is not None:
+                all_non_in_refs.add(st_c.residual_tensor)
+                tensor_cons_steps[st_c.residual_tensor].append(idx_c)
+
+        dead_fp32_xto: Set[str] = set()
+        for i, st in enumerate(steps):
+            if not step_out_to_xtiled[i] or i + 1 >= len(steps):
+                continue
+            ot = st.output_tensor
+            if ot in graph_outputs_set_tmp or ot in all_non_in_refs or st.extra_output_tensors:
+                continue
+            if tensor_cons_steps.get(ot) == [i + 1] and steps[i + 1].op_kind == "LINEAR_FUSED":
+                dead_fp32_xto.add(ot)
+
         try:
+            eff_lifetimes = [
+                (tn, 16, ls, le) if tn in dead_fp32_xto else (tn, sz, ls, le)
+                for (tn, sz, ls, le) in tensor_lifetimes
+            ]
             scratch = allocate_ssa_scratch(
                 spec=spec,
-                tensor_lifetimes=tensor_lifetimes,
+                tensor_lifetimes=eff_lifetimes,
                 max_k_padded=max_k_padded,
                 max_m_padded=max_m_padded,
                 max_strips_per_tile=max_strips_per_tile_global,
@@ -1129,6 +1504,61 @@ def schedule_graph(
                 min_dram_ping_bytes=min_dram_ping_bytes,
                 dram_mapping=dram_mapping,
             )
+            # run_linear_dram_pipelined only supports FP32 input/output when is_2d=True (m_groups > 1).
+            needs_fp32_restore: Set[str] = set()
+            for i, st in enumerate(steps):
+                if not step_out_to_xtiled[i]:
+                    continue
+                prod_bad = (st.op_kind == "LINEAR_FUSED") and (not weight_allocs[i].l1_pinned) and (placements[i].m_groups > 1)
+                cons_bad = (
+                    i + 1 < len(steps)
+                    and steps[i + 1].op_kind == "LINEAR_FUSED"
+                    and (not weight_allocs[i + 1].l1_pinned)
+                    and (placements[i + 1].m_groups > 1)
+                )
+                if prod_bad or cons_bad:
+                    step_out_to_xtiled[i] = False
+                    if st.output_tensor in dead_fp32_xto:
+                        needs_fp32_restore.add(st.output_tensor)
+            if needs_fp32_restore:
+                dead_fp32_xto -= needs_fp32_restore
+                eff_lifetimes = [
+                    (tn, 16, ls, le) if tn in dead_fp32_xto else (tn, sz, ls, le)
+                    for (tn, sz, ls, le) in tensor_lifetimes
+                ]
+                scratch = allocate_ssa_scratch(
+                    spec=spec,
+                    tensor_lifetimes=eff_lifetimes,
+                    max_k_padded=max_k_padded,
+                    max_m_padded=max_m_padded,
+                    max_strips_per_tile=max_strips_per_tile_global,
+                    num_steps=len(steps),
+                    fpu_dyn_bytes=fpu_dyn_bytes,
+                    min_x_tiled_bytes=min_xt_bytes,
+                    min_compact_bf16_bytes=min_cb_bytes,
+                    exact_x_tiled_bytes=exact_xt_bytes,
+                )
+                weight_allocs, weight_regions = plan_weights_and_handoff(
+                    spec,
+                    handoff_weight_reqs,
+                    arena_start=scratch.scratch_end_addr,
+                    active_tiles=active_tiles,
+                    max_pin_bytes_per_tile=max_pin_bytes_per_tile,
+                    min_dram_ping_bytes=min_dram_ping_bytes,
+                    dram_mapping=dram_mapping,
+                )
+                for i, st in enumerate(steps):
+                    if not step_out_to_xtiled[i]:
+                        continue
+                    prod_bad = (st.op_kind == "LINEAR_FUSED") and (not weight_allocs[i].l1_pinned) and (placements[i].m_groups > 1)
+                    cons_bad = (
+                        i + 1 < len(steps)
+                        and steps[i + 1].op_kind == "LINEAR_FUSED"
+                        and (not weight_allocs[i + 1].l1_pinned)
+                        and (placements[i + 1].m_groups > 1)
+                    )
+                    if prod_bad or cons_bad:
+                        step_out_to_xtiled[i] = False
         except MemoryError:
             if attempt == 2:
                 raise
@@ -1270,7 +1700,14 @@ def schedule_graph(
             )
         else:
             for t in range(active_tiles):
-                tile_shards.append(TileShard(t, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+                if st.op_kind in ("DRAM_SPILL", "DRAM_LOAD") and t == 0:
+                    eff_d = align_up(
+                        max(m_log * n_log * 4, spec.memory.dram_min_req_bytes),
+                        spec.memory.dram_align_bytes,
+                    )
+                    tile_shards.append(TileShard(t, 0, 0, 0, 0, 0, 0, st.dram_channel, st.dram_offset, eff_d))
+                else:
+                    tile_shards.append(TileShard(t, 0, 0, 0, 0, 0, 0, 0, 0, 0))
             if st.op_kind == "FLASH_ATTN":
                 if attn_fpu_flags[i]:
                     template = "L1_FLASH_ATTN_FPU_SFPU"
@@ -1318,6 +1755,44 @@ def schedule_graph(
                 template = "L1_IM2COL_NHWC"
             elif st.op_kind == "CONCAT_C":
                 template = f"L1_CONCAT_{sp.out_placement}"
+            elif st.op_kind in ("POOL2D", "RESIZE", "GRID_SAMPLE", "GATHER", "ADARMS_NORM"):
+                template = f"L1_{st.op_kind}_{st.gated_mode}"
+            elif st.op_kind == "DRAM_SPILL":
+                template = "TIER3_DRAM_SPILL_NOC1"
+                eff_d = align_up(max(m_log * n_log * 4, spec.memory.dram_min_req_bytes), spec.memory.dram_align_bytes)
+                noc_transfers.append(
+                    NoCTransfer(
+                        transfer_id=f"s{i}_dram_act_spill",
+                        step_idx=i,
+                        direction="WRITE",
+                        noc_id=spec.noc.write_noc,
+                        src_space="L1",
+                        dst_space="DRAM",
+                        addr=in_addr,
+                        size_bytes=eff_d,
+                        guard_kind="WR_ACK",
+                        bounded_wait=True,
+                        used_after=True,
+                    )
+                )
+            elif st.op_kind == "DRAM_LOAD":
+                template = "TIER3_DRAM_LOAD_NOC0"
+                eff_d = align_up(max(m_log * n_log * 4, spec.memory.dram_min_req_bytes), spec.memory.dram_align_bytes)
+                noc_transfers.append(
+                    NoCTransfer(
+                        transfer_id=f"s{i}_dram_act_load",
+                        step_idx=i,
+                        direction="READ",
+                        noc_id=spec.noc.read_noc,
+                        src_space="DRAM",
+                        dst_space="L1",
+                        addr=out_addr,
+                        size_bytes=eff_d,
+                        guard_kind="GLOBAL_LANDED",
+                        bounded_wait=True,
+                        used_after=True,
+                    )
+                )
             else:
                 template = f"L1_{st.gated_mode}_{sp.out_placement}"
             step_cyc = sp.predicted_cycles
@@ -1362,7 +1837,21 @@ def schedule_graph(
 
         # Emit gather/broadcast barriers only for REPLICATED/REPLICATED_ROW outputs; HEIGHT_SHARDED stays tile-local.
         if active_tiles > 1 and sp.out_placement != "HEIGHT_SHARDED":
-            if row_local_ag_i:
+            if st.op_kind == "DRAM_SPILL":
+                seq_counter += 1
+                b_spill = f"barrier_s{i}_dram_spill"
+                barriers.append(
+                    SyncBarrier(
+                        barrier_id=b_spill,
+                        step_idx=i,
+                        seq_id=seq_counter,
+                        participating_tiles=list(all_tiles_list),
+                        depends_on_barriers=[prev_barrier_id] if prev_barrier_id else [],
+                        bounded_wait=True,
+                    )
+                )
+                prev_barrier_id = b_spill
+            elif row_local_ag_i:
                 rows_g = (m_log + sp.m_groups - 1) // sp.m_groups
                 nt_g = align_up(rows_g, spec.compute.min_m_group_rows)
                 row_bytes = align_up((n_pad // spec.compute.tile_dim) * nt_g * 32, spec.memory.l1_align_bytes)

@@ -13,8 +13,10 @@
 
 #ifdef __riscv
 #define AT_STACK_HELPER [[maybe_unused, gnu::noinline]] static
+#define AT_EXT_STACK_HELPER [[maybe_unused, gnu::noinline, gnu::optimize("Os")]] static
 #else
 #define AT_STACK_HELPER [[maybe_unused]] static inline
+#define AT_EXT_STACK_HELPER [[maybe_unused]] static inline
 #endif
 
 static inline uint16_t at_pack_bf16(float x) {
@@ -299,7 +301,7 @@ AT_STACK_HELPER void at_flash_attn_rows(const float *Q, const float *K, const fl
         float q_loc[64];
         float scores[64];
         float acc[64];
-        const uint32_t k_max = causal ? qi_end : seq;
+        const uint32_t k_max = causal ? ((qi_end < seq) ? qi_end : seq) : seq;
         const bool dh4 = ((dh & 3u) == 0u);
         for (uint32_t ki = 0u; ki < k_max; ++ki) {
             const float *kr = K + ki * kv_stride + kvh * dh;
@@ -326,7 +328,7 @@ AT_STACK_HELPER void at_flash_attn_rows(const float *Q, const float *K, const fl
                 q_loc[d] = qr[d];
                 acc[d] = 0.0f;
             }
-            const uint32_t k_end = causal ? (qi + 1u) : seq;
+            const uint32_t k_end = causal ? ((qi + 1u < seq) ? (qi + 1u) : seq) : seq;
             float m = -1.0e30f;
             for (uint32_t ki = 0u; ki < k_end; ++ki) {
                 const float *k_row = k_loc + ki * dh;
@@ -359,7 +361,7 @@ AT_STACK_HELPER void at_flash_attn_rows(const float *Q, const float *K, const fl
     float acc[256];
     for (uint32_t qi = qi_start; qi < qi_end; ++qi) {
         const float *q_row = Q + qi * q_stride + hq_idx * dh;
-        const uint32_t k_end = causal ? (qi + 1u) : seq;
+        const uint32_t k_end = causal ? ((qi + 1u < seq) ? (qi + 1u) : seq) : seq;
         float m = -1.0e30f;
         float l = 0.0f;
         for (uint32_t d = 0u; d < dh; ++d) acc[d] = 0.0f;
@@ -384,9 +386,32 @@ AT_STACK_HELPER void at_flash_attn_rows(const float *Q, const float *K, const fl
 
 static inline void at_flash_attn_head(const float *Q, const float *K, const float *V,
                                       float *out, uint32_t out_row_stride, uint32_t out_head_offset,
-                                      uint32_t seq, uint32_t hq, uint32_t hkv, uint32_t dh,
-                                      uint32_t hq_idx, float scale, bool causal) {
-    at_flash_attn_rows(Q, K, V, out, out_row_stride, out_head_offset, seq, hq, hkv, dh, hq_idx, 0u, seq, scale, causal);
+                                      uint32_t seq_q, uint32_t hq, uint32_t hkv, uint32_t dh,
+                                      uint32_t hq_idx, float scale, bool causal, uint32_t seq_kv = 0u) {
+    const uint32_t skv = (seq_kv > 0u) ? seq_kv : seq_q;
+    at_flash_attn_rows(Q, K, V, out, out_row_stride, out_head_offset, skv, hq, hkv, dh, hq_idx, 0u, seq_q, scale, causal);
+}
+
+// Model-agnostic optimal tiles-per-head factorizer for FPU FlashAttention over (active, hq, seq_q, d_pad):
+// Minimizes 8-row-aligned FPU work `align8(ceil(seq_q / tph))` while eliminating redundant active tiles
+// and Tile-0 NoC gather packets, and preserving 1-cycle local-SRAM `o_acc` residency (bq * d_pad <= 512).
+[[maybe_unused]] static inline uint32_t at_flash_attn_opt_tph(uint32_t active, uint32_t hq, uint32_t seq_q,
+                                                              uint32_t d_pad) {
+    if (hq == 0u || active < hq) return 1u;
+    const uint32_t max_tph = active / hq;
+    if (max_tph <= 1u || seq_q < 8u) return max_tph;
+    const uint32_t min_rows = (seq_q + max_tph - 1u) / max_tph;
+    const uint32_t min_padded = (min_rows + 7u) & ~7u;
+    uint32_t max_rows_cap = min_padded;
+    if (d_pad > 0u && min_rows * d_pad <= 512u) {
+        const uint32_t sram_rows = 512u / d_pad;
+        if (sram_rows < max_rows_cap) max_rows_cap = sram_rows;
+    }
+    if (max_rows_cap < min_rows) max_rows_cap = min_rows;
+    uint32_t best_tph = (seq_q + max_rows_cap - 1u) / max_rows_cap;
+    if (best_tph < 1u) best_tph = 1u;
+    if (best_tph > max_tph) best_tph = max_tph;
+    return best_tph;
 }
 
 // Direct coalesced 32-bit FP32 -> x_tiled [k_tiles][nt][16] BF16 packer for rows [r0..r1).
@@ -710,5 +735,270 @@ AT_STACK_HELPER void at_masked_block_softmax_bf16(const float *S_strips, uint32_
             uint16_t *pr = p_xt + (s * nt + r) * 16u;
             for (uint32_t i = 0u; i < 16u; ++i) pr[i] = 0u;
         }
+    }
+}
+
+// Bit-exact IEEE-754 floor(x) -> int32_t via pure integer bit manipulation.
+// Emits zero fcvt.w.s.*rtz instructions on Blackhole RISC-V and matches host proxy bit-for-bit.
+[[maybe_unused]] static inline int32_t at_f32_floor_to_i32(float x) {
+    const uint32_t u = q4_bits(x);
+    const uint32_t sign = u >> 31;
+    const int32_t exp = int32_t((u >> 23) & 0xFFu) - 127;
+    const uint32_t frac = u & 0x7FFFFFu;
+    if (exp < 0) {
+        return (sign != 0u && (u & 0x7FFFFFFFu) != 0u) ? -1 : 0;
+    }
+    if (exp >= 23) {
+        if (exp >= 31) {
+            return sign ? (-2147483647 - 1) : 2147483647;
+        }
+        const uint32_t mag = (0x800000u | frac) << uint32_t(exp - 23);
+        return sign ? -int32_t(mag) : int32_t(mag);
+    }
+    const uint32_t shift = uint32_t(23 - exp);
+    const uint32_t mant = 0x800000u | frac;
+    const uint32_t ipart = mant >> shift;
+    const uint32_t rem = mant & ((1u << shift) - 1u);
+    if (sign == 0u) {
+        return int32_t(ipart);
+    }
+    return -int32_t(ipart + (rem != 0u ? 1u : 0u));
+}
+
+// NHWC 2D Pooling for one output spatial row `r = oy * w_out + ox`.
+// mode: 0 = MaxPool2d, 1 = AvgPool2d (count_include_pad=true), 2 = AvgPool2d (count_include_pad=false).
+AT_EXT_STACK_HELPER void at_pool2d_one_row(const float *in_f32, float *out_row,
+                                           uint32_t h_in, uint32_t w_in, uint32_t c_in,
+                                           uint32_t w_out, uint32_t kh, uint32_t kw,
+                                           uint32_t sh, uint32_t sw, uint32_t ph, uint32_t pw,
+                                           uint32_t mode, float inv_area, uint32_t r) {
+    const uint32_t oy = r / w_out;
+    const uint32_t ox = r - oy * w_out;
+    float acc[256];
+    const float init_val = (mode == 0u) ? -3.40282347e+38f : 0.0f;
+    for (uint32_t c0 = 0u; c0 < c_in; c0 += 256u) {
+        const uint32_t cb = (c_in - c0 < 256u) ? (c_in - c0) : 256u;
+        for (uint32_t i = 0u; i < cb; ++i) acc[i] = init_val;
+        uint32_t valid_cnt = 0u;
+        for (uint32_t ky = 0u; ky < kh; ++ky) {
+            const int32_t iy = int32_t(oy * sh + ky) - int32_t(ph);
+            if (iy < 0 || iy >= int32_t(h_in)) continue;
+            for (uint32_t kx = 0u; kx < kw; ++kx) {
+                const int32_t ix = int32_t(ox * sw + kx) - int32_t(pw);
+                if (ix < 0 || ix >= int32_t(w_in)) continue;
+                ++valid_cnt;
+                const float *sr = in_f32 + (uint32_t(iy) * w_in + uint32_t(ix)) * c_in + c0;
+                if (mode == 0u) {
+                    for (uint32_t i = 0u; i < cb; ++i) {
+                        const float v = sr[i];
+                        if (v > acc[i]) acc[i] = v;
+                    }
+                } else {
+                    for (uint32_t i = 0u; i < cb; ++i) {
+                        acc[i] = q4_add(acc[i], sr[i]);
+                    }
+                }
+            }
+        }
+        if (mode == 0u) {
+            if (valid_cnt == 0u) {
+                for (uint32_t i = 0u; i < cb; ++i) out_row[c0 + i] = 0.0f;
+            } else {
+                for (uint32_t i = 0u; i < cb; ++i) out_row[c0 + i] = acc[i];
+            }
+        } else {
+            const float inv = (mode == 2u)
+                                  ? ((valid_cnt > 0u) ? q4_recip(float(valid_cnt)) : 0.0f)
+                                  : ((inv_area > 0.0f) ? inv_area : q4_recip(float(kh * kw)));
+            for (uint32_t i = 0u; i < cb; ++i) {
+                out_row[c0 + i] = q4_mul(acc[i], inv);
+            }
+        }
+    }
+}
+
+// NHWC 2D Resize for one output spatial row `r = oy * w_out + ox`.
+// mode: 0 = Nearest, 1 = Bilinear (align_corners=false), 2 = Bilinear (align_corners=true).
+AT_EXT_STACK_HELPER void at_resize_one_row(const float *in_f32, float *out_row,
+                                           uint32_t h_in, uint32_t w_in, uint32_t c_in,
+                                           uint32_t h_out, uint32_t w_out,
+                                           uint32_t mode, float scale_y, float scale_x, uint32_t r) {
+    if (h_in == 0u || w_in == 0u || h_out == 0u || w_out == 0u) return;
+    const uint32_t oy = r / w_out;
+    const uint32_t ox = r - oy * w_out;
+    if (mode == 0u) {
+        uint32_t iy = (oy * h_in) / h_out;
+        uint32_t ix = (ox * w_in) / w_out;
+        if (iy >= h_in) iy = h_in - 1u;
+        if (ix >= w_in) ix = w_in - 1u;
+        const auto *src32 = reinterpret_cast<const uint32_t *>(in_f32 + (iy * w_in + ix) * c_in);
+        auto *dst32 = reinterpret_cast<uint32_t *>(out_row);
+        for (uint32_t ci = 0u; ci < c_in; ++ci) dst32[ci] = src32[ci];
+        return;
+    }
+    float fy = 0.0f, fx = 0.0f;
+    if (mode == 2u) {
+        const float sy = (scale_y > 0.0f) ? scale_y : ((h_out > 1u) ? q4_mul(float(h_in - 1u), q4_recip(float(h_out - 1u))) : 0.0f);
+        const float sx = (scale_x > 0.0f) ? scale_x : ((w_out > 1u) ? q4_mul(float(w_in - 1u), q4_recip(float(w_out - 1u))) : 0.0f);
+        fy = q4_mul(float(oy), sy);
+        fx = q4_mul(float(ox), sx);
+    } else {
+        const float sy = (scale_y > 0.0f) ? scale_y : q4_mul(float(h_in), q4_recip(float(h_out)));
+        const float sx = (scale_x > 0.0f) ? scale_x : q4_mul(float(w_in), q4_recip(float(w_out)));
+        fy = q4_sub(q4_mul(q4_add(float(oy), 0.5f), sy), 0.5f);
+        fx = q4_sub(q4_mul(q4_add(float(ox), 0.5f), sx), 0.5f);
+    }
+    const float max_y = float(h_in - 1u);
+    const float max_x = float(w_in - 1u);
+    if (fy < 0.0f) fy = 0.0f;
+    if (fy > max_y) fy = max_y;
+    if (fx < 0.0f) fx = 0.0f;
+    if (fx > max_x) fx = max_x;
+
+    const int32_t y0 = at_f32_floor_to_i32(fy);
+    const int32_t x0 = at_f32_floor_to_i32(fx);
+    const int32_t y1 = (y0 + 1 < int32_t(h_in)) ? (y0 + 1) : (int32_t(h_in) - 1);
+    const int32_t x1 = (x0 + 1 < int32_t(w_in)) ? (x0 + 1) : (int32_t(w_in) - 1);
+    const float wy = q4_sub(fy, float(y0));
+    const float wx = q4_sub(fx, float(x0));
+    const float oy_w = q4_sub(1.0f, wy);
+    const float ox_w = q4_sub(1.0f, wx);
+    const float w00 = q4_mul(oy_w, ox_w);
+    const float w01 = q4_mul(oy_w, wx);
+    const float w10 = q4_mul(wy, ox_w);
+    const float w11 = q4_mul(wy, wx);
+
+    const float *p00 = in_f32 + (uint32_t(y0) * w_in + uint32_t(x0)) * c_in;
+    const float *p01 = in_f32 + (uint32_t(y0) * w_in + uint32_t(x1)) * c_in;
+    const float *p10 = in_f32 + (uint32_t(y1) * w_in + uint32_t(x0)) * c_in;
+    const float *p11 = in_f32 + (uint32_t(y1) * w_in + uint32_t(x1)) * c_in;
+    for (uint32_t ci = 0u; ci < c_in; ++ci) {
+        const float t0 = q4_fma(w00, p00[ci], q4_mul(w01, p01[ci]));
+        const float t1 = q4_fma(w10, p10[ci], q4_mul(w11, p11[ci]));
+        out_row[ci] = q4_add(t0, t1);
+    }
+}
+
+// NHWC Bilinear 2D GridSample for one output spatial point `r` with normalized grid (gx, gy) in [-1, 1].
+// mode bit 0: 0 = zeros padding, 1 = border padding; bit 1: 0 = align_corners=false, 1 = align_corners=true.
+AT_EXT_STACK_HELPER void at_grid_sample_one_row(const float *in_f32, const float *grid_f32, float *out_row,
+                                                uint32_t h_in, uint32_t w_in, uint32_t c_in,
+                                                uint32_t mode, uint32_t r) {
+    if (h_in == 0u || w_in == 0u) return;
+    const bool border_pad = (mode & 1u) != 0u;
+    const bool align_corners = (mode & 2u) != 0u;
+    const float gx = grid_f32[r * 2u + 0u];
+    const float gy = grid_f32[r * 2u + 1u];
+
+    float ix = 0.0f, iy = 0.0f;
+    if (align_corners) {
+        ix = q4_mul(q4_mul(q4_add(gx, 1.0f), 0.5f), float(w_in - 1u));
+        iy = q4_mul(q4_mul(q4_add(gy, 1.0f), 0.5f), float(h_in - 1u));
+    } else {
+        ix = q4_sub(q4_mul(q4_mul(q4_add(gx, 1.0f), float(w_in)), 0.5f), 0.5f);
+        iy = q4_sub(q4_mul(q4_mul(q4_add(gy, 1.0f), float(h_in)), 0.5f), 0.5f);
+    }
+    if (border_pad) {
+        const float max_x = float(w_in - 1u);
+        const float max_y = float(h_in - 1u);
+        if (ix < 0.0f) ix = 0.0f;
+        if (ix > max_x) ix = max_x;
+        if (iy < 0.0f) iy = 0.0f;
+        if (iy > max_y) iy = max_y;
+    }
+
+    int32_t x0 = at_f32_floor_to_i32(ix);
+    int32_t y0 = at_f32_floor_to_i32(iy);
+    int32_t x1 = x0 + 1;
+    int32_t y1 = y0 + 1;
+    const float wx = q4_sub(ix, float(x0));
+    const float wy = q4_sub(iy, float(y0));
+    const float ox_w = q4_sub(1.0f, wx);
+    const float oy_w = q4_sub(1.0f, wy);
+    const float w00 = q4_mul(oy_w, ox_w);
+    const float w01 = q4_mul(oy_w, wx);
+    const float w10 = q4_mul(wy, ox_w);
+    const float w11 = q4_mul(wy, wx);
+
+    if (border_pad) {
+        if (x0 < 0) x0 = 0;
+        if (x0 >= int32_t(w_in)) x0 = int32_t(w_in) - 1;
+        if (x1 < 0) x1 = 0;
+        if (x1 >= int32_t(w_in)) x1 = int32_t(w_in) - 1;
+        if (y0 < 0) y0 = 0;
+        if (y0 >= int32_t(h_in)) y0 = int32_t(h_in) - 1;
+        if (y1 < 0) y1 = 0;
+        if (y1 >= int32_t(h_in)) y1 = int32_t(h_in) - 1;
+    }
+
+    const bool y0_ok = (y0 >= 0 && y0 < int32_t(h_in));
+    const bool y1_ok = (y1 >= 0 && y1 < int32_t(h_in));
+    const bool x0_ok = (x0 >= 0 && x0 < int32_t(w_in));
+    const bool x1_ok = (x1 >= 0 && x1 < int32_t(w_in));
+
+    const float *p00 = (y0_ok && x0_ok) ? (in_f32 + (uint32_t(y0) * w_in + uint32_t(x0)) * c_in) : nullptr;
+    const float *p01 = (y0_ok && x1_ok) ? (in_f32 + (uint32_t(y0) * w_in + uint32_t(x1)) * c_in) : nullptr;
+    const float *p10 = (y1_ok && x0_ok) ? (in_f32 + (uint32_t(y1) * w_in + uint32_t(x0)) * c_in) : nullptr;
+    const float *p11 = (y1_ok && x1_ok) ? (in_f32 + (uint32_t(y1) * w_in + uint32_t(x1)) * c_in) : nullptr;
+
+    for (uint32_t ci = 0u; ci < c_in; ++ci) {
+        float acc = 0.0f;
+        if (p00) acc = q4_fma(w00, p00[ci], acc);
+        if (p01) acc = q4_fma(w01, p01[ci], acc);
+        if (p10) acc = q4_fma(w10, p10[ci], acc);
+        if (p11) acc = q4_fma(w11, p11[ci], acc);
+        out_row[ci] = acc;
+    }
+}
+
+// Row / embedding table gather: out_row[0..c_dim) = table[idx[r]][0..c_dim).
+// idx_mode: 0 = FP32 indices (floor via IEEE bits), 1 = raw int32/uint32 indices.
+[[maybe_unused]] static inline void at_gather_one_row(const uint32_t *table_u32, const uint32_t *idx_u32,
+                                                      uint32_t *out_row, uint32_t vocab, uint32_t c_dim,
+                                                      uint32_t idx_mode, uint32_t r) {
+    if (vocab == 0u) return;
+    int32_t idx = (idx_mode == 1u) ? int32_t(idx_u32[r]) : at_f32_floor_to_i32(q4_float(idx_u32[r]));
+    if (idx < 0) idx = 0;
+    if (uint32_t(idx) >= vocab) idx = int32_t(vocab - 1u);
+    const uint32_t *src = table_u32 + uint32_t(idx) * c_dim;
+    for (uint32_t ci = 0u; ci < c_dim; ++ci) out_row[ci] = src[ci];
+}
+
+// Adaptive RMSNorm for one row: y = (1 + scale) * (gamma * RMSNorm(x)) + shift.
+// Stages rows (k <= 512) once in 1-cycle local SRAM; optional gamma/scale/shift may be nullptr.
+AT_EXT_STACK_HELPER void at_adarms_norm_row(const float *in, const float *scale, const float *shift,
+                                            const float *gamma, float *out, uint32_t k, float eps) {
+    if (k <= 512u) {
+        float local[512];
+        float sq_sum = 0.0f;
+        for (uint32_t i = 0u; i < k; ++i) {
+            const float v = in[i];
+            local[i] = v;
+            sq_sum = q4_fma(v, v, sq_sum);
+        }
+        const float inv_k = q4_recip(float(k));
+        const float rstd = q4_rsqrt(q4_add(q4_mul(sq_sum, inv_k), eps));
+        for (uint32_t i = 0u; i < k; ++i) {
+            float nx = q4_mul(local[i], rstd);
+            if (gamma) nx = q4_mul(nx, gamma[i]);
+            const float sc = scale ? q4_add(1.0f, scale[i]) : 1.0f;
+            const float sh = shift ? shift[i] : 0.0f;
+            out[i] = q4_fma(sc, nx, sh);
+        }
+        return;
+    }
+    float sq_sum = 0.0f;
+    for (uint32_t i = 0u; i < k; ++i) {
+        const float v = in[i];
+        sq_sum = q4_fma(v, v, sq_sum);
+    }
+    const float inv_k = q4_recip(float(k));
+    const float rstd = q4_rsqrt(q4_add(q4_mul(sq_sum, inv_k), eps));
+    for (uint32_t i = 0u; i < k; ++i) {
+        float nx = q4_mul(in[i], rstd);
+        if (gamma) nx = q4_mul(nx, gamma[i]);
+        const float sc = scale ? q4_add(1.0f, scale[i]) : 1.0f;
+        const float sh = shift ? shift[i] : 0.0f;
+        out[i] = q4_fma(sc, nx, sh);
     }
 }

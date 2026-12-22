@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Stage 4 AT-Verify planted-bug mutation tests (58 Blackhole v0.1 + v0.2 M1 + v0.3 M2 safety invariants).
+"""Stage 4 AT-Verify planted-bug mutation tests (82 Blackhole v0.1 + v0.2 M1 + v0.3 M2 + v0.4 M3 safety invariants)
+plus model-agnostic 4-Zone L1 / Tier-3 activation streaming / 48 KiB overlay planner tests.
 
 Every planted bug must be rejected by BOTH the primary Kani+Verus-proved Rust
 ``at-verify-rs`` binary and the pure-Python parity validator with identical verdicts.
@@ -14,8 +15,15 @@ import pytest
 from ir.at_graph import ATGraph, OpNode, TensorDesc
 from ir.at_schedule import ATSchedule, L1Region, NoCTransfer, OverlayLoad, SyncBarrier
 from optimizer.scheduler import schedule_graph
+from optimizer.tier3_planner import (
+    PinnedWeightCandidate,
+    plan_double_buffered_overlays,
+    plan_four_zone_l1,
+    plan_tier3_activation_streaming,
+)
 from targets.target_spec import get_target
 from verifier.at_verify import (
+    BH_OVERLAY_SLOT_MAX_BYTES,
     CAP_APPEND_SLICE,
     CAP_NONE,
     CAP_PING_PONG,
@@ -23,28 +31,42 @@ from verifier.at_verify import (
     COLLECTIVE_CH_CREDIT,
     COLLECTIVE_CH_NOC0,
     COLLECTIVE_CH_NOC1,
+    GUARD_GLOBAL_LANDED,
+    GUARD_GLOBAL_LANDED_NOC0,
+    GUARD_GLOBAL_LANDED_NOC1,
+    GUARD_OUTSTANDING_ID,
     PACK_FMT_BF16,
+    PACK_FMT_BFP2,
     PACK_FMT_BFP4,
     PACK_FMT_BFP8,
     PACK_FMT_FP32,
+    Bfp2SparseSpec,
     CollectiveEdge,
     L1Frame,
+    OverlayOpV2,
     SpatialHaloSpec,
     StageCap,
     StaticLoopSpec,
     SubgridBarrier,
     Summa2DSpec,
+    Tier3ActivationSpec,
     TileMask,
     TriscStepV2,
+    bfp2_weight_format_valid,
+    check_bfp2_sparse_safe,
     check_collective_dag_acyclic,
     check_dram_bulk_chunks_safe,
     check_l1_frame_valid,
+    check_overlay_op_v2_safe,
     check_regions_sweep_safe,
+    check_sparse_block_indices_safe,
     check_spatial_halo_safe,
     check_stage_contracts_safe,
     check_static_loop_safe,
     check_subgrid_barriers_safe,
     check_summa_2d_safe,
+    check_tier3_4zone_valid,
+    check_tier3_activation_safe,
     check_trisc_step_v2_safe,
     dram_tail_safe_chunk,
     verify_schedule,
@@ -536,6 +558,211 @@ def _mut_spatial_halo_l1_overflow(s: ATSchedule) -> None:
     ]
 
 
+# -----------------------------------------------------------------------------
+# M3 (v0.4) planted-bug mutations (24 new formal invariants)
+# -----------------------------------------------------------------------------
+
+
+def _valid_overlay_v2_dict() -> dict:
+    return {
+        "step_idx": 1,
+        "slot_idx": 1,
+        "prev_executing_slot": 0,
+        "slot0_addr": 0x030000,
+        "slot1_addr": 0x03C000,
+        "slot_bytes": BH_OVERLAY_SLOT_MAX_BYTES,
+        "load_bytes": 32768,
+        "emits_icache_invalidate": True,
+        "l1_end": 0x180000,
+    }
+
+
+def _valid_tier3_dict() -> dict:
+    return {
+        "tensor_name": "act_hi_res",
+        "arena_base": 0x030000,
+        "arena_end": 0x16E000,
+        "z1_base": 0x030000,
+        "z1_end": 0x080000,
+        "z2_base": 0x080000,
+        "z2_end": 0x0A0000,
+        "z3_base": 0x0A0000,
+        "z3_end": 0x15E000,
+        "z4_base": 0x15E000,
+        "z4_end": 0x16E000,
+        "spill_noc_id": 1,
+        "load_noc_id": 0,
+        "load_guard_kind": "GLOBAL_LANDED_NOC0",
+        "dram_bytes": 16384,
+        "dram_offset": 64,
+        "dram_min_req": 2048,
+        "dram_align": 64,
+        "l1_align": 16,
+    }
+
+
+def _valid_bfp2_sparse_dict() -> dict:
+    return {
+        "layer_name": "proj_bfp2_sparse",
+        "weight_fmt": PACK_FMT_BFP2,
+        "total_blocks": 16,
+        "active_blocks": 4,
+        "hadamard_block_dim": 16,
+        "strip_bytes": 16 * 80,
+        "k_tiles": 16,
+        "block_indices": [0, 4, 9, 15],
+    }
+
+
+def _mut_overlay_v2_clobbers_active_slot(s: ATSchedule) -> None:
+    ov = _valid_overlay_v2_dict()
+    ov["slot_idx"] = 0
+    ov["prev_executing_slot"] = 0
+    s.summary["overlays_v2"] = [ov]
+
+
+def _mut_overlay_v2_invalid_slot(s: ATSchedule) -> None:
+    ov = _valid_overlay_v2_dict()
+    ov["slot_idx"] = 2
+    s.summary["overlays_v2"] = [ov]
+
+
+def _mut_overlay_v2_size_exceeds_48k(s: ATSchedule) -> None:
+    ov = _valid_overlay_v2_dict()
+    ov["slot1_addr"] = 0x040000
+    ov["slot_bytes"] = 65536
+    ov["load_bytes"] = 50000
+    s.summary["overlays_v2"] = [ov]
+
+
+def _mut_overlay_v2_load_exceeds_slot(s: ATSchedule) -> None:
+    ov = _valid_overlay_v2_dict()
+    ov["load_bytes"] = BH_OVERLAY_SLOT_MAX_BYTES + 1
+    s.summary["overlays_v2"] = [ov]
+
+
+def _mut_overlay_v2_missing_icache_inv(s: ATSchedule) -> None:
+    ov = _valid_overlay_v2_dict()
+    ov["emits_icache_invalidate"] = False
+    s.summary["overlays_v2"] = [ov]
+
+
+def _mut_overlay_v2_slots_overlap(s: ATSchedule) -> None:
+    ov = _valid_overlay_v2_dict()
+    ov["slot1_addr"] = 0x038000
+    s.summary["overlays_v2"] = [ov]
+
+
+def _mut_overlay_v2_slot_unaligned(s: ATSchedule) -> None:
+    ov = _valid_overlay_v2_dict()
+    ov["slot0_addr"] = 0x030004
+    s.summary["overlays_v2"] = [ov]
+
+
+def _mut_tier3_4zone_overlap(s: ATSchedule) -> None:
+    t = _valid_tier3_dict()
+    t["z1_end"] = 0x090000
+    s.summary["tier3_activations"] = [t]
+
+
+def _mut_tier3_4zone_unaligned(s: ATSchedule) -> None:
+    t = _valid_tier3_dict()
+    t["z2_base"] = 0x080008
+    s.summary["tier3_activations"] = [t]
+
+
+def _mut_tier3_spill_wrong_noc(s: ATSchedule) -> None:
+    t = _valid_tier3_dict()
+    t["spill_noc_id"] = 0
+    s.summary["tier3_activations"] = [t]
+
+
+def _mut_tier3_load_wrong_noc(s: ATSchedule) -> None:
+    t = _valid_tier3_dict()
+    t["load_noc_id"] = 1
+    s.summary["tier3_activations"] = [t]
+
+
+def _mut_tier3_load_missing_guard(s: ATSchedule) -> None:
+    t = _valid_tier3_dict()
+    t["load_guard_kind"] = "OUTSTANDING_ID"
+    s.summary["tier3_activations"] = [t]
+
+
+def _mut_tier3_load_wrong_noc1_guard(s: ATSchedule) -> None:
+    t = _valid_tier3_dict()
+    t["load_guard_kind"] = "GLOBAL_LANDED_NOC1"
+    s.summary["tier3_activations"] = [t]
+
+
+def _mut_tier3_dram_sys1419_small(s: ATSchedule) -> None:
+    t = _valid_tier3_dict()
+    t["dram_bytes"] = 1024
+    s.summary["tier3_activations"] = [t]
+
+
+def _mut_tier3_dram_unaligned_offset(s: ATSchedule) -> None:
+    t = _valid_tier3_dict()
+    t["dram_offset"] = 32
+    s.summary["tier3_activations"] = [t]
+
+
+def _mut_bfp2_invalid_format(s: ATSchedule) -> None:
+    b = _valid_bfp2_sparse_dict()
+    b["weight_fmt"] = 9
+    s.summary["bfp2_sparse_specs"] = [b]
+
+
+def _mut_bfp2_strip_bytes_mismatch(s: ATSchedule) -> None:
+    b = _valid_bfp2_sparse_dict()
+    b["strip_bytes"] = 16 * 80 + 16
+    s.summary["bfp2_sparse_specs"] = [b]
+
+
+def _mut_bfp2_invalid_k_tiles(s: ATSchedule) -> None:
+    b = _valid_bfp2_sparse_dict()
+    b["k_tiles"] = 6
+    b["strip_bytes"] = 6 * 80
+    s.summary["bfp2_sparse_specs"] = [b]
+
+
+def _mut_bfp2_hadamard_invalid_dim(s: ATSchedule) -> None:
+    b = _valid_bfp2_sparse_dict()
+    b["hadamard_block_dim"] = 8
+    s.summary["bfp2_sparse_specs"] = [b]
+
+
+def _mut_bfp2_sparse_block_oob(s: ATSchedule) -> None:
+    b = _valid_bfp2_sparse_dict()
+    b["active_blocks"] = 17
+    b["block_indices"] = None
+    s.summary["bfp2_sparse_specs"] = [b]
+
+
+def _mut_bfp2_sparse_indices_duplicate(s: ATSchedule) -> None:
+    b = _valid_bfp2_sparse_dict()
+    b["block_indices"] = [0, 4, 4, 15]
+    s.summary["bfp2_sparse_specs"] = [b]
+
+
+def _mut_bfp2_sparse_indices_unsorted(s: ATSchedule) -> None:
+    b = _valid_bfp2_sparse_dict()
+    b["block_indices"] = [0, 9, 4, 15]
+    s.summary["bfp2_sparse_specs"] = [b]
+
+
+def _mut_bfp2_sparse_index_oob(s: ATSchedule) -> None:
+    b = _valid_bfp2_sparse_dict()
+    b["block_indices"] = [0, 4, 9, 16]
+    s.summary["bfp2_sparse_specs"] = [b]
+
+
+def _mut_bfp2_sparse_index_len_mismatch(s: ATSchedule) -> None:
+    b = _valid_bfp2_sparse_dict()
+    b["block_indices"] = [0, 4, 9]
+    s.summary["bfp2_sparse_specs"] = [b]
+
+
 MUTATIONS: List[Tuple[str, Callable[[ATSchedule], None], Optional[str]]] = [
     ("L1_OOB", _mut_l1_oob, "L1_OUT_OF_BOUNDS"),
     ("L1_UNALIGNED", _mut_l1_unaligned, "L1_UNALIGNED"),
@@ -597,6 +824,31 @@ MUTATIONS: List[Tuple[str, Callable[[ATSchedule], None], Optional[str]]] = [
     ("SUMMA_2D_GRID_OVERFLOW", _mut_summa_2d_grid_overflow, "SUMMA_2D_GRID_OVERFLOW"),
     ("SPATIAL_HALO_EXCEEDS_NEIGHBOR", _mut_spatial_halo_exceeds_neighbor, "SPATIAL_HALO_EXCEEDS_NEIGHBOR"),
     ("SPATIAL_HALO_L1_OVERFLOW", _mut_spatial_halo_l1_overflow, "SPATIAL_HALO_L1_OVERFLOW"),
+    # M3 (v0.4) mutations
+    ("OVERLAY_V2_CLOBBERS_ACTIVE_SLOT", _mut_overlay_v2_clobbers_active_slot, "BH_OVERLAY_CLOBBERS_ACTIVE_SLOT"),
+    ("OVERLAY_V2_INVALID_SLOT", _mut_overlay_v2_invalid_slot, "BH_OVERLAY_INVALID_SLOT"),
+    ("OVERLAY_V2_SIZE_EXCEEDS_48K", _mut_overlay_v2_size_exceeds_48k, "BH_OVERLAY_SIZE_EXCEEDS_48K"),
+    ("OVERLAY_V2_LOAD_EXCEEDS_SLOT", _mut_overlay_v2_load_exceeds_slot, "BH_OVERLAY_SIZE_EXCEEDS_48K"),
+    ("OVERLAY_V2_MISSING_ICACHE_INV", _mut_overlay_v2_missing_icache_inv, "BH_OVERLAY_V2_MISSING_ICACHE_INV"),
+    ("OVERLAY_V2_SLOTS_OVERLAP", _mut_overlay_v2_slots_overlap, "BH_OVERLAY_SLOTS_OVERLAP_OR_UNALIGNED"),
+    ("OVERLAY_V2_SLOT_UNALIGNED", _mut_overlay_v2_slot_unaligned, "BH_OVERLAY_SLOTS_OVERLAP_OR_UNALIGNED"),
+    ("TIER3_4ZONE_OVERLAP", _mut_tier3_4zone_overlap, "TIER3_4ZONE_OVERLAP_OR_UNALIGNED"),
+    ("TIER3_4ZONE_UNALIGNED", _mut_tier3_4zone_unaligned, "TIER3_4ZONE_OVERLAP_OR_UNALIGNED"),
+    ("TIER3_SPILL_WRONG_NOC", _mut_tier3_spill_wrong_noc, "TIER3_SPILL_WRONG_NOC"),
+    ("TIER3_LOAD_WRONG_NOC", _mut_tier3_load_wrong_noc, "TIER3_LOAD_WRONG_NOC"),
+    ("TIER3_LOAD_MISSING_GUARD", _mut_tier3_load_missing_guard, "TIER3_LOAD_MISSING_GUARD"),
+    ("TIER3_LOAD_WRONG_NOC1_GUARD", _mut_tier3_load_wrong_noc1_guard, "TIER3_LOAD_MISSING_GUARD"),
+    ("TIER3_DRAM_SYS1419_SMALL", _mut_tier3_dram_sys1419_small, "TIER3_DRAM_SYS1419_OR_ALIGN"),
+    ("TIER3_DRAM_UNALIGNED_OFFSET", _mut_tier3_dram_unaligned_offset, "TIER3_DRAM_SYS1419_OR_ALIGN"),
+    ("BFP2_INVALID_FORMAT", _mut_bfp2_invalid_format, "BH_INVALID_BFP2_FORMAT"),
+    ("BFP2_STRIP_BYTES_MISMATCH", _mut_bfp2_strip_bytes_mismatch, "BH_BFP2_STRIP_BYTES_MISMATCH"),
+    ("BFP2_INVALID_K_TILES", _mut_bfp2_invalid_k_tiles, "BH_BFP2_INVALID_K_TILES"),
+    ("BFP2_HADAMARD_INVALID_DIM", _mut_bfp2_hadamard_invalid_dim, "BH_HADAMARD_INVALID_DIM"),
+    ("BFP2_SPARSE_BLOCK_OOB", _mut_bfp2_sparse_block_oob, "BH_SPARSE_BLOCK_OOB"),
+    ("BFP2_SPARSE_INDICES_DUPLICATE", _mut_bfp2_sparse_indices_duplicate, "BH_SPARSE_BLOCK_INDICES_UNSORTED_OR_DUP"),
+    ("BFP2_SPARSE_INDICES_UNSORTED", _mut_bfp2_sparse_indices_unsorted, "BH_SPARSE_BLOCK_INDICES_UNSORTED_OR_DUP"),
+    ("BFP2_SPARSE_INDEX_OOB", _mut_bfp2_sparse_index_oob, "BH_SPARSE_BLOCK_OOB"),
+    ("BFP2_SPARSE_INDEX_LEN_MISMATCH", _mut_bfp2_sparse_index_len_mismatch, "BH_SPARSE_BLOCK_INDEX_LEN_MISMATCH"),
 ]
 
 
@@ -900,6 +1152,312 @@ def test_barrier_json_optional_tile_mask_subgrid_parity(tmp_path) -> None:
     v_py_bad = verify_schedule_python(s_bad, spec)
     assert not v_py_bad.accepted
     assert "SUBGRID_BARRIER_SEQ_NON_MONOTONIC" in {v.rule for v in v_py_bad.violations}
+
+
+def test_v04_m3_valid_schedule_accepted_by_both_engines() -> None:
+    """Valid v0.4 schedule with OverlayOpV2, Tier3ActivationSpec, and Bfp2SparseSpec passes both engines."""
+    spec = get_target("blackhole_p150")
+    graph, sched = _build_valid_fixture()
+
+    sched.summary["overlays_v2"] = [
+        {**_valid_overlay_v2_dict(), "step_idx": 0, "slot_idx": 0, "prev_executing_slot": 255, "load_bytes": 49152},
+        {**_valid_overlay_v2_dict(), "step_idx": 1, "slot_idx": 1, "prev_executing_slot": 0, "load_bytes": 24576},
+        {**_valid_overlay_v2_dict(), "step_idx": 2, "slot_idx": 0, "prev_executing_slot": 1, "load_bytes": 49152},
+    ]
+    sched.summary["tier3_activations"] = [
+        _valid_tier3_dict(),
+        {**_valid_tier3_dict(), "tensor_name": "act_stage2", "load_guard_kind": "GLOBAL_LANDED", "dram_offset": 16448},
+    ]
+    sched.summary["bfp2_sparse_specs"] = [
+        _valid_bfp2_sparse_dict(),
+        {
+            "layer_name": "proj_bfp2_no_h16",
+            "weight_fmt": "BFP2",
+            "total_blocks": 8,
+            "active_blocks": 0,
+            "hadamard_block_dim": 0,
+            "strip_bytes": 8 * 80,
+            "k_tiles": 8,
+            "block_indices": [],
+        },
+        {
+            "layer_name": "proj_bfp4_h16",
+            "weight_fmt": "BFP4",
+            "total_blocks": 32,
+            "active_blocks": 16,
+            "hadamard_block_dim": 16,
+            "strip_bytes": 16 * 144,
+            "k_tiles": 16,
+        },
+    ]
+
+    v_rs = verify_schedule(sched, spec, graph, prefer_rust=True)
+    v_py = verify_schedule_python(sched, spec, graph)
+    assert v_rs.accepted and "at-verify-rs" in v_rs.engine, v_rs.summary()
+    assert v_py.accepted, v_py.summary()
+
+
+def test_v04_top_level_json_fields_parity(tmp_path) -> None:
+    """Top-level JSON overlays_v2, tier3_activations, and bfp2_sparse_specs match Rust CLI and Python."""
+    import json
+    import subprocess
+    from pathlib import Path
+
+    spec = get_target("blackhole_p150")
+    _, base = _build_valid_fixture()
+    bin_path = rust_verifier_bin(auto_build=False)
+    assert bin_path is not None
+    spec_path = Path(__file__).resolve().parent.parent / "targets" / "blackhole_p150" / "spec.json"
+
+    d_ok = base.to_dict()
+    d_ok["overlays_v2"] = [_valid_overlay_v2_dict()]
+    d_ok["tier3_activations"] = [_valid_tier3_dict()]
+    d_ok["bfp2_sparse_specs"] = [_valid_bfp2_sparse_dict()]
+    ok_path = tmp_path / "ok_v04_toplevel.atschedule.json"
+    ok_path.write_text(json.dumps(d_ok), encoding="utf-8")
+    res_ok = subprocess.run(
+        [str(bin_path), "--spec", str(spec_path), "--schedule", str(ok_path), "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    data_ok = json.loads(res_ok.stdout)
+    assert res_ok.returncode == 0 and data_ok["accepted"], res_ok.stdout
+
+    # Mutate top-level overlay to clobber active slot and verify rejection.
+    d_bad = copy.deepcopy(d_ok)
+    d_bad["overlays_v2"][0]["prev_executing_slot"] = d_bad["overlays_v2"][0]["slot_idx"]
+    bad_path = tmp_path / "bad_v04_toplevel.atschedule.json"
+    bad_path.write_text(json.dumps(d_bad), encoding="utf-8")
+    res_bad = subprocess.run(
+        [str(bin_path), "--spec", str(spec_path), "--schedule", str(bad_path), "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    data_bad = json.loads(res_bad.stdout)
+    assert res_bad.returncode != 0 and not data_bad["accepted"]
+    assert "BH_OVERLAY_CLOBBERS_ACTIVE_SLOT" in {v["rule"] for v in data_bad["violations"]}
+
+    # Python parity when attached as top-level attributes on ATSchedule.
+    s_ok = copy.deepcopy(base)
+    setattr(s_ok, "overlays_v2", [_valid_overlay_v2_dict()])
+    setattr(s_ok, "tier3_activations", [_valid_tier3_dict()])
+    setattr(s_ok, "bfp2_sparse_specs", [_valid_bfp2_sparse_dict()])
+    assert verify_schedule_python(s_ok, spec).accepted
+
+    setattr(s_ok, "overlays_v2", [{**_valid_overlay_v2_dict(), "prev_executing_slot": 1}])
+    v_py_bad = verify_schedule_python(s_ok, spec)
+    assert not v_py_bad.accepted
+    assert "BH_OVERLAY_CLOBBERS_ACTIVE_SLOT" in {v.rule for v in v_py_bad.violations}
+
+
+def test_python_kernel_helpers_match_m3_theorems() -> None:
+    """Direct unit check on Python M3 parity helpers (OverlayOpV2, Tier3ActivationSpec, Bfp2SparseSpec)."""
+    spec = get_target("blackhole_p150")
+
+    ov_ok = OverlayOpV2(0, 1, 0x030000, 0x03C000, 49152, 49152, True, 0x180000)
+    assert check_overlay_op_v2_safe(spec, ov_ok)
+    assert not check_overlay_op_v2_safe(spec, OverlayOpV2(0, 0, 0x030000, 0x03C000, 49152, 49152, True, 0x180000))
+    assert not check_overlay_op_v2_safe(spec, OverlayOpV2(0, 1, 0x030000, 0x03C000, 49152, 49153, True, 0x180000))
+    assert not check_overlay_op_v2_safe(spec, OverlayOpV2(0, 1, 0x030000, 0x03C000, 49152, 49152, False, 0x180000))
+
+    t3_ok = Tier3ActivationSpec(
+        0x030000, 0x16E000,
+        0x030000, 0x080000,
+        0x080000, 0x0A0000,
+        0x0A0000, 0x15E000,
+        0x15E000, 0x16E000,
+        1, 0, GUARD_GLOBAL_LANDED_NOC0,
+        16384, 64, 2048, 64, 16,
+    )
+    assert check_tier3_4zone_valid(spec, t3_ok)
+    assert check_tier3_activation_safe(spec, t3_ok)
+    assert check_tier3_activation_safe(
+        spec,
+        Tier3ActivationSpec(
+            0x030000, 0x16E000, 0x030000, 0x080000, 0x080000, 0x0A0000,
+            0x0A0000, 0x15E000, 0x15E000, 0x16E000,
+            1, 0, GUARD_GLOBAL_LANDED, 2048, 0, 2048, 64, 16,
+        ),
+    )
+    assert not check_tier3_activation_safe(
+        spec,
+        Tier3ActivationSpec(
+            0x030000, 0x16E000, 0x030000, 0x080000, 0x080000, 0x0A0000,
+            0x0A0000, 0x15E000, 0x15E000, 0x16E000,
+            1, 0, GUARD_OUTSTANDING_ID, 2048, 0, 2048, 64, 16,
+        ),
+    )
+    assert not check_tier3_activation_safe(
+        spec,
+        Tier3ActivationSpec(
+            0x030000, 0x16E000, 0x030000, 0x080000, 0x080000, 0x0A0000,
+            0x0A0000, 0x15E000, 0x15E000, 0x16E000,
+            1, 0, GUARD_GLOBAL_LANDED_NOC1, 2048, 0, 2048, 64, 16,
+        ),
+    )
+
+    assert bfp2_weight_format_valid(PACK_FMT_BF16)
+    assert bfp2_weight_format_valid(PACK_FMT_BFP8)
+    assert bfp2_weight_format_valid(PACK_FMT_BFP4)
+    assert bfp2_weight_format_valid(PACK_FMT_BFP2)
+    assert not bfp2_weight_format_valid(PACK_FMT_FP32)
+    assert check_bfp2_sparse_safe(Bfp2SparseSpec(PACK_FMT_BFP2, 16, 4, 16, 16 * 80, 16))
+    assert not check_bfp2_sparse_safe(Bfp2SparseSpec(PACK_FMT_BFP2, 16, 4, 16, 16 * 80 + 1, 16))
+    assert not check_bfp2_sparse_safe(Bfp2SparseSpec(PACK_FMT_BFP2, 16, 4, 32, 16 * 80, 16))
+    assert check_sparse_block_indices_safe(16, 4, [0, 3, 7, 15])
+    assert not check_sparse_block_indices_safe(16, 4, [0, 3, 3, 15])
+    assert not check_sparse_block_indices_safe(16, 4, [0, 7, 3, 15])
+    assert not check_sparse_block_indices_safe(16, 4, [0, 3, 7, 16])
+
+
+def test_four_zone_l1_planner_knapsack_and_verifier_acceptance() -> None:
+    """4-Zone L1 planner solves 0/1 knapsack cleanly and emits Stage-4-accepted l1_frame + tier3_activations."""
+    spec = get_target("blackhole_p150")
+    graph, sched = _build_valid_fixture()
+
+    # Exact Blackhole 1,272 KiB arena = 1,302,528 B.
+    # Reserve 320 KiB transient, 128 KiB handoff/KV, 64 KiB prefetch ring -> 760 KiB = 778,240 B for Zone 3.
+    # Classic 0/1 knapsack trap: item A (460 KiB, val 465) has highest density (1.011),
+    # while B (380 KiB, val 380) + C (380 KiB, val 380) fit exactly (760 KiB) with total value 760 > 465!
+    cands = [
+        PinnedWeightCandidate("w_high_density_trap", 460 * 1024, 465.0),
+        PinnedWeightCandidate("w_opt_b", 380 * 1024, 380.0),
+        PinnedWeightCandidate("w_opt_c", 380 * 1024, 380.0),
+        PinnedWeightCandidate("w_too_big", 900 * 1024, 9999.0),
+    ]
+    layout = plan_four_zone_l1(
+        spec=spec,
+        transient_bytes=320 * 1024,
+        handoff_kv_bytes=128 * 1024,
+        prefetch_ring_bytes=64 * 1024,
+        pinned_weight_candidates=cands,
+    )
+
+    assert layout.arena_base == 0x030000
+    assert layout.arena_end == 0x16E000
+    assert (layout.arena_end - layout.arena_base) == 1272 * 1024
+    assert layout.zone1_transient == (0x030000, 0x080000)
+    assert layout.zone2_handoff_kv == (0x080000, 0x0A0000)
+    assert layout.zone4_prefetch_ring == (0x15E000, 0x16E000)
+    assert layout.z1_end <= layout.z2_base and layout.z2_end <= layout.z3_base
+    assert layout.z3_end <= layout.z4_base and layout.z4_end <= layout.arena_end
+    assert set(layout.pinned_weight_names) == {"w_opt_b", "w_opt_c"}
+    assert set(layout.spilled_weight_names) == {"w_high_density_trap", "w_too_big"}
+    assert layout.pinned_total_value == pytest.approx(760.0)
+    assert layout.free_headroom_bytes == 0
+
+    sched.summary["l1_frame"] = layout.l1_frame
+    sched.summary["tier3_activations"] = layout.tier3_activations
+    v_rs = verify_schedule(sched, spec, graph, prefer_rust=True)
+    v_py = verify_schedule_python(sched, spec, graph)
+    assert v_rs.accepted and "at-verify-rs" in v_rs.engine, v_rs.summary()
+    assert v_py.accepted, v_py.summary()
+
+    with pytest.raises(MemoryError):
+        plan_four_zone_l1(spec, 900 * 1024, 300 * 1024, 200 * 1024, [])
+
+
+def test_tier3_activation_streaming_belady_eviction_and_verifier_acceptance() -> None:
+    """Belady/farthest-next-use Tier-3 streaming spills farthest tensor across 8 DRAM channels and passes Stage 4."""
+    spec = get_target("blackhole_p150")
+    graph, sched = _build_valid_fixture()
+
+    # Tensors A and B born at step 0; C born at step 1 overflows 200 KiB budget.
+    # A's next use (step 5) is farther than B's next use (step 2), so Belady evicts A only!
+    tensors = {
+        "act_far": 100 * 1024,
+        "act_near": 100 * 1024,
+        "act_mid": 100 * 1024,
+    }
+    live_intervals = {
+        "act_far": (0, 5),
+        "act_near": (0, 2),
+        "act_mid": (1, 2),
+    }
+    plan = plan_tier3_activation_streaming(
+        tensors=tensors,
+        live_intervals=live_intervals,
+        l1_transient_budget=200 * 1024,
+        spec=spec,
+        dram_base_offset=4096,
+    )
+    assert plan.peak_l1_bytes_before == 300 * 1024
+    assert plan.peak_l1_bytes_after == 200 * 1024
+    assert plan.fits_budget
+    assert [sp.tensor_name for sp in plan.spills] == ["act_far"]
+    sp0 = plan.spills[0]
+    assert sp0.spill_noc_id == 1 and sp0.load_noc_id == 0
+    assert sp0.load_guard_kind == "GLOBAL_LANDED_NOC0"
+    assert sp0.dram_bytes >= 2048 and sp0.dram_bytes % 64 == 0 and sp0.dram_offset % 64 == 0
+    assert sp0.spill_step == 1 and sp0.prefetch_step == 4 and sp0.consume_step == 5
+
+    # Verify balanced 8-channel GDDR6 striping across 8 spilled long-lived skip tensors.
+    many_tensors = {f"skip_{i}": 64 * 1024 for i in range(10)}
+    many_intervals = {f"skip_{i}": (i, 20 + i) for i in range(10)}
+    plan8 = plan_tier3_activation_streaming(
+        tensors=many_tensors,
+        live_intervals=many_intervals,
+        l1_transient_budget=128 * 1024,
+        spec=spec,
+        dram_base_offset=0,
+    )
+    assert len(plan8.spills) >= 8
+    assert all(ch_b > 0 for ch_b in plan8.dram_channel_bytes)
+    assert len(plan8.dram_channel_bytes) == spec.memory.dram_channels
+
+    sched.summary["tier3_activations"] = plan8.tier3_activation_specs
+    sched.noc_transfers.extend(plan8.noc_transfers)
+    v_rs = verify_schedule(sched, spec, graph, prefer_rust=True)
+    v_py = verify_schedule_python(sched, spec, graph)
+    assert v_rs.accepted and "at-verify-rs" in v_rs.engine, v_rs.summary()
+    assert v_py.accepted, v_py.summary()
+
+    # Zero spills when everything fits within budget.
+    no_spill = plan_tier3_activation_streaming(
+        tensors={"a": 32 * 1024, "b": 32 * 1024},
+        live_intervals={"a": (0, 2), "b": (1, 3)},
+        l1_transient_budget=128 * 1024,
+        spec=spec,
+    )
+    assert no_spill.spills == [] and no_spill.total_dram_spill_bytes == 0 and no_spill.fits_budget
+
+
+def test_double_buffered_overlays_planner_and_verifier_acceptance() -> None:
+    """48 KiB double-buffered ping-pong overlay planner alternates slots, sets RISCV_IC_INVALIDATE, and passes Stage 4."""
+    spec = get_target("blackhole_p150")
+    graph, sched = _build_valid_fixture()
+
+    ov_plan = plan_double_buffered_overlays(
+        kernel_blobs_bytes=[12000, 49152, 24576, 36000, 49152],
+        spec=spec,
+        slot_base_addr=0x030000,
+    )
+    assert ov_plan.slot_bytes == 49152
+    assert ov_plan.slot0_addr == 0x030000
+    assert ov_plan.slot1_addr == 0x030000 + 49152
+    assert ov_plan.total_reserved_bytes == 2 * 49152
+    assert len(ov_plan.overlays_v2) == 5
+    for step, ov in enumerate(ov_plan.overlays_v2):
+        assert ov["slot_idx"] == step % 2
+        assert ov["slot_idx"] != ov["prev_executing_slot"]
+        assert ov["emits_icache_invalidate"] is True
+        assert 0 < ov["load_bytes"] <= 49152
+
+    sched.summary["overlays_v2"] = ov_plan.overlays_v2
+    sched.overlay_loads.extend(ov_plan.overlay_loads)
+    v_rs = verify_schedule(sched, spec, graph, prefer_rust=True)
+    v_py = verify_schedule_python(sched, spec, graph)
+    assert v_rs.accepted and "at-verify-rs" in v_rs.engine, v_rs.summary()
+    assert v_py.accepted, v_py.summary()
+
+    with pytest.raises(ValueError):
+        plan_double_buffered_overlays([49153], spec, slot_base_addr=0x030000)
+    with pytest.raises(ValueError):
+        plan_double_buffered_overlays([4096], spec, slot_base_addr=0x030004)
+    with pytest.raises(ValueError):
+        plan_double_buffered_overlays([4096], spec, slot_base_addr=0x000010)
 
 
 @pytest.mark.parametrize("name,mut_fn,expected_rule", MUTATIONS, ids=[m[0] for m in MUTATIONS])

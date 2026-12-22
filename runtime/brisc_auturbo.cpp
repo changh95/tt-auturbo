@@ -18,6 +18,18 @@
 #include "auturbo_math.h"
 #include "model_schedule_gen.h"
 
+#ifndef AT_MODEL_HAS_EXT_OPS
+#define AT_MODEL_HAS_EXT_OPS 0u
+#endif
+#ifndef AT_MODEL_HAS_DRAM_EXT_OPS
+#define AT_MODEL_HAS_DRAM_EXT_OPS 0u
+#endif
+
+// On 100% L1-pinned models without DRAM layers or Tier-3 DRAM ops, NCRISC never issues NoC 0 DRAM reads
+// and BRISC never issues NoC 1 DRAM writes, so BRISC runs writes/mcasts/atomics on NoC 0's 16-entry FIFO
+// in forward (+X, +Y) direction from Tile 0 with zero wrap-around.
+static constexpr bool AT_BRISC_USE_NOC0 = (AT_MODEL_HAS_DRAM_LAYERS == 0u) && (AT_MODEL_HAS_DRAM_EXT_OPS == 0u);
+
 static_assert(AT_FW_END == 0x018000u, "brisc.ld AT_FW_END");
 
 #define NOC_READ_CMD_BUF     0u
@@ -51,6 +63,8 @@ static uint32_t at_ncrisc_seq;
 static bool at_common_cfg_done;
 static bool at_strip_sems_ready;
 static uint64_t at_strip_cfg_key;
+[[maybe_unused]] static uint32_t at_fpu_dyn_tag;
+[[maybe_unused]] static bool at_fpu_dyn_dirty;
 
 static inline const volatile AuturboConfig *at_cfg() {
     return (const volatile AuturboConfig *)AT_CONFIG_ADDR;
@@ -78,17 +92,33 @@ static inline uint32_t noc_rd(uint32_t offset) {
     return PHYS_RD32(NOC0_BASE + offset);
 }
 
-static inline void noc1_wr(uint32_t offset, uint32_t value) {
+[[maybe_unused]] static inline void noc1_wr(uint32_t offset, uint32_t value) {
     PHYS_WR32(AT_NOC1_BASE + offset, value);
 }
 
-static inline uint32_t noc1_rd(uint32_t offset) {
+[[maybe_unused]] static inline uint32_t noc1_rd(uint32_t offset) {
     return PHYS_RD32(AT_NOC1_BASE + offset);
 }
 
 // On Blackhole NoC 1, multicast rectangles swap (start, end) corners vs NoC 0.
-static inline uint32_t noc0_rect_to_noc1(uint32_t rc) {
+[[maybe_unused]] static inline uint32_t noc0_rect_to_noc1(uint32_t rc) {
     return ((rc & 0xFFFu) << 12) | ((rc >> 12) & 0xFFFu);
+}
+
+[[gnu::always_inline]] static inline void noc_tx_wr(uint32_t offset, uint32_t value) {
+    if constexpr (AT_BRISC_USE_NOC0) {
+        noc_wr(offset, value);
+    } else {
+        noc1_wr(offset, value);
+    }
+}
+
+[[gnu::always_inline]] static inline uint32_t noc_tx_rd(uint32_t offset) {
+    if constexpr (AT_BRISC_USE_NOC0) {
+        return noc_rd(offset);
+    } else {
+        return noc1_rd(offset);
+    }
 }
 
 static inline uint32_t noc_cmd_offset(uint32_t cmd_buf, uint32_t reg) {
@@ -147,21 +177,21 @@ static inline uint32_t wall_clock() {
         }
         FENCE_L1();
         const uint32_t wb = NOC_WRITE_CMD_BUF;
-        if (tile && noc_ok && !noc1_rd(noc_cmd_offset(wb, NOC_CMD_CTRL))) {
-            noc1_wr(noc_cmd_offset(wb, NOC_TARG_ADDR_LO), AT_FAIL_STAGE_ADDR);
-            noc1_wr(noc_cmd_offset(wb, NOC_RET_ADDR_LO), AT_FAIL_SLOTS_ADDR + tile * AT_FAIL_SLOT_BYTES);
-            noc1_wr(noc_cmd_offset(wb, NOC_RET_ADDR_MID), 0u);
-            noc1_wr(noc_cmd_offset(wb, NOC_RET_ADDR_HI), at_cfg()->root_coord);
-            noc1_wr(noc_cmd_offset(wb, NOC_PACKET_TAG), 0u);
-            noc1_wr(noc_cmd_offset(wb, NOC_AT_LEN_BE), AT_FAIL_SLOT_BYTES);
-            noc1_wr(noc_cmd_offset(wb, NOC_CMD_CTRL), 1u);
-            while (noc1_rd(noc_cmd_offset(wb, NOC_CMD_CTRL))) {
+        if (tile && noc_ok && !noc_tx_rd(noc_cmd_offset(wb, NOC_CMD_CTRL))) {
+            noc_tx_wr(noc_cmd_offset(wb, NOC_TARG_ADDR_LO), AT_FAIL_STAGE_ADDR);
+            noc_tx_wr(noc_cmd_offset(wb, NOC_RET_ADDR_LO), AT_FAIL_SLOTS_ADDR + tile * AT_FAIL_SLOT_BYTES);
+            noc_tx_wr(noc_cmd_offset(wb, NOC_RET_ADDR_MID), 0u);
+            noc_tx_wr(noc_cmd_offset(wb, NOC_RET_ADDR_HI), at_cfg()->root_coord);
+            noc_tx_wr(noc_cmd_offset(wb, NOC_PACKET_TAG), 0u);
+            noc_tx_wr(noc_cmd_offset(wb, NOC_AT_LEN_BE), AT_FAIL_SLOT_BYTES);
+            noc_tx_wr(noc_cmd_offset(wb, NOC_CMD_CTRL), 1u);
+            while (noc_tx_rd(noc_cmd_offset(wb, NOC_CMD_CTRL))) {
             }
-            noc1_wr(noc_cmd_offset(wb, NOC_TARG_ADDR_LO), AT_ERROR_ADDR);
-            noc1_wr(noc_cmd_offset(wb, NOC_RET_ADDR_LO), AT_ERROR_ADDR);
-            noc1_wr(noc_cmd_offset(wb, NOC_RET_ADDR_HI), at_cfg()->root_coord);
-            noc1_wr(noc_cmd_offset(wb, NOC_AT_LEN_BE), 4u);
-            noc1_wr(noc_cmd_offset(wb, NOC_CMD_CTRL), 1u);
+            noc_tx_wr(noc_cmd_offset(wb, NOC_TARG_ADDR_LO), AT_ERROR_ADDR);
+            noc_tx_wr(noc_cmd_offset(wb, NOC_RET_ADDR_LO), AT_ERROR_ADDR);
+            noc_tx_wr(noc_cmd_offset(wb, NOC_RET_ADDR_HI), at_cfg()->root_coord);
+            noc_tx_wr(noc_cmd_offset(wb, NOC_AT_LEN_BE), 4u);
+            noc_tx_wr(noc_cmd_offset(wb, NOC_CMD_CTRL), 1u);
         }
     }
     for (;;) {
@@ -192,17 +222,41 @@ static inline void wait_tensix(uint32_t wait_mask) {
     AT_WAIT(!noc_rd(noc_cmd_offset(cmd_buf, NOC_CMD_CTRL)), AT_FAM_NOC_CMD, AT_SITE(0x04u), false);
 }
 
-[[gnu::always_inline]] static inline void noc1_wait_cmd_ready(uint32_t cmd_buf) {
+[[maybe_unused, gnu::always_inline]] static inline void noc1_wait_cmd_ready(uint32_t cmd_buf) {
     // NoC 1 runs with NIU_CFG_0 bit 16 = 0 (DRAM/NoC1 separation invariant; 1-entry command buffer).
     AT_WAIT(!noc1_rd(noc_cmd_offset(cmd_buf, NOC_CMD_CTRL)), AT_FAM_NOC_CMD, AT_SITE(0x03u), false);
 }
 
-[[gnu::always_inline]] static inline void noc1_trigger(uint32_t cmd_buf) {
+[[maybe_unused, gnu::always_inline]] static inline void noc1_trigger(uint32_t cmd_buf) {
     noc1_wr(noc_cmd_offset(cmd_buf, NOC_CMD_CTRL), 1u);
 }
 
-[[gnu::always_inline]] static inline void noc1_wait_cmd_accepted(uint32_t cmd_buf) {
+[[maybe_unused, gnu::always_inline]] static inline void noc1_wait_cmd_accepted(uint32_t cmd_buf) {
     AT_WAIT(!noc1_rd(noc_cmd_offset(cmd_buf, NOC_CMD_CTRL)), AT_FAM_NOC_CMD, AT_SITE(0x04u), false);
+}
+
+[[gnu::always_inline]] static inline void noc_tx_wait_cmd_ready(uint32_t cmd_buf) {
+    if constexpr (AT_BRISC_USE_NOC0) {
+        noc_wait_cmd_ready(cmd_buf);
+    } else {
+        noc1_wait_cmd_ready(cmd_buf);
+    }
+}
+
+[[gnu::always_inline]] static inline void noc_tx_trigger(uint32_t cmd_buf) {
+    if constexpr (AT_BRISC_USE_NOC0) {
+        noc_trigger(cmd_buf);
+    } else {
+        noc1_trigger(cmd_buf);
+    }
+}
+
+[[gnu::always_inline]] static inline void noc_tx_wait_cmd_accepted(uint32_t cmd_buf) {
+    if constexpr (AT_BRISC_USE_NOC0) {
+        noc_wait_cmd_accepted(cmd_buf);
+    } else {
+        noc1_wait_cmd_accepted(cmd_buf);
+    }
 }
 
 static inline __attribute__((always_inline)) void noc_wait_outstanding_id(uint32_t id) {
@@ -264,15 +318,15 @@ static uint32_t noc_write_async(uint32_t dst_coord, uint32_t dst_addr, uint32_t 
     uint32_t packets = 0u;
     for (uint32_t done = 0u; done < size; done += NOC_MAX_BULK) {
         const uint32_t rest = size - done;
-        noc1_wait_cmd_ready(NOC_WRITE_CMD_BUF);
-        noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_TARG_ADDR_LO), src_addr + done);
-        noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_LO), dst_addr + done);
-        noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_MID), 0u);
-        noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_HI), dst_coord);
-        noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_PACKET_TAG), 0u);
-        noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_AT_LEN_BE), rest < NOC_MAX_BULK ? rest : NOC_MAX_BULK);
-        noc1_trigger(NOC_WRITE_CMD_BUF);
-        noc1_wait_cmd_accepted(NOC_WRITE_CMD_BUF);
+        noc_tx_wait_cmd_ready(NOC_WRITE_CMD_BUF);
+        noc_tx_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_TARG_ADDR_LO), src_addr + done);
+        noc_tx_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_LO), dst_addr + done);
+        noc_tx_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_MID), 0u);
+        noc_tx_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_HI), dst_coord);
+        noc_tx_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_PACKET_TAG), 0u);
+        noc_tx_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_AT_LEN_BE), rest < NOC_MAX_BULK ? rest : NOC_MAX_BULK);
+        noc_tx_trigger(NOC_WRITE_CMD_BUF);
+        noc_tx_wait_cmd_accepted(NOC_WRITE_CMD_BUF);
         ++packets;
     }
     return packets;
@@ -283,13 +337,39 @@ static inline uint32_t noc0_write_acks() {
 }
 
 static inline uint32_t noc_write_acks() {
-    return noc1_rd(NOC_WR_ACK_RECEIVED);
+    return noc_tx_rd(NOC_WR_ACK_RECEIVED);
 }
 
 static void noc_write_sync(uint32_t dst_coord, uint32_t dst_addr, uint32_t src_addr, uint32_t size) {
     const uint32_t base = noc_write_acks();
     const uint32_t expected = noc_write_async(dst_coord, dst_addr, src_addr, size);
     AT_WAIT(noc_write_acks() - base >= expected, AT_FAM_MCAST, AT_SITE(0x06u), true);
+}
+
+// SYS-1419 tail-safe bulk 16 KiB NoC1 DRAM write (>=2 KiB, 64B aligned; tail chunk never drops below 2 KiB).
+[[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static void noc1_dram_write_sync(
+    uint32_t dst_coord, uint32_t dram_addr, uint32_t src_addr, uint32_t size) {
+    const uint32_t base = noc1_rd(NOC_WR_ACK_RECEIVED);
+    uint32_t expected = 0u;
+    uint32_t done = 0u;
+    while (done < size) {
+        const uint32_t rest = size - done;
+        const uint32_t chunk = (rest <= NOC_MAX_BULK)
+                                   ? rest
+                                   : ((rest - NOC_MAX_BULK < 2048u) ? (NOC_MAX_BULK - 2048u) : NOC_MAX_BULK);
+        noc1_wait_cmd_ready(NOC_WRITE_CMD_BUF);
+        noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_TARG_ADDR_LO), src_addr + done);
+        noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_LO), dram_addr + done);
+        noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_MID), 0u);
+        noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_HI), dst_coord);
+        noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_PACKET_TAG), 0u);
+        noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_AT_LEN_BE), chunk);
+        noc1_trigger(NOC_WRITE_CMD_BUF);
+        noc1_wait_cmd_accepted(NOC_WRITE_CMD_BUF);
+        ++expected;
+        done += chunk;
+    }
+    AT_WAIT(noc1_rd(NOC_WR_ACK_RECEIVED) - base >= expected, AT_FAM_MCAST, AT_SITE(0x06u), true);
 }
 
 static void noc_write_pcie_sync(uint32_t pcie_coord, uint64_t host_paddr, uint32_t src_addr, uint32_t size) {
@@ -331,13 +411,14 @@ static void mcast_write_list(uint32_t dst, uint32_t src, uint32_t bytes,
         const uint32_t chunk = rest < NOC_MAX_BULK ? rest : NOC_MAX_BULK;
         for (uint32_t r = 0u; r < rect_count; ++r) {
             if (!rects[r][1]) continue;
-            noc1_wait_cmd_ready(NOC_MCAST_CMD_BUF);
-            noc1_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_TARG_ADDR_LO), src + done);
-            noc1_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_RET_ADDR_LO), dst + done);
-            noc1_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_RET_ADDR_HI), noc0_rect_to_noc1(rects[r][0]));
-            noc1_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_AT_LEN_BE), chunk);
-            noc1_trigger(NOC_MCAST_CMD_BUF);
-            noc1_wait_cmd_accepted(NOC_MCAST_CMD_BUF);
+            const uint32_t rect_coord = AT_BRISC_USE_NOC0 ? rects[r][0] : noc0_rect_to_noc1(rects[r][0]);
+            noc_tx_wait_cmd_ready(NOC_MCAST_CMD_BUF);
+            noc_tx_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_TARG_ADDR_LO), src + done);
+            noc_tx_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_RET_ADDR_LO), dst + done);
+            noc_tx_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_RET_ADDR_HI), rect_coord);
+            noc_tx_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_AT_LEN_BE), chunk);
+            noc_tx_trigger(NOC_MCAST_CMD_BUF);
+            noc_tx_wait_cmd_accepted(NOC_MCAST_CMD_BUF);
             expected += rects[r][1];
         }
     }
@@ -374,13 +455,13 @@ static void mcast_write_active(uint32_t dst, uint32_t src, uint32_t bytes) {
     AT_WAIT(noc_write_acks() - base >= expected, AT_FAM_MCAST, AT_SITE(0x07u), true);
 }
 
-[[gnu::always_inline]] static inline void noc1_atomic_inc(uint32_t dst_coord, uint32_t dst_addr) {
-    noc1_wait_cmd_ready(NOC_ATOMIC_CMD_BUF);
-    noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_TARG_ADDR_LO), dst_addr);
-    noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_TARG_ADDR_HI), dst_coord);
-    noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_AT_LEN_BE), NOC_AT_INCR_GET | ((dst_addr >> 2) & 3u));
-    noc1_trigger(NOC_ATOMIC_CMD_BUF);
-    noc1_wait_cmd_accepted(NOC_ATOMIC_CMD_BUF);
+[[gnu::always_inline]] static inline void noc_tx_atomic_inc(uint32_t dst_coord, uint32_t dst_addr) {
+    noc_tx_wait_cmd_ready(NOC_ATOMIC_CMD_BUF);
+    noc_tx_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_TARG_ADDR_LO), dst_addr);
+    noc_tx_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_TARG_ADDR_HI), dst_coord);
+    noc_tx_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_AT_LEN_BE), NOC_AT_INCR_GET | ((dst_addr >> 2) & 3u));
+    noc_tx_trigger(NOC_ATOMIC_CMD_BUF);
+    noc_tx_wait_cmd_accepted(NOC_ATOMIC_CMD_BUF);
 }
 
 [[maybe_unused]] static void at_sync_row() {
@@ -401,7 +482,7 @@ static void mcast_write_active(uint32_t dst, uint32_t src, uint32_t bytes) {
         FENCE_L1();
         mcast_write_row(AT_ROW_STEP_GO, AT_ROW_STEP_GO, 4u);
     } else {
-        noc1_atomic_inc(c->row_leader_coord, AT_ROW_BARRIER_CNT);
+        noc_tx_atomic_inc(c->row_leader_coord, AT_ROW_BARRIER_CNT);
         const uint32_t next = PHYS_RD32(AT_ROW_STEP_SEQ) + 1u;
         PHYS_WR32(AT_ROW_STEP_SEQ, next);
         AT_WAIT(([&] {
@@ -430,7 +511,7 @@ static void at_sync_active() {
                         }()),
                         AT_FAM_CROSS, AT_SITE(0x0Du), true);
             }
-            noc1_atomic_inc(c->root_coord, AT_COL_BARRIER_CNT);
+            noc_tx_atomic_inc(c->root_coord, AT_COL_BARRIER_CNT);
             const uint32_t next = PHYS_RD32(AT_ACTIVE_STEP_SEQ) + 1u;
             PHYS_WR32(AT_ACTIVE_STEP_SEQ, next);
             AT_WAIT(([&] {
@@ -440,7 +521,7 @@ static void at_sync_active() {
                     AT_FAM_CROSS, AT_SITE(0x0Bu), true);
         } else if (!c->tile_idx) {
             // Tile 0 is never row 0's leader when grid_cols > 1; send non-blocking row arrival before waiting on col arrivals.
-            noc1_atomic_inc(c->row_leader_coord, AT_ROW_BARRIER_CNT);
+            noc_tx_atomic_inc(c->row_leader_coord, AT_ROW_BARRIER_CNT);
             const uint32_t c_target = PHYS_RD32(AT_COL_BARRIER_TGT) + c->active_rows;
             PHYS_WR32(AT_COL_BARRIER_TGT, c_target);
             AT_WAIT(([&] {
@@ -453,7 +534,7 @@ static void at_sync_active() {
             FENCE_L1();
             mcast_write_active(AT_ACTIVE_STEP_GO, AT_ACTIVE_STEP_GO, 4u);
         } else {
-            noc1_atomic_inc(c->row_leader_coord, AT_ROW_BARRIER_CNT);
+            noc_tx_atomic_inc(c->row_leader_coord, AT_ROW_BARRIER_CNT);
             const uint32_t next = PHYS_RD32(AT_ACTIVE_STEP_SEQ) + 1u;
             PHYS_WR32(AT_ACTIVE_STEP_SEQ, next);
             AT_WAIT(([&] {
@@ -477,7 +558,7 @@ static void at_sync_active() {
         FENCE_L1();
         mcast_write_active(AT_ACTIVE_STEP_GO, AT_ACTIVE_STEP_GO, 4u);
     } else {
-        noc1_atomic_inc(c->root_coord, AT_ACTIVE_BARRIER_CNT);
+        noc_tx_atomic_inc(c->root_coord, AT_ACTIVE_BARRIER_CNT);
         const uint32_t next = PHYS_RD32(AT_ACTIVE_STEP_SEQ) + 1u;
         PHYS_WR32(AT_ACTIVE_STEP_SEQ, next);
         AT_WAIT(([&] {
@@ -507,7 +588,7 @@ static void at_sync() {
         FENCE_L1();
         mcast_write(AT_STEP_GO_ADDR, AT_STEP_GO_ADDR, 4u);
     } else {
-        noc1_atomic_inc(c->root_coord, AT_BARRIER_COUNT_ADDR);
+        noc_tx_atomic_inc(c->root_coord, AT_BARRIER_COUNT_ADDR);
         const uint32_t next = PHYS_RD32(AT_STEP_SEQ_ADDR) + 1u;
         PHYS_WR32(AT_STEP_SEQ_ADDR, next);
         AT_WAIT(([&] {
@@ -772,7 +853,8 @@ static void ncrisc_wait(uint32_t seq) {
     const uint32_t me0 = noc_rd(NOC_ID_LOGICAL) & 0xFFFu;
     const uint32_t root = at_cfg()->root_coord;
 
-    // NoC 0: NIU_CFG_0 bit 16 = 1 (16-entry command FIFO); used for NCRISC DRAM reads and idle-window PCIe DMA.
+    // NoC 0: NIU_CFG_0 bit 16 = 1 (16-entry command FIFO); used for NCRISC DRAM reads, idle-window PCIe DMA,
+    // and (when AT_BRISC_USE_NOC0 is true on 100% L1-pinned models) all BRISC writes, mcasts, and atomics.
     noc_wr(0x100u, noc_rd(0x100u) | (1u << 16));
     noc_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_TARG_ADDR_MID), 0u);
     noc_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_RET_ADDR_MID), 0u);
@@ -785,39 +867,60 @@ static void ncrisc_wait(uint32_t seq) {
     noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_MID), 0u);
     noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_PACKET_TAG), 0u);
     noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_CTRL), AT_NOC_CTRL_WR_NONPOSTED);
-    noc_wr(NOC_COUNTER_CLEAR, 0xFFFFu);
 
-    // NoC 1: NIU_CFG_0 bit 16 = 0 (Blackhole DRAM/NoC1 separation invariant); owns all in-flight writes, mcasts, atomics.
-    const uint32_t me1 = noc1_rd(NOC_ID_LOGICAL) & 0xFFFu;
-    for (uint32_t b = 0u; b < 4u; ++b) {
-        noc1_wait_cmd_accepted(b);
+    if constexpr (AT_BRISC_USE_NOC0) {
+        noc_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_TARG_ADDR_MID), 0u);
+        noc_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_TARG_ADDR_HI), me0);
+        noc_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_RET_ADDR_MID), 0u);
+        noc_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_PACKET_TAG), AT_NOC_MCAST_ID << 10);
+        noc_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_CTRL), AT_NOC_CTRL_WR_MCAST);
+
+        noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_TARG_ADDR_MID), 0u);
+        noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_RET_ADDR_LO), AT_ATOMIC_RET_ADDR);
+        noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_RET_ADDR_MID), 0u);
+        noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_RET_ADDR_HI), me0);
+        noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_PACKET_TAG), 0u);
+        noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_CTRL), NOC_CTRL_AT_POSTED);
+        noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_AT_DATA), 1u);
+        noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_TARG_ADDR_LO), AT_BARRIER_COUNT_ADDR);
+        noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_TARG_ADDR_HI), root);
+        noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_AT_LEN_BE), NOC_AT_INCR_GET | ((AT_BARRIER_COUNT_ADDR >> 2) & 3u));
+        noc_wr(NOC_COUNTER_CLEAR, 0xFFFFu);
+    } else {
+        noc_wr(NOC_COUNTER_CLEAR, 0xFFFFu);
+
+        // NoC 1: NIU_CFG_0 bit 16 = 0 (Blackhole DRAM/NoC1 separation invariant); owns all in-flight writes, mcasts, atomics.
+        const uint32_t me1 = noc1_rd(NOC_ID_LOGICAL) & 0xFFFu;
+        for (uint32_t b = 0u; b < 4u; ++b) {
+            noc1_wait_cmd_accepted(b);
+        }
+        noc1_wr(0x100u, noc1_rd(0x100u) & ~(1u << 16));
+        FENCE();
+
+        noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_TARG_ADDR_MID), 0u);
+        noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_TARG_ADDR_HI), me1);
+        noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_MID), 0u);
+        noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_PACKET_TAG), 0u);
+        noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_CTRL), AT_NOC_CTRL_WR_NONPOSTED);
+
+        noc1_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_TARG_ADDR_MID), 0u);
+        noc1_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_TARG_ADDR_HI), me1);
+        noc1_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_RET_ADDR_MID), 0u);
+        noc1_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_PACKET_TAG), AT_NOC_MCAST_ID << 10);
+        noc1_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_CTRL), AT_NOC_CTRL_WR_MCAST);
+
+        noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_TARG_ADDR_MID), 0u);
+        noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_RET_ADDR_LO), AT_ATOMIC_RET_ADDR);
+        noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_RET_ADDR_MID), 0u);
+        noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_RET_ADDR_HI), me1);
+        noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_PACKET_TAG), 0u);
+        noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_CTRL), NOC_CTRL_AT_POSTED);
+        noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_AT_DATA), 1u);
+        noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_TARG_ADDR_LO), AT_BARRIER_COUNT_ADDR);
+        noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_TARG_ADDR_HI), root);
+        noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_AT_LEN_BE), NOC_AT_INCR_GET | ((AT_BARRIER_COUNT_ADDR >> 2) & 3u));
+        noc1_wr(NOC_COUNTER_CLEAR, 0xFFFFu);
     }
-    noc1_wr(0x100u, noc1_rd(0x100u) & ~(1u << 16));
-    FENCE();
-
-    noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_TARG_ADDR_MID), 0u);
-    noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_TARG_ADDR_HI), me1);
-    noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_MID), 0u);
-    noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_PACKET_TAG), 0u);
-    noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_CTRL), AT_NOC_CTRL_WR_NONPOSTED);
-
-    noc1_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_TARG_ADDR_MID), 0u);
-    noc1_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_TARG_ADDR_HI), me1);
-    noc1_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_RET_ADDR_MID), 0u);
-    noc1_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_PACKET_TAG), AT_NOC_MCAST_ID << 10);
-    noc1_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_CTRL), AT_NOC_CTRL_WR_MCAST);
-
-    noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_TARG_ADDR_MID), 0u);
-    noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_RET_ADDR_LO), AT_ATOMIC_RET_ADDR);
-    noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_RET_ADDR_MID), 0u);
-    noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_RET_ADDR_HI), me1);
-    noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_PACKET_TAG), 0u);
-    noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_CTRL), NOC_CTRL_AT_POSTED);
-    noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_AT_DATA), 1u);
-    noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_TARG_ADDR_LO), AT_BARRIER_COUNT_ADDR);
-    noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_TARG_ADDR_HI), root);
-    noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_AT_LEN_BE), NOC_AT_INCR_GET | ((AT_BARRIER_COUNT_ADDR >> 2) & 3u));
-    noc1_wr(NOC_COUNTER_CLEAR, 0xFFFFu);
 
     FENCE();
     q4_reads_issued = noc_rd(NOC_RD_RESP_RECEIVED);
@@ -1287,6 +1390,125 @@ static inline uint32_t at_align64(uint32_t v) {
     FENCE_L1();
 }
 
+// Coalesced FP32 strip gather: transposes >=2 contiguous strips into row-major [rb, c_strips*16]
+// in local_stage_addr via tile-local NoC DMA (zero uncached L1 loads, zero Tile-0 contention)
+// and sends one c_strips*64B write per row (or one contiguous write when c_strips*16 == dst_stride).
+[[gnu::noinline, maybe_unused]] static void gather_fp32_run_coalesced(
+    uint32_t tile, uint32_t my_coord, uint32_t root_coord, uint32_t local_stage_addr,
+    uint32_t s_start, uint32_t run_strips, uint32_t nt, uint32_t mb,
+    uint32_t dst_base, uint32_t dst_row_base, uint32_t dst_stride, uint32_t dst_col0) {
+    if (run_strips == 0u || mb == 0u) {
+        return;
+    }
+    FENCE_L1();
+    if (tile == 0u) {
+        const uint32_t base_acks = noc_write_acks();
+        uint32_t exp_acks = 0u;
+        if (run_strips == 1u && dst_col0 == 0u && dst_stride == 16u) {
+            const uint32_t src_a = AT_MODEL_STRIP_OUT_ADDR + s_start * nt * 64u;
+            const uint32_t dst_a = dst_base + dst_row_base * 64u;
+            exp_acks += noc_write_async(my_coord, dst_a, src_a, mb * 64u);
+        } else {
+            for (uint32_t ls = 0u; ls < run_strips; ++ls) {
+                const uint32_t s = s_start + ls;
+                const uint32_t col = dst_col0 + ls * 16u;
+                for (uint32_t r = 0u; r < mb; ++r) {
+                    const uint32_t src_a = AT_MODEL_STRIP_OUT_ADDR + (s * nt + r) * 64u;
+                    const uint32_t dst_a = dst_base + ((dst_row_base + r) * dst_stride + col) * 4u;
+                    exp_acks += noc_write_async(my_coord, dst_a, src_a, 64u);
+                }
+            }
+        }
+        AT_WAIT(noc_write_acks() - base_acks >= exp_acks, AT_FAM_MCAST, AT_SITE(0x06u), true);
+        FENCE();
+        return;
+    }
+    if (run_strips == 1u) {
+        const uint32_t base_acks = noc_write_acks();
+        uint32_t exp_acks = 0u;
+        if (dst_col0 == 0u && dst_stride == 16u) {
+            const uint32_t src_a = AT_MODEL_STRIP_OUT_ADDR + s_start * nt * 64u;
+            const uint32_t dst_a = dst_base + dst_row_base * 64u;
+            exp_acks += noc_write_async(root_coord, dst_a, src_a, mb * 64u);
+        } else {
+            for (uint32_t r = 0u; r < mb; ++r) {
+                const uint32_t src_a = AT_MODEL_STRIP_OUT_ADDR + (s_start * nt + r) * 64u;
+                const uint32_t dst_a = dst_base + ((dst_row_base + r) * dst_stride + dst_col0) * 4u;
+                exp_acks += noc_write_async(root_coord, dst_a, src_a, 64u);
+            }
+        }
+        AT_WAIT(noc_write_acks() - base_acks >= exp_acks, AT_FAM_MCAST, AT_SITE(0x06u), true);
+        return;
+    }
+    constexpr uint32_t MAX_STAGE_STRIPS = 512u; // 512 * 64 B = 32 KiB <= 48 KiB local_stage_addr
+    for (uint32_t sc = 0u; sc < run_strips; sc += MAX_STAGE_STRIPS) {
+        const uint32_t c_strips = (run_strips - sc < MAX_STAGE_STRIPS) ? (run_strips - sc) : MAX_STAGE_STRIPS;
+        const uint32_t c_col0 = dst_col0 + sc * 16u;
+        const uint32_t row_bytes = c_strips * 64u;
+        const uint32_t max_r_batch = (48u * 1024u) / row_bytes;
+        const bool full_row = (c_col0 == 0u) && (c_strips * 16u == dst_stride);
+        uint32_t rb0 = 0u;
+        while (rb0 < mb) {
+            const uint32_t rb1 = (rb0 + max_r_batch < mb) ? (rb0 + max_r_batch) : mb;
+            const uint32_t rb_cnt = rb1 - rb0;
+            {
+                const uint32_t base_acks = noc_write_acks();
+                uint32_t exp_acks = 0u;
+                for (uint32_t ls = 0u; ls < c_strips; ++ls) {
+                    const uint32_t s = s_start + sc + ls;
+                    for (uint32_t r = rb0; r < rb1; ++r) {
+                        const uint32_t src_a = AT_MODEL_STRIP_OUT_ADDR + (s * nt + r) * 64u;
+                        const uint32_t stg_a = local_stage_addr + (r - rb0) * row_bytes + ls * 64u;
+                        exp_acks += noc_write_async(my_coord, stg_a, src_a, 64u);
+                    }
+                }
+                AT_WAIT(noc_write_acks() - base_acks >= exp_acks, AT_FAM_MCAST, AT_SITE(0x06u), true);
+                FENCE();
+            }
+            {
+                const uint32_t base_acks = noc_write_acks();
+                uint32_t exp_acks = 0u;
+                if (full_row) {
+                    const uint32_t dst_a = dst_base + (dst_row_base + rb0) * row_bytes;
+                    exp_acks += noc_write_async(root_coord, dst_a, local_stage_addr, rb_cnt * row_bytes);
+                } else {
+                    for (uint32_t r = rb0; r < rb1; ++r) {
+                        const uint32_t src_a = local_stage_addr + (r - rb0) * row_bytes;
+                        const uint32_t dst_a = dst_base + ((dst_row_base + r) * dst_stride + c_col0) * 4u;
+                        exp_acks += noc_write_async(root_coord, dst_a, src_a, row_bytes);
+                    }
+                }
+                AT_WAIT(noc_write_acks() - base_acks >= exp_acks, AT_FAM_MCAST, AT_SITE(0x06u), true);
+            }
+            rb0 = rb1;
+        }
+    }
+}
+
+[[gnu::noinline, maybe_unused]] static void gather_fp32_multi_output_coalesced(
+    uint32_t tile, uint32_t my_coord, uint32_t root_coord, uint32_t local_stage_addr,
+    const AtLayerDesc &lyr, uint32_t strip_start, uint32_t n_strips, uint32_t nt,
+    uint32_t mb, uint32_t dst_row_base) {
+    uint32_t s = 0u;
+    while (s < n_strips) {
+        const uint32_t g_s = strip_start + s;
+        uint32_t bi = 0u, base_s = 0u;
+        while (bi + 1u < lyr.out_count && g_s >= lyr.out_strip_end[bi]) {
+            base_s = lyr.out_strip_end[bi];
+            ++bi;
+        }
+        const uint32_t branch_end_g = lyr.out_strip_end[bi];
+        const uint32_t rem_in_branch = (branch_end_g > g_s) ? (branch_end_g - g_s) : 1u;
+        const uint32_t rem_tile = n_strips - s;
+        const uint32_t run_strips = (rem_in_branch < rem_tile) ? rem_in_branch : rem_tile;
+        const uint32_t dst_col0 = (g_s - base_s) * 16u;
+        gather_fp32_run_coalesced(tile, my_coord, root_coord, local_stage_addr,
+                                  s, run_strips, nt, mb,
+                                  lyr.out_l1_addrs[bi], dst_row_base, lyr.out_n_logical[bi], dst_col0);
+        s += run_strips;
+    }
+}
+
 // 2D BLOCK_2D(M_G x N_G) execution with local pack or shared parallel pack + native BF16 out_to_xtiled
 // + zero-Tile-0 row-local intra-row all-gather, & zero-NoC HEIGHT_SHARDED(P x 1) Linear engine.
 // Returns true when intra-row all-gather already populated AT_MODEL_X_TILED_ADDR[mg] for all tiles in each row.
@@ -1471,17 +1693,10 @@ static inline uint32_t at_align64(uint32_t v) {
             const float *bias_ptr = lyr.bias_l1_addr ? (const float *)lyr.bias_l1_addr : nullptr;
             const float *res_ptr = lyr.residual_l1_addr ? (const float *)lyr.residual_l1_addr : nullptr;
             float *out_f32 = (float *)lyr.output_l1_addr;
-            if (passthrough && (sh_n_start + sh_n_count <= lyr.n_logical)) {
-                const auto *src32 = (const uint32_t *)AT_MODEL_STRIP_OUT_ADDR;
-                auto *dst32 = (uint32_t *)lyr.output_l1_addr;
-                for (uint32_t s = 0u; s < sh.strip_count; ++s) {
-                    const uint32_t col0 = (uint32_t(sh.strip_start) + s) * 16u;
-                    for (uint32_t r = 0u; r < mb; ++r) {
-                        const uint32_t *sr = src32 + (s * nt + r) * 16u;
-                        uint32_t *dr = dst32 + (dst_row_base + r) * lyr.n_logical + col0;
-                        for (uint32_t i = 0u; i < 16u; ++i) dr[i] = sr[i];
-                    }
-                }
+            if (passthrough && (sh_n_start + sh_n_count <= lyr.n_logical) && ((lyr.n_logical & 3u) == 0u)) {
+                gather_fp32_run_coalesced(0u, c->my_coord, c->my_coord, local_stage_addr,
+                                          0u, sh.strip_count, nt, mb,
+                                          lyr.output_l1_addr, dst_row_base, lyr.n_logical, sh_n_start);
             } else {
                 for (uint32_t r = 0u; r < mb; ++r) {
                     for (uint32_t s = 0u; s < sh.strip_count; ++s) {
@@ -1496,75 +1711,15 @@ static inline uint32_t at_align64(uint32_t v) {
                         }
                     }
                 }
+                FENCE_L1();
             }
-            FENCE_L1();
         } else if (lyr.out_count > 1u) {
-            if (tile == 0u) {
-                const auto *src32 = (const uint32_t *)AT_MODEL_STRIP_OUT_ADDR;
-                for (uint32_t s = 0u; s < sh.strip_count; ++s) {
-                    const uint32_t g_s = uint32_t(sh.strip_start) + s;
-                    uint32_t b = 0u, base_s = 0u;
-                    while (b + 1u < lyr.out_count && g_s >= lyr.out_strip_end[b]) {
-                        base_s = lyr.out_strip_end[b];
-                        ++b;
-                    }
-                    const uint32_t dst_col = (g_s - base_s) * 16u;
-                    const uint32_t dst_stride = lyr.out_n_logical[b];
-                    auto *dst32 = (uint32_t *)lyr.out_l1_addrs[b];
-                    for (uint32_t r = 0u; r < mb; ++r) {
-                        const uint32_t *sr = src32 + (s * nt + r) * 16u;
-                        uint32_t *dr = dst32 + (dst_row_base + r) * dst_stride + dst_col;
-                        for (uint32_t i = 0u; i < 16u; ++i) dr[i] = sr[i];
-                    }
-                }
-                FENCE_L1();
-            } else {
-                const uint32_t base_acks = noc_write_acks();
-                uint32_t exp_acks = 0u;
-                for (uint32_t s = 0u; s < sh.strip_count; ++s) {
-                    const uint32_t g_s = uint32_t(sh.strip_start) + s;
-                    uint32_t b = 0u, base_s = 0u;
-                    while (b + 1u < lyr.out_count && g_s >= lyr.out_strip_end[b]) {
-                        base_s = lyr.out_strip_end[b];
-                        ++b;
-                    }
-                    const uint32_t dst_col = (g_s - base_s) * 16u;
-                    const uint32_t dst_stride = lyr.out_n_logical[b];
-                    const uint32_t dst_base = lyr.out_l1_addrs[b];
-                    for (uint32_t r = 0u; r < mb; ++r) {
-                        const uint32_t src_a = AT_MODEL_STRIP_OUT_ADDR + (s * nt + r) * 64u;
-                        const uint32_t dst_a = dst_base + ((dst_row_base + r) * dst_stride + dst_col) * 4u;
-                        exp_acks += noc_write_async(root_coord, dst_a, src_a, 64u);
-                    }
-                }
-                AT_WAIT(noc_write_acks() - base_acks >= exp_acks, AT_FAM_MCAST, AT_SITE(0x06u), true);
-            }
-        } else if (passthrough && (sh_n_start + sh_n_count <= lyr.n_logical)) {
-            if (tile == 0u) {
-                const auto *src32 = (const uint32_t *)AT_MODEL_STRIP_OUT_ADDR;
-                auto *dst32 = (uint32_t *)lyr.output_l1_addr;
-                for (uint32_t s = 0u; s < sh.strip_count; ++s) {
-                    const uint32_t col0 = (uint32_t(sh.strip_start) + s) * 16u;
-                    for (uint32_t r = 0u; r < mb; ++r) {
-                        const uint32_t *sr = src32 + (s * nt + r) * 16u;
-                        uint32_t *dr = dst32 + (dst_row_base + r) * lyr.n_logical + col0;
-                        for (uint32_t i = 0u; i < 16u; ++i) dr[i] = sr[i];
-                    }
-                }
-                FENCE_L1();
-            } else {
-                const uint32_t base_acks = noc_write_acks();
-                uint32_t exp_acks = 0u;
-                for (uint32_t s = 0u; s < sh.strip_count; ++s) {
-                    const uint32_t col0 = (uint32_t(sh.strip_start) + s) * 16u;
-                    for (uint32_t r = 0u; r < mb; ++r) {
-                        const uint32_t src_a = AT_MODEL_STRIP_OUT_ADDR + (s * nt + r) * 64u;
-                        const uint32_t dst_a = lyr.output_l1_addr + ((dst_row_base + r) * lyr.n_logical + col0) * 4u;
-                        exp_acks += noc_write_async(root_coord, dst_a, src_a, 64u);
-                    }
-                }
-                AT_WAIT(noc_write_acks() - base_acks >= exp_acks, AT_FAM_MCAST, AT_SITE(0x06u), true);
-            }
+            gather_fp32_multi_output_coalesced(tile, c->my_coord, root_coord, local_stage_addr,
+                                               lyr, sh.strip_start, sh.strip_count, nt, mb, dst_row_base);
+        } else if (passthrough && (sh_n_start + sh_n_count <= lyr.n_logical) && ((lyr.n_logical & 3u) == 0u)) {
+            gather_fp32_run_coalesced(tile, c->my_coord, root_coord, local_stage_addr,
+                                      0u, sh.strip_count, nt, mb,
+                                      lyr.output_l1_addr, dst_row_base, lyr.n_logical, sh_n_start);
         } else if (lyr.bias_l1_addr == 0u && lyr.residual_l1_addr != 0u &&
                    (lyr.activation == AT_ACT_NONE || hw_sfpu_act) &&
                    sh.strip_count == 1u && (sh_n_start + 16u <= lyr.n_logical)) {
@@ -1690,6 +1845,40 @@ static inline uint32_t at_align64(uint32_t v) {
 // 5-core asynchronous NCRISC GDDR6 DRAM prefetch + ping-pong L1 double-buffering.
 // Overlaps NCRISC NoC0 DRAM reads into ping_a/ping_b with BRISC input pack, 3-TRISC Tensix FPU,
 // and BRISC output epilogue / NoC1 gather. Enforces SYS-1419 (>=2 KiB) & Blackhole Design (A).
+// Issue asynchronous NCRISC NoC 0 DRAM batch-0 prefetch for layer `tgt_l` into `dst_slot` (0=PING_A, 1=PING_B).
+[[gnu::noinline, maybe_unused]] static void at_issue_dram_prefetch(
+    uint32_t tile, const volatile AuturboConfig *c, uint32_t tgt_l, uint32_t dst_slot,
+    uint32_t &prefetched_dram_layer, uint32_t &prefetched_dram_buf, uint32_t &prefetched_nseq) {
+    if constexpr (AT_MODEL_HAS_DRAM_LAYERS > 0u) {
+        if (tgt_l < AT_MODEL_NUM_LAYERS && prefetched_dram_layer == 0xFFFFFFFFu) {
+            const AtLayerDesc &nl = AT_MODEL_LAYERS[tgt_l];
+            if (nl.op_kind == AT_KOP_LINEAR_FUSED && nl.dram_base_offset != 0xFFFFFFFFu) {
+                const AtTileShard nsh = at_tile_shard(nl, tile);
+                const bool is_2d = (nl.m_groups > 1u);
+                const bool has_m = !is_2d || ((tile / nl.n_groups) < nl.m_groups);
+                if (nsh.strip_count > 0u && has_m) {
+                    const AtDramShard nds = at_dram_shard(nl, tile);
+                    const bool is_gu = (nl.activation == AT_ACT_SWIGLU_GU || nl.activation == AT_ACT_GEGLU_GU ||
+                                        nl.activation >= AT_ACT_CUSTOM_DUAL_BASE);
+                    const uint32_t slot_stride = is_gu ? (2u * nl.strip_bytes) : nl.strip_bytes;
+                    const uint32_t max_bs = (AT_MODEL_DRAM_PING_BYTES >= slot_stride && slot_stride > 0u)
+                                                ? (AT_MODEL_DRAM_PING_BYTES / slot_stride)
+                                                : 1u;
+                    const uint32_t b_strips = (max_bs < nsh.strip_count) ? max_bs : nsh.strip_count;
+                    const uint32_t raw_b = b_strips * slot_stride;
+                    const uint32_t read_b = at_align64((raw_b >= 2048u) ? raw_b : 2048u);
+                    const uint32_t d_ch = nds.dram_bytes_and_ch >> 28;
+                    const uint32_t dst_buf = (dst_slot & 1u) ? AT_MODEL_DRAM_PING_B : AT_MODEL_DRAM_PING_A;
+                    prefetched_nseq = ncrisc_issue4(AT_NCRISC_CMD_DRAM_READ, c->dram_noc0[d_ch],
+                                                    nds.dram_offset, dst_buf, read_b);
+                    prefetched_dram_layer = tgt_l;
+                    prefetched_dram_buf = dst_slot & 1u;
+                }
+            }
+        }
+    }
+}
+
 [[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static void run_linear_dram_pipelined(uint32_t tile, uint32_t active,
                                                                       const volatile AuturboConfig *c,
                                                                       const AtLayerDesc &lyr,
@@ -1701,6 +1890,7 @@ static inline uint32_t at_align64(uint32_t v) {
                                                                       uint32_t &last_xt_bias,
                                                                       uint32_t cur_layer_idx,
                                                                       uint32_t &prefetched_dram_layer,
+                                                                      uint32_t &prefetched_dram_buf,
                                                                       uint32_t &prefetched_nseq) {
     const AtTileShard sh = at_tile_shard(lyr, tile);
     const AtDramShard ds = at_dram_shard(lyr, tile);
@@ -1750,12 +1940,15 @@ static inline uint32_t at_align64(uint32_t v) {
 
         // Reuse inter-layer NCRISC prefetch if already in-flight; else overlap batch 0 with input pack.
         bool pending_b0 = false;
+        uint32_t b0_slot = 0u;
         if (n_batches > 0u && tile_has_m && !(reuse_single_batch && batch0_loaded)) {
             if (c0 == 0u && prefetched_dram_layer == cur_layer_idx) {
                 nseq = prefetched_nseq;
+                b0_slot = prefetched_dram_buf & 1u;
                 prefetched_dram_layer = 0xFFFFFFFFu;
                 pending_b0 = true;
             } else {
+                b0_slot = 0u;
                 nseq = issue_batch(0u, AT_MODEL_DRAM_PING_A);
                 pending_b0 = true;
             }
@@ -1796,8 +1989,10 @@ static inline uint32_t at_align64(uint32_t v) {
             const uint32_t dst_row_base = local_out ? c0 : (mr0 + c0);
 
             for (uint32_t b = 0u; b < n_batches; ++b) {
-                const uint32_t cur_buf = (b & 1u) ? AT_MODEL_DRAM_PING_B : AT_MODEL_DRAM_PING_A;
-                const uint32_t nxt_buf = (b & 1u) ? AT_MODEL_DRAM_PING_A : AT_MODEL_DRAM_PING_B;
+                const uint32_t cur_slot = (b ^ b0_slot) & 1u;
+                const uint32_t nxt_slot = cur_slot ^ 1u;
+                const uint32_t cur_buf = cur_slot ? AT_MODEL_DRAM_PING_B : AT_MODEL_DRAM_PING_A;
+                const uint32_t nxt_buf = nxt_slot ? AT_MODEL_DRAM_PING_B : AT_MODEL_DRAM_PING_A;
                 if (b == 0u) {
                     if (pending_b0) {
                         ncrisc_wait(nseq);
@@ -1806,9 +2001,13 @@ static inline uint32_t at_align64(uint32_t v) {
                 } else {
                     ncrisc_wait(nseq);
                 }
-                // Prefetch next batch on NCRISC (NoC0) into the disjoint ping-pong buffer.
+                // Prefetch next batch into the disjoint ping-pong buffer, OR on the final batch of the
+                // final M chunk overlap the NEXT DRAM layer's batch 0 across FPU + gather + mcast + barriers!
                 if (b + 1u < n_batches) {
                     nseq = issue_batch(b + 1u, nxt_buf);
+                } else if (c0 + 64u >= m_loop_end) {
+                    at_issue_dram_prefetch(tile, c, cur_layer_idx + 1u, nxt_slot,
+                                           prefetched_dram_layer, prefetched_dram_buf, prefetched_nseq);
                 }
 
                 const uint32_t s_off = b * strips_per_batch;
@@ -1847,7 +2046,7 @@ static inline uint32_t at_align64(uint32_t v) {
                     if (tile != 0u) {
                         noc_write_sync(c->root_coord, hw_dst_l1, AT_MODEL_STRIP_OUT_ADDR, b_strips * strip_xt_bytes);
                     }
-                } else if (lyr.out_to_xtiled != 0u) {
+                } else if (lyr.out_to_xtiled != 0u && !is_2d) {
                     // Stage into AT_MODEL_COMPACT_BF16_ADDR so Tile 0 never clobbers AT_MODEL_X_TILED_ADDR across batches.
                     const uint32_t base_acks = noc_write_acks();
                     uint32_t exp_acks = 0u;
@@ -1902,72 +2101,12 @@ static inline uint32_t at_align64(uint32_t v) {
                     }
                     FENCE_L1();
                 } else if (lyr.out_count > 1u) {
-                    if (tile == 0u) {
-                        const auto *src32 = (const uint32_t *)AT_MODEL_STRIP_OUT_ADDR;
-                        for (uint32_t s = 0u; s < b_strips; ++s) {
-                            const uint32_t g_s = b_strip_start + s;
-                            uint32_t bi = 0u, base_s = 0u;
-                            while (bi + 1u < lyr.out_count && g_s >= lyr.out_strip_end[bi]) {
-                                base_s = lyr.out_strip_end[bi];
-                                ++bi;
-                            }
-                            const uint32_t dst_col = (g_s - base_s) * 16u;
-                            const uint32_t dst_stride = lyr.out_n_logical[bi];
-                            auto *dst32 = (uint32_t *)lyr.out_l1_addrs[bi];
-                            for (uint32_t r = 0u; r < mb; ++r) {
-                                const uint32_t *sr = src32 + (s * nt + r) * 16u;
-                                uint32_t *dr = dst32 + (dst_row_base + r) * dst_stride + dst_col;
-                                for (uint32_t i = 0u; i < 16u; ++i) dr[i] = sr[i];
-                            }
-                        }
-                        FENCE_L1();
-                    } else {
-                        const uint32_t base_acks = noc_write_acks();
-                        uint32_t exp_acks = 0u;
-                        for (uint32_t s = 0u; s < b_strips; ++s) {
-                            const uint32_t g_s = b_strip_start + s;
-                            uint32_t bi = 0u, base_s = 0u;
-                            while (bi + 1u < lyr.out_count && g_s >= lyr.out_strip_end[bi]) {
-                                base_s = lyr.out_strip_end[bi];
-                                ++bi;
-                            }
-                            const uint32_t dst_col = (g_s - base_s) * 16u;
-                            const uint32_t dst_stride = lyr.out_n_logical[bi];
-                            const uint32_t dst_base = lyr.out_l1_addrs[bi];
-                            for (uint32_t r = 0u; r < mb; ++r) {
-                                const uint32_t src_a = AT_MODEL_STRIP_OUT_ADDR + (s * nt + r) * 64u;
-                                const uint32_t dst_a = dst_base + ((dst_row_base + r) * dst_stride + dst_col) * 4u;
-                                exp_acks += noc_write_async(c->root_coord, dst_a, src_a, 64u);
-                            }
-                        }
-                        AT_WAIT(noc_write_acks() - base_acks >= exp_acks, AT_FAM_MCAST, AT_SITE(0x06u), true);
-                    }
-                } else if (passthrough && (b_n_start + b_n_count <= lyr.n_logical)) {
-                    if (tile == 0u) {
-                        const auto *src32 = (const uint32_t *)AT_MODEL_STRIP_OUT_ADDR;
-                        auto *dst32 = (uint32_t *)lyr.output_l1_addr;
-                        for (uint32_t s = 0u; s < b_strips; ++s) {
-                            const uint32_t col0 = (b_strip_start + s) * 16u;
-                            for (uint32_t r = 0u; r < mb; ++r) {
-                                const uint32_t *sr = src32 + (s * nt + r) * 16u;
-                                uint32_t *dr = dst32 + (dst_row_base + r) * lyr.n_logical + col0;
-                                for (uint32_t i = 0u; i < 16u; ++i) dr[i] = sr[i];
-                            }
-                        }
-                        FENCE_L1();
-                    } else {
-                        const uint32_t base_acks = noc_write_acks();
-                        uint32_t exp_acks = 0u;
-                        for (uint32_t s = 0u; s < b_strips; ++s) {
-                            const uint32_t col0 = (b_strip_start + s) * 16u;
-                            for (uint32_t r = 0u; r < mb; ++r) {
-                                const uint32_t src_a = AT_MODEL_STRIP_OUT_ADDR + (s * nt + r) * 64u;
-                                const uint32_t dst_a = lyr.output_l1_addr + ((dst_row_base + r) * lyr.n_logical + col0) * 4u;
-                                exp_acks += noc_write_async(c->root_coord, dst_a, src_a, 64u);
-                            }
-                        }
-                        AT_WAIT(noc_write_acks() - base_acks >= exp_acks, AT_FAM_MCAST, AT_SITE(0x06u), true);
-                    }
+                    gather_fp32_multi_output_coalesced(tile, c->my_coord, c->root_coord, local_stage_addr,
+                                                       lyr, b_strip_start, b_strips, nt, mb, dst_row_base);
+                } else if (passthrough && (b_n_start + b_n_count <= lyr.n_logical) && ((lyr.n_logical & 3u) == 0u)) {
+                    gather_fp32_run_coalesced(tile, c->my_coord, c->root_coord, local_stage_addr,
+                                              0u, b_strips, nt, mb,
+                                              lyr.output_l1_addr, dst_row_base, lyr.n_logical, b_n_start);
                 } else {
                     const uint32_t n_valid =
                         (b_n_start + b_n_count <= lyr.n_logical) ? b_n_count : (lyr.n_logical - b_n_start);
@@ -2015,17 +2154,27 @@ static inline uint32_t at_align64(uint32_t v) {
             at_sync_active();
         }
     }
+    // Tiles with 0 strips on this DRAM layer may still hold strips on the next DRAM layer.
+    if (n_batches == 0u || !tile_has_m) {
+        at_issue_dram_prefetch(tile, c, cur_layer_idx + 1u, 0u,
+                               prefetched_dram_layer, prefetched_dram_buf, prefetched_nseq);
+    }
 }
 
 // Collaborative multi-tile parallel pack of K_blk + V_blk (16x16 BF16 SrcA faces) into Tile 0 + single active mcast.
+// Clamps K/V strip count to n_k_strips = ceil(min(64, seq - kb) / 16) so short sequences (e.g. seq=16)
+// pack and broadcast only 1 strip instead of 4 empty strips.
 [[gnu::noinline, maybe_unused]] static void pack_kv_blk_parallel(uint32_t tile, uint32_t active, uint32_t root_coord,
                                                    const float *K, const float *V, uint32_t seq, uint32_t hkv,
                                                    uint32_t dh, uint32_t kb, uint32_t kt_d, uint32_t d_strips,
-                                                   uint32_t k_blk_addr, uint32_t v_blk_addr, uint32_t kv_total_bytes,
-                                                   uint32_t local_stage_addr) {
+                                                   uint32_t k_blk_strips, uint32_t k_blk_addr, uint32_t v_blk_addr,
+                                                   uint32_t kv_total_bytes, uint32_t local_stage_addr) {
+    const uint32_t k_rem = (kb < seq) ? (seq - kb) : 0u;
+    const uint32_t n_k_valid = (k_rem < 64u) ? k_rem : 64u;
+    const uint32_t n_k_strips = (n_k_valid > 0u) ? ((n_k_valid + 15u) >> 4) : 1u;
     const uint32_t kt_valid = (dh + 15u) >> 4;
-    const uint32_t n_k_faces = hkv * 4u * kt_valid;
-    const uint32_t n_v_faces = hkv * d_strips * 4u;
+    const uint32_t n_k_faces = hkv * n_k_strips * kt_valid;
+    const uint32_t n_v_faces = hkv * d_strips * k_blk_strips;
     const uint32_t total_faces = n_k_faces + n_v_faces;
     const uint32_t f0 = (tile * total_faces) / active;
     const uint32_t f1 = ((tile + 1u) * total_faces) / active;
@@ -2042,11 +2191,11 @@ static inline uint32_t at_align64(uint32_t v) {
                 uint32_t dst_l1 = 0u;
                 uint16_t *dst_face = nullptr;
                 if (fi < n_k_faces) {
-                    const uint32_t kvh = fi / (4u * kt_valid);
-                    const uint32_t rem = fi - kvh * (4u * kt_valid);
+                    const uint32_t kvh = fi / (n_k_strips * kt_valid);
+                    const uint32_t rem = fi - kvh * (n_k_strips * kt_valid);
                     const uint32_t ks = rem / kt_valid;
                     const uint32_t kt = rem - ks * kt_valid;
-                    dst_l1 = k_blk_addr + ((kvh * 4u + ks) * kt_d + kt) * 512u;
+                    dst_l1 = k_blk_addr + ((kvh * k_blk_strips + ks) * kt_d + kt) * 512u;
                     dst_face = (uint16_t *)((tile == 0u) ? dst_l1 : (local_stage_addr + (fi - f) * 512u));
                     const uint32_t n0 = kb + ks * 16u;
                     const uint32_t k0 = kt * 16u;
@@ -2057,15 +2206,20 @@ static inline uint32_t at_align64(uint32_t v) {
                     const uint32_t vi = fi - n_k_faces;
                     dst_l1 = v_blk_addr + vi * 512u;
                     dst_face = (uint16_t *)((tile == 0u) ? dst_l1 : (local_stage_addr + (fi - f) * 512u));
-                    const uint32_t kvh = vi / (d_strips * 4u);
-                    const uint32_t rem = vi - kvh * (d_strips * 4u);
-                    const uint32_t ds = rem / 4u;
-                    const uint32_t kt = rem - ds * 4u;
+                    const uint32_t kvh = vi / (d_strips * k_blk_strips);
+                    const uint32_t rem = vi - kvh * (d_strips * k_blk_strips);
+                    const uint32_t ds = rem / k_blk_strips;
+                    const uint32_t kt = rem - ds * k_blk_strips;
                     const uint32_t k0 = kb + kt * 16u;
                     const uint32_t n0 = ds * 16u;
                     const uint32_t vk = (k0 < seq) ? ((seq - k0 < 16u) ? (seq - k0) : 16u) : 0u;
                     const uint32_t vn = (n0 < dh) ? ((dh - n0 < 16u) ? (dh - n0) : 16u) : 0u;
-                    at_pack_bf16_srca_face_nt(V + k0 * kv_stride + kvh * dh + n0, kv_stride, dst_face, vk, vn);
+                    if (vk > 0u && vn > 0u) {
+                        at_pack_bf16_srca_face_nt(V + k0 * kv_stride + kvh * dh + n0, kv_stride, dst_face, vk, vn);
+                    } else {
+                        auto *z32 = reinterpret_cast<uint32_t *>(dst_face);
+                        for (uint32_t w = 0u; w < 128u; ++w) z32[w] = 0u;
+                    }
                 }
                 if (tile != 0u) {
                     FENCE_L1();
@@ -2091,9 +2245,14 @@ static inline uint32_t at_align64(uint32_t v) {
 }
 
 // Tiled 3-TRISC Tensix FPU + 32-lane Hardware SFPU FlashAttention (BK=64, BQ<=64, O(1) L1 scratch).
-[[gnu::noinline, maybe_unused]] static void run_fpu_flash_attn(uint32_t tile, uint32_t active, uint32_t root_coord,
+// Supports both Self-Attention (seq_kv == seq_q) and Cross-Attention (seq_kv != seq_q) for all seq >= 16
+// with clamped k_blk_strips, optimal 8-row-aligned tph, 32-lane HW SFPU softmax, and coalesced gathers.
+[[gnu::noinline, maybe_unused]] static void run_fpu_flash_attn(uint32_t tile, uint32_t active,
+                                                 const volatile AuturboConfig *c,
                                                  const AtLayerDesc &lyr, uint32_t local_stage_addr) {
-    const uint32_t seq = lyr.m_logical;
+    const uint32_t root_coord = c->root_coord;
+    const uint32_t seq_q = lyr.m_logical;
+    const uint32_t seq_kv = (lyr.k_logical > 0u) ? lyr.k_logical : lyr.m_logical;
     const uint32_t hq = lyr.num_q_heads;
     const uint32_t hkv = lyr.num_kv_heads;
     const uint32_t rep = hq / hkv;
@@ -2101,24 +2260,40 @@ static inline uint32_t at_align64(uint32_t v) {
     const uint32_t kt_d = ((dh + 63u) / 64u) * 4u;
     const uint32_t d_strips = (dh + 15u) / 16u;
     const uint32_t d_pad = d_strips * 16u;
+    const uint32_t k_blk_strips = (seq_kv < 64u) ? ((seq_kv + 15u) >> 4) : 4u;
     const bool causal = (lyr.causal != 0u);
     const uint32_t scale_bits = q4_bits(lyr.attn_scale);
 
-    const uint32_t tph = (active >= hq) ? (active / hq) : 1u;
-    const uint32_t rows_per_sub = (seq + tph - 1u) / tph;
+    const uint32_t tph = at_flash_attn_opt_tph(active, hq, seq_q, d_pad);
+    const uint32_t rows_per_sub = (seq_q + tph - 1u) / tph;
     const uint32_t bq_max = (rows_per_sub < 64u) ? rows_per_sub : 64u;
     const uint32_t nt_max = (bq_max + 7u) & ~7u;
 
-    const uint32_t k_blk_bytes = at_align64(hkv * 4u * kt_d * 512u);
-    const uint32_t v_blk_bytes = at_align64(hkv * d_strips * 4u * 512u);
+    const uint32_t k_blk_bytes = at_align64(hkv * k_blk_strips * kt_d * 512u);
+    const uint32_t v_blk_bytes = at_align64(hkv * d_strips * k_blk_strips * 512u);
+    const uint32_t v_head_pad_bytes = (k_blk_strips < 4u) ? at_align64(d_strips * 4u * 512u) : 0u;
     const uint32_t k_blk_addr = AT_MODEL_FPU_DYN_ADDR;
     const uint32_t v_blk_addr = k_blk_addr + k_blk_bytes;
-    const uint32_t q_xt_addr = v_blk_addr + v_blk_bytes;
+    const uint32_t v_head_pad_addr = v_blk_addr + v_blk_bytes;
+    const uint32_t q_xt_addr = v_head_pad_addr + v_head_pad_bytes;
     const uint32_t p_xt_addr = q_xt_addr + at_align64(kt_d * nt_max * 32u);
     const uint32_t ml_addr = p_xt_addr + at_align64(4u * nt_max * 32u);
     const uint32_t o_acc_addr = ml_addr + at_align64(2u * nt_max * 64u);
     const uint32_t m_acc_addr = o_acc_addr + at_align64(bq_max * d_pad * 4u);
     const uint32_t l_acc_addr = m_acc_addr + at_align64(bq_max * 4u);
+
+    const uint32_t cur_tag = (hkv << 20) | (dh << 8) | (k_blk_strips << 4) | (kt_d & 0xFu);
+    if (at_fpu_dyn_dirty || (at_fpu_dyn_tag != 0u && at_fpu_dyn_tag != cur_tag)) {
+        const uint32_t z_words = (k_blk_bytes + v_blk_bytes + v_head_pad_bytes) >> 2;
+        auto *z32 = (uint32_t *)AT_MODEL_FPU_DYN_ADDR;
+        for (uint32_t w = 0u; w < z_words; ++w) z32[w] = 0u;
+        FENCE_L1();
+        if (active > 1u) {
+            at_sync_active();
+        }
+    }
+    at_fpu_dyn_tag = cur_tag;
+    at_fpu_dyn_dirty = false;
 
     const float *Q = (const float *)lyr.input_l1_addr;
     const float *K = (const float *)lyr.src1_l1_addr;
@@ -2146,8 +2321,8 @@ static inline uint32_t at_align64(uint32_t v) {
             if (tile < used) {
                 h = tile / tph;
                 const uint32_t sub = tile - h * tph;
-                const uint32_t sub_q0 = (sub * seq) / tph;
-                const uint32_t sub_q1 = ((sub + 1u) * seq) / tph;
+                const uint32_t sub_q0 = (sub * seq_q) / tph;
+                const uint32_t sub_q1 = ((sub + 1u) * seq_q) / tph;
                 qi0 = sub_q0 + c_pass * 64u;
                 if (qi0 < sub_q1) {
                     qi1 = (qi0 + 64u < sub_q1) ? (qi0 + 64u) : sub_q1;
@@ -2158,8 +2333,8 @@ static inline uint32_t at_align64(uint32_t v) {
             h = h_pass * active + tile;
             if (h < hq) {
                 qi0 = c_pass * 64u;
-                if (qi0 < seq) {
-                    qi1 = (qi0 + 64u < seq) ? (qi0 + 64u) : seq;
+                if (qi0 < seq_q) {
+                    qi1 = (qi0 + 64u < seq_q) ? (qi0 + 64u) : seq_q;
                     has_work = true;
                 }
             }
@@ -2173,19 +2348,28 @@ static inline uint32_t at_align64(uint32_t v) {
             auto *qxt32 = (uint32_t *)q_xt_addr;
             for (uint32_t kt = 0u; kt < kt_d; ++kt) {
                 const uint32_t k0 = kt * 16u;
-                for (uint32_t r = 0u; r < bq; ++r) {
-                    const float *qr = Q + (qi0 + r) * (hq * dh) + h * dh + k0;
-                    uint32_t *dr32 = qxt32 + (kt * nt + r) * 8u;
-                    if (k0 + 16u <= dh) {
+                if (k0 + 16u <= dh) {
+                    for (uint32_t r = 0u; r < bq; ++r) {
+                        const float *qr = Q + (qi0 + r) * (hq * dh) + h * dh + k0;
+                        uint32_t *dr32 = qxt32 + (kt * nt + r) * 8u;
                         for (uint32_t w = 0u; w < 8u; ++w) {
                             dr32[w] = uint32_t(at_pack_bf16(qr[w * 2u])) | (uint32_t(at_pack_bf16(qr[w * 2u + 1u])) << 16);
                         }
-                    } else {
+                    }
+                } else if (k0 < dh) {
+                    for (uint32_t r = 0u; r < bq; ++r) {
+                        const float *qr = Q + (qi0 + r) * (hq * dh) + h * dh + k0;
+                        uint32_t *dr32 = qxt32 + (kt * nt + r) * 8u;
                         for (uint32_t w = 0u; w < 8u; ++w) {
                             const uint32_t b0 = (k0 + w * 2u < dh) ? at_pack_bf16(qr[w * 2u]) : 0u;
                             const uint32_t b1 = (k0 + w * 2u + 1u < dh) ? at_pack_bf16(qr[w * 2u + 1u]) : 0u;
                             dr32[w] = b0 | (b1 << 16);
                         }
+                    }
+                } else {
+                    for (uint32_t r = 0u; r < bq; ++r) {
+                        uint32_t *dr32 = qxt32 + (kt * nt + r) * 8u;
+                        for (uint32_t w = 0u; w < 8u; ++w) dr32[w] = 0u;
                     }
                 }
             }
@@ -2197,22 +2381,27 @@ static inline uint32_t at_align64(uint32_t v) {
         float *m_acc = use_sram_acc ? m_acc_sram : (float *)m_acc_addr;
         float *l_acc = use_sram_acc ? l_acc_sram : (float *)l_acc_addr;
 
-        for (uint32_t kb = 0u; kb < seq; kb += 64u) {
-            pack_kv_blk_parallel(tile, active, root_coord, K, V, seq, hkv, dh, kb, kt_d, d_strips,
-                                 k_blk_addr, v_blk_addr, k_blk_bytes + v_blk_bytes, local_stage_addr);
+        for (uint32_t kb = 0u; kb < seq_kv; kb += 64u) {
+            // Ensure Tile 0 finished consuming the previous block's K_blk/V_blk before any
+            // idle or causal-skipped tile overwrites Tile 0's k_blk_addr/v_blk_addr for the next block.
+            if ((kb > 0u || pass > 0u) && active > 1u) {
+                at_sync_active();
+            }
+            pack_kv_blk_parallel(tile, active, root_coord, K, V, seq_kv, hkv, dh, kb, kt_d, d_strips,
+                                 k_blk_strips, k_blk_addr, v_blk_addr, k_blk_bytes + v_blk_bytes, local_stage_addr);
 
             if (!has_work || (causal && kb >= qi1)) {
                 continue;
             }
-            const uint32_t k_rem = seq - kb;
+            const uint32_t k_rem = seq_kv - kb;
             const uint32_t n_k_valid = (k_rem < 64u) ? k_rem : 64u;
             const uint32_t k_strips = (n_k_valid + 15u) / 16u;
-            const bool full_unmasked = (kb + 64u <= seq) && (!causal || (kb + 64u <= qi0));
+            const bool full_unmasked = ((n_k_valid & 15u) == 0u) && (!causal || (kb + n_k_valid <= qi0));
 
             // 1. 3-TRISC Tensix FPU: Q_blk @ K_blk^T (+ in-place 32-lane HW SFPU Softmax when full_unmasked).
             AuturboStripDesc sd_qk{};
             sd_qk.x_addr = q_xt_addr;
-            sd_qk.w_base = k_blk_addr + kvh * (4u * kt_d * 512u);
+            sd_qk.w_base = k_blk_addr + kvh * (k_blk_strips * kt_d * 512u);
             sd_qk.out_addr = AT_MODEL_STRIP_OUT_ADDR;
             sd_qk.w_strip_bytes = kt_d * 512u;
             sd_qk.n_strips = k_strips;
@@ -2227,28 +2416,65 @@ static inline uint32_t at_align64(uint32_t v) {
             run_strip_local(sd_qk);
 
             if (full_unmasked) {
-                // P_blk is already in [4][nt][16] layout in AT_MODEL_STRIP_OUT_ADDR for contiguous 32-bit BF16 pack.
+                // P_blk is contiguous [k_strips][nt][16] in AT_MODEL_STRIP_OUT_ADDR -> parallel BF16 pack across strips 0..k_strips-1.
                 const float *p_f32 = (const float *)AT_MODEL_STRIP_OUT_ADDR;
                 auto *p_dst32 = (uint32_t *)p_xt_addr;
-                for (uint32_t s = 0u; s < 4u; ++s) {
-                    for (uint32_t r = 0u; r < bq; ++r) {
-                        const float *sr = p_f32 + (s * nt + r) * 16u;
-                        uint32_t *dr = p_dst32 + (s * nt + r) * 8u;
-                        for (uint32_t i = 0u; i < 16u; i += 2u) {
-                            dr[i >> 1] = uint32_t(at_pack_bf16(sr[i])) | (uint32_t(at_pack_bf16(sr[i + 1u])) << 16);
+                if (k_strips > 1u && bq >= 4u) {
+                    const uint32_t strip_elems = bq * 16u;
+                    const uint32_t a2 = strip_elems | (strip_elems << 16);
+                    uint32_t tseq[3] = {};
+                    for (uint32_t s = 1u; s < k_strips; ++s) {
+                        tseq[s - 1u] = trisc_issue4(s - 1u, AT_TRISC_CMD_PACK_ROW,
+                                                    AT_MODEL_STRIP_OUT_ADDR + s * nt * 64u,
+                                                    p_xt_addr + s * nt * 32u, a2, AT_NORM_NONE);
+                    }
+                    for (uint32_t i = 0u; i < strip_elems; i += 2u) {
+                        p_dst32[i >> 1] = uint32_t(at_pack_bf16(p_f32[i])) | (uint32_t(at_pack_bf16(p_f32[i + 1u])) << 16);
+                    }
+                    for (uint32_t s = 1u; s < k_strips; ++s) {
+                        trisc_wait(s - 1u, tseq[s - 1u]);
+                    }
+                } else {
+                    for (uint32_t s = 0u; s < k_strips; ++s) {
+                        for (uint32_t r = 0u; r < bq; ++r) {
+                            const float *sr = p_f32 + (s * nt + r) * 16u;
+                            uint32_t *dr = p_dst32 + (s * nt + r) * 8u;
+                            for (uint32_t i = 0u; i < 16u; i += 2u) {
+                                dr[i >> 1] = uint32_t(at_pack_bf16(sr[i])) | (uint32_t(at_pack_bf16(sr[i + 1u])) << 16);
+                            }
                         }
                     }
                 }
+                for (uint32_t s = k_strips; s < 4u; ++s) {
+                    for (uint32_t r = 0u; r < bq; ++r) {
+                        uint32_t *dr = p_dst32 + (s * nt + r) * 8u;
+                        for (uint32_t w = 0u; w < 8u; ++w) dr[w] = 0u;
+                    }
+                }
             } else {
-                at_masked_block_softmax_bf16((const float *)AT_MODEL_STRIP_OUT_ADDR, k_strips, nt, bq, qi0, kb, seq,
+                at_masked_block_softmax_bf16((const float *)AT_MODEL_STRIP_OUT_ADDR, k_strips, nt, bq, qi0, kb, seq_kv,
                                              causal, m_blk_loc, l_blk_loc, (uint16_t *)p_xt_addr);
             }
             FENCE_L1();
 
-            // 2. 3-TRISC Tensix FPU: O_blk = P_blk @ V_blk.
+            // 2. 3-TRISC Tensix FPU: O_blk = P_blk @ V_blk (expand only this tile's kvh via local NoC DMA when k_blk_strips < 4).
+            uint32_t v_pv_base = v_blk_addr + kvh * (d_strips * 4u * 512u);
+            if (k_blk_strips < 4u) {
+                const uint32_t src_v_head = v_blk_addr + kvh * (d_strips * k_blk_strips * 512u);
+                const uint32_t valid_v_bytes = k_blk_strips * 512u;
+                const uint32_t base_acks = noc_write_acks();
+                uint32_t exp_acks = 0u;
+                for (uint32_t ds = 0u; ds < d_strips; ++ds) {
+                    exp_acks += noc_write_async(c->my_coord, v_head_pad_addr + ds * 4u * 512u,
+                                                src_v_head + ds * valid_v_bytes, valid_v_bytes);
+                }
+                AT_WAIT(noc_write_acks() - base_acks >= exp_acks, AT_FAM_MCAST, AT_SITE(0x06u), true);
+                FENCE();
+                v_pv_base = v_head_pad_addr;
+            }
             AuturboStripDesc sd_pv{};
             sd_pv.x_addr = p_xt_addr;
-            sd_pv.w_base = v_blk_addr + kvh * (d_strips * 4u * 512u);
+            sd_pv.w_base = v_pv_base;
             sd_pv.out_addr = AT_MODEL_STRIP_OUT_ADDR;
             sd_pv.w_strip_bytes = 4u * 512u;
             sd_pv.n_strips = d_strips;
@@ -2295,38 +2521,55 @@ static inline uint32_t at_align64(uint32_t v) {
 
         if (has_work) {
             if (lyr.out_to_xtiled != 0u) {
-                // Direct FLASH_ATTN -> BF16 multi-group x_tiled handoff into AT_MODEL_COMPACT_BF16_ADDR.
+                // Coalesced FLASH_ATTN -> BF16 multi-group x_tiled handoff into AT_MODEL_COMPACT_BF16_ADDR.
+                // Sends one contiguous NoC1 write per (d_strip, dmg) segment instead of one 32B packet per row.
                 const uint32_t nxt_mg = lyr.next_m_groups;
-                const uint32_t nxt_max_m = (seq + nxt_mg - 1u) / nxt_mg;
+                const uint32_t nxt_max_m = (seq_q + nxt_mg - 1u) / nxt_mg;
                 const uint32_t nxt_nt = (nxt_max_m + 7u) & ~7u;
                 const uint32_t nxt_kt = lyr.n_padded >> 4;
                 const uint32_t nxt_slice_b = nxt_kt * nxt_nt * 32u;
+                for (uint32_t r = 0u; r < bq; ++r) {
+                    l_blk_loc[r] = q4_recip(l_acc[r]);
+                }
                 const uint32_t base_acks = noc_write_acks();
                 uint32_t exp_acks = 0u;
                 uint32_t stg_off = 0u;
-                for (uint32_t r = 0u; r < bq; ++r) {
-                    const uint32_t r_abs = qi0 + r;
-                    uint32_t dmg = (r_abs * nxt_mg) / seq;
-                    while (dmg + 1u < nxt_mg && ((dmg + 1u) * seq) / nxt_mg <= r_abs) ++dmg;
-                    const uint32_t loc_r = r_abs - (dmg * seq) / nxt_mg;
-                    const float inv_l = q4_recip(l_acc[r]);
-                    const float *sr = o_acc + r * d_pad;
-                    for (uint32_t ds = 0u; ds < d_strips; ++ds) {
-                        const uint32_t kt = h * d_strips + ds;
-                        const uint32_t dst_l1 = AT_MODEL_COMPACT_BF16_ADDR + dmg * nxt_slice_b + (kt * nxt_nt + loc_r) * 32u;
+                for (uint32_t ds = 0u; ds < d_strips; ++ds) {
+                    const uint32_t kt = h * d_strips + ds;
+                    uint32_t r = 0u;
+                    while (r < bq) {
+                        const uint32_t r_abs = qi0 + r;
+                        uint32_t dmg = (r_abs * nxt_mg) / seq_q;
+                        while (dmg + 1u < nxt_mg && ((dmg + 1u) * seq_q) / nxt_mg <= r_abs) ++dmg;
+                        const uint32_t d_mr0 = (dmg * seq_q) / nxt_mg;
+                        const uint32_t d_mr1 = ((dmg + 1u) * seq_q) / nxt_mg;
+                        const uint32_t loc_r0 = r_abs - d_mr0;
+                        const uint32_t seg_end_abs = (qi1 < d_mr1) ? qi1 : d_mr1;
+                        const uint32_t seg_rows = seg_end_abs - r_abs;
+                        const uint32_t seg_bytes = seg_rows * 32u;
+                        if (tile != 0u && stg_off + seg_bytes > 48u * 1024u) {
+                            AT_WAIT(noc_write_acks() - base_acks >= exp_acks, AT_FAM_MCAST, AT_SITE(0x06u), true);
+                            stg_off = 0u;
+                        }
+                        const uint32_t dst_l1 = AT_MODEL_COMPACT_BF16_ADDR + dmg * nxt_slice_b + (kt * nxt_nt + loc_r0) * 32u;
                         const uint32_t stg_l1 = (tile == 0u) ? dst_l1 : (local_stage_addr + stg_off);
-                        auto *dr = (uint32_t *)stg_l1;
-                        const float *sf = sr + ds * 16u;
-                        for (uint32_t w = 0u; w < 8u; ++w) {
-                            const uint32_t b0 = at_pack_bf16(q4_mul(sf[w * 2u], inv_l));
-                            const uint32_t b1 = at_pack_bf16(q4_mul(sf[w * 2u + 1u], inv_l));
-                            dr[w] = b0 | (b1 << 16);
+                        auto *dst32 = (uint32_t *)stg_l1;
+                        for (uint32_t lr = 0u; lr < seg_rows; ++lr) {
+                            const float inv_l = l_blk_loc[r + lr];
+                            const float *sf = o_acc + (r + lr) * d_pad + ds * 16u;
+                            uint32_t *dr = dst32 + lr * 8u;
+                            for (uint32_t w = 0u; w < 8u; ++w) {
+                                const uint32_t b0 = at_pack_bf16(q4_mul(sf[w * 2u], inv_l));
+                                const uint32_t b1 = at_pack_bf16(q4_mul(sf[w * 2u + 1u], inv_l));
+                                dr[w] = b0 | (b1 << 16);
+                            }
                         }
                         if (tile != 0u) {
                             FENCE_L1();
-                            exp_acks += noc_write_async(root_coord, dst_l1, stg_l1, 32u);
-                            stg_off += 32u;
+                            exp_acks += noc_write_async(root_coord, dst_l1, stg_l1, seg_bytes);
+                            stg_off += seg_bytes;
                         }
+                        r += seg_rows;
                     }
                 }
                 if (tile == 0u) FENCE_L1();
@@ -2343,20 +2586,34 @@ static inline uint32_t at_align64(uint32_t v) {
                     }
                     FENCE_L1();
                 } else {
-                    float *stg = (float *)local_stage_addr;
-                    const uint32_t base_acks = noc_write_acks();
-                    uint32_t exp_acks = 0u;
-                    for (uint32_t r = 0u; r < bq; ++r) {
-                        const float inv_l = q4_recip(l_acc[r]);
-                        float *dr = stg + r * dh;
-                        const float *sr = o_acc + r * d_pad;
-                        for (uint32_t d = 0u; d < dh; ++d) dr[d] = q4_mul(sr[d], inv_l);
+                    const uint32_t max_r_batch =
+                        (48u * 1024u >= dh_bytes && dh_bytes > 0u) ? ((48u * 1024u) / dh_bytes) : 1u;
+                    uint32_t rb0 = 0u;
+                    while (rb0 < bq) {
+                        const uint32_t rb1 = (rb0 + max_r_batch < bq) ? (rb0 + max_r_batch) : bq;
+                        float *stg = (float *)local_stage_addr;
+                        for (uint32_t r = rb0; r < rb1; ++r) {
+                            const float inv_l = q4_recip(l_acc[r]);
+                            float *dr = stg + (r - rb0) * dh;
+                            const float *sr = o_acc + r * d_pad;
+                            for (uint32_t d = 0u; d < dh; ++d) dr[d] = q4_mul(sr[d], inv_l);
+                        }
                         FENCE_L1();
-                        const uint32_t src_a = local_stage_addr + r * dh_bytes;
-                        const uint32_t dst_a = lyr.output_l1_addr + ((qi0 + r) * lyr.n_logical + h * dh) * 4u;
-                        exp_acks += noc_write_async(root_coord, dst_a, src_a, dh_bytes);
+                        const uint32_t base_acks = noc_write_acks();
+                        uint32_t exp_acks = 0u;
+                        if (lyr.n_logical == dh) {
+                            const uint32_t dst_a = lyr.output_l1_addr + (qi0 + rb0) * dh_bytes;
+                            exp_acks += noc_write_async(root_coord, dst_a, local_stage_addr, (rb1 - rb0) * dh_bytes);
+                        } else {
+                            for (uint32_t r = rb0; r < rb1; ++r) {
+                                const uint32_t src_a = local_stage_addr + (r - rb0) * dh_bytes;
+                                const uint32_t dst_a = lyr.output_l1_addr + ((qi0 + r) * lyr.n_logical + h * dh) * 4u;
+                                exp_acks += noc_write_async(root_coord, dst_a, src_a, dh_bytes);
+                            }
+                        }
+                        AT_WAIT(noc_write_acks() - base_acks >= exp_acks, AT_FAM_MCAST, AT_SITE(0x06u), true);
+                        rb0 = rb1;
                     }
-                    AT_WAIT(noc_write_acks() - base_acks >= exp_acks, AT_FAM_MCAST, AT_SITE(0x06u), true);
                 }
             }
         }
@@ -2366,6 +2623,7 @@ static inline uint32_t at_align64(uint32_t v) {
 // General 3-TRISC Tensix FPU BatchedMatMul: A[1, H_a, M, K] @ B[1, H_b, K, N] (or B^T).
 [[gnu::noinline, maybe_unused]] static void run_bmm_fpu(uint32_t tile, uint32_t active, uint32_t root_coord,
                                           const AtLayerDesc &lyr, uint32_t local_stage_addr) {
+    at_fpu_dyn_dirty = true;
     const uint32_t m_tot = lyr.m_logical;
     const uint32_t ha = lyr.num_q_heads;
     const uint32_t hb = lyr.num_kv_heads;
@@ -2441,6 +2699,9 @@ static inline uint32_t at_align64(uint32_t v) {
         }
 
         for (uint32_t nb = 0u; nb < nh; nb += 64u) {
+            if ((nb > 0u || pass > 0u) && active > 1u) {
+                at_sync_active();
+            }
             const uint32_t n_rem = nh - nb;
             const uint32_t n_valid = (n_rem < 64u) ? n_rem : 64u;
             const uint32_t n_strips = (n_valid + 15u) / 16u;
@@ -2540,13 +2801,126 @@ static inline uint32_t at_align64(uint32_t v) {
     }
 }
 
-[[gnu::noinline]] static void op_run_model(uint32_t dma_in_flag) {
+// Compact M3 extended-primitive dispatcher (Pool2d, Resize, GridSample, Gather, AdaRMSNorm,
+// Tier-3 DRAM Spill on NoC1, Tier-3 DRAM Load via NCRISC NoC0). Gated by AT_MODEL_HAS_EXT_OPS
+// so models not using op_kind >= 8 incur zero BRISC code size overhead.
+[[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static bool run_ext_op(
+    uint32_t tile, uint32_t active, const volatile AuturboConfig *c, const AtLayerDesc &lyr,
+    uint32_t local_stage_addr, uint32_t &prefetched_dram_layer, uint32_t &prefetched_nseq) {
+    if (lyr.op_kind == AT_KOP_DRAM_SPILL) {
+        const uint32_t raw_bytes = lyr.m_logical * lyr.n_logical * 4u;
+        const uint32_t eff_bytes = at_align64((raw_bytes >= 2048u) ? raw_bytes : 2048u);
+        const uint32_t ch = lyr.gated_mode & 7u;
+        if (lyr.in_hs != 0u || tile == 0u) {
+            if (raw_bytes < eff_bytes && eff_bytes <= 48u * 1024u) {
+                const auto *src32 = (const uint32_t *)lyr.input_l1_addr;
+                auto *stg32 = (uint32_t *)local_stage_addr;
+                const uint32_t raw_w = raw_bytes >> 2;
+                const uint32_t eff_w = eff_bytes >> 2;
+                for (uint32_t i = 0u; i < raw_w; ++i) stg32[i] = src32[i];
+                for (uint32_t i = raw_w; i < eff_w; ++i) stg32[i] = 0u;
+                FENCE_L1();
+                noc1_dram_write_sync(c->dram_noc1[ch], lyr.dram_base_offset, local_stage_addr, eff_bytes);
+            } else {
+                FENCE_L1();
+                noc1_dram_write_sync(c->dram_noc1[ch], lyr.dram_base_offset, lyr.input_l1_addr, eff_bytes);
+            }
+        }
+        if (active > 1u && lyr.in_hs == 0u) {
+            at_sync_active();
+        }
+        return true;
+    }
+    if (lyr.op_kind == AT_KOP_DRAM_LOAD) {
+        if constexpr (AT_MODEL_HAS_DRAM_LAYERS > 0u) {
+            if (prefetched_dram_layer != 0xFFFFFFFFu) {
+                ncrisc_wait(prefetched_nseq);
+                prefetched_dram_layer = 0xFFFFFFFFu;
+            }
+        }
+        const uint32_t raw_bytes = lyr.m_logical * lyr.n_logical * 4u;
+        const uint32_t eff_bytes = at_align64((raw_bytes >= 2048u) ? raw_bytes : 2048u);
+        const uint32_t ch = lyr.gated_mode & 7u;
+        if (lyr.out_hs != 0u || tile == 0u) {
+            if (raw_bytes < eff_bytes && eff_bytes <= 48u * 1024u) {
+                const uint32_t nseq = ncrisc_issue4(AT_NCRISC_CMD_DRAM_READ, c->dram_noc0[ch],
+                                                    lyr.dram_base_offset, local_stage_addr, eff_bytes);
+                ncrisc_wait(nseq);
+                const auto *stg32 = (const uint32_t *)local_stage_addr;
+                auto *dst32 = (uint32_t *)lyr.output_l1_addr;
+                const uint32_t raw_w = raw_bytes >> 2;
+                for (uint32_t i = 0u; i < raw_w; ++i) dst32[i] = stg32[i];
+                FENCE_L1();
+            } else {
+                const uint32_t nseq = ncrisc_issue4(AT_NCRISC_CMD_DRAM_READ, c->dram_noc0[ch],
+                                                    lyr.dram_base_offset, lyr.output_l1_addr, eff_bytes);
+                ncrisc_wait(nseq);
+                FENCE_L1();
+            }
+        }
+        return false;
+    }
+
+    const uint32_t r0 = (tile * lyr.m_logical) / active;
+    const uint32_t r1 = ((tile + 1u) * lyr.m_logical) / active;
+    if (r1 <= r0) {
+        return false;
+    }
+    const uint32_t row_bytes = lyr.n_logical * 4u;
+    const uint32_t max_batch = (48u * 1024u >= row_bytes && row_bytes > 0u) ? ((48u * 1024u) / row_bytes) : 1u;
+    uint32_t rb = r0;
+    while (rb < r1) {
+        const uint32_t rb_end = (rb + max_batch < r1) ? (rb + max_batch) : r1;
+        for (uint32_t r = rb; r < rb_end; ++r) {
+            float *dst_row = (tile == 0u) ? ((float *)lyr.output_l1_addr + r * lyr.n_logical)
+                                          : ((float *)local_stage_addr + (r - rb) * lyr.n_logical);
+            if (lyr.op_kind == AT_KOP_POOL2D) {
+                at_pool2d_one_row((const float *)lyr.input_l1_addr, dst_row,
+                                  lyr.im2col_h_in, lyr.im2col_w_in, lyr.im2col_c_in,
+                                  lyr.im2col_w_out, lyr.im2col_kh, lyr.im2col_kw,
+                                  lyr.im2col_sh, lyr.im2col_sw, lyr.im2col_ph, lyr.im2col_pw,
+                                  lyr.gated_mode, lyr.attn_scale, r);
+            } else if (lyr.op_kind == AT_KOP_RESIZE) {
+                at_resize_one_row((const float *)lyr.input_l1_addr, dst_row,
+                                  lyr.im2col_h_in, lyr.im2col_w_in, lyr.im2col_c_in,
+                                  lyr.im2col_h_out, lyr.im2col_w_out,
+                                  lyr.gated_mode, lyr.attn_scale, lyr.norm_eps, r);
+            } else if (lyr.op_kind == AT_KOP_GRID_SAMPLE) {
+                at_grid_sample_one_row((const float *)lyr.input_l1_addr, (const float *)lyr.src1_l1_addr, dst_row,
+                                       lyr.im2col_h_in, lyr.im2col_w_in, lyr.im2col_c_in, lyr.gated_mode, r);
+            } else if (lyr.op_kind == AT_KOP_GATHER) {
+                const auto *tbl = (const uint32_t *)(lyr.aux_l1_addr ? lyr.aux_l1_addr : lyr.input_l1_addr);
+                const auto *idx = (const uint32_t *)(lyr.aux_l1_addr ? lyr.input_l1_addr : lyr.src1_l1_addr);
+                const uint32_t vocab = lyr.im2col_h_in ? lyr.im2col_h_in : lyr.k_logical;
+                at_gather_one_row(tbl, idx, reinterpret_cast<uint32_t *>(dst_row), vocab, lyr.n_logical,
+                                  lyr.gated_mode, r);
+            } else if (lyr.op_kind == AT_KOP_ADARMS_NORM) {
+                const float *x_in = (const float *)lyr.input_l1_addr + r * lyr.k_logical;
+                const uint32_t cond_off = (lyr.gated_mode != 0u) ? (r * lyr.k_logical) : 0u;
+                const float *sc = lyr.src1_l1_addr ? ((const float *)lyr.src1_l1_addr + cond_off) : nullptr;
+                const float *sh = lyr.src2_l1_addr ? ((const float *)lyr.src2_l1_addr + cond_off) : nullptr;
+                const float *gm = lyr.aux_l1_addr ? (const float *)lyr.aux_l1_addr : nullptr;
+                at_adarms_norm_row(x_in, sc, sh, gm, dst_row, lyr.k_logical, lyr.norm_eps);
+            }
+        }
+        FENCE_L1();
+        if (tile != 0u) {
+            noc_write_sync(c->root_coord, lyr.output_l1_addr + rb * row_bytes, local_stage_addr,
+                           (rb_end - rb) * row_bytes);
+        }
+        rb = rb_end;
+    }
+    return false;
+}
+
+[[gnu::noinline]] static void op_run_model(uint32_t dma_in_flag, uint32_t loop_arg) {
     const volatile AuturboConfig *c = at_cfg();
     const uint32_t tile = c->tile_idx;
     const uint32_t active = AT_MODEL_ACTIVE_TILES;
     if (tile >= active) {
         return;
     }
+    const uint32_t loops = (loop_arg > 0u) ? loop_arg : 1u;
 
     // Optional zero-BAR0 host DMA input fetch on Tile 0 (Design (A) global-landed guarded).
     if (!tile && dma_in_flag != 0u) {
@@ -2578,38 +2952,55 @@ static inline uint32_t at_align64(uint32_t v) {
 
     // Inter-layer asynchronous NCRISC DRAM prefetcher state.
     uint32_t prefetched_dram_layer = 0xFFFFFFFFu;
+    uint32_t prefetched_dram_buf = 0u;
     uint32_t prefetched_nseq = 0u;
     const auto maybe_prefetch_dram_layer = [&](uint32_t tgt_l) {
-        if constexpr (AT_MODEL_HAS_DRAM_LAYERS > 0u) {
-            if (tgt_l < AT_MODEL_NUM_LAYERS && prefetched_dram_layer == 0xFFFFFFFFu) {
-                const AtLayerDesc &nl = AT_MODEL_LAYERS[tgt_l];
-                if (nl.op_kind == AT_KOP_LINEAR_FUSED && nl.dram_base_offset != 0xFFFFFFFFu) {
-                    const AtTileShard nsh = at_tile_shard(nl, tile);
-                    const bool is_2d = (nl.m_groups > 1u);
-                    const bool has_m = !is_2d || ((tile / nl.n_groups) < nl.m_groups);
-                    if (nsh.strip_count > 0u && has_m) {
-                        const AtDramShard nds = at_dram_shard(nl, tile);
-                        const bool is_gu = (nl.activation == AT_ACT_SWIGLU_GU || nl.activation == AT_ACT_GEGLU_GU ||
-                                            nl.activation >= AT_ACT_CUSTOM_DUAL_BASE);
-                        const uint32_t slot_stride = is_gu ? (2u * nl.strip_bytes) : nl.strip_bytes;
-                        const uint32_t max_bs = (AT_MODEL_DRAM_PING_BYTES >= slot_stride && slot_stride > 0u)
-                                                    ? (AT_MODEL_DRAM_PING_BYTES / slot_stride)
-                                                    : 1u;
-                        const uint32_t b_strips = (max_bs < nsh.strip_count) ? max_bs : nsh.strip_count;
-                        const uint32_t raw_b = b_strips * slot_stride;
-                        const uint32_t read_b = at_align64((raw_b >= 2048u) ? raw_b : 2048u);
-                        const uint32_t d_ch = nds.dram_bytes_and_ch >> 28;
-                        prefetched_nseq = ncrisc_issue4(AT_NCRISC_CMD_DRAM_READ, c->dram_noc0[d_ch],
-                                                        nds.dram_offset, AT_MODEL_DRAM_PING_A, read_b);
-                        prefetched_dram_layer = tgt_l;
-                    }
-                }
-            }
-        }
+        at_issue_dram_prefetch(tile, c, tgt_l, 0u,
+                               prefetched_dram_layer, prefetched_dram_buf, prefetched_nseq);
     };
 
-    // Prefetch layer 0 from GDDR6 DRAM on NoC0 immediately if layer 0 is DRAM-streamed.
-    maybe_prefetch_dram_layer(0u);
+    for (uint32_t loop_i = 0u; loop_i < loops; ++loop_i) {
+        if (loop_i > 0u) {
+            last_xt_src = 0u;
+            last_xt_m = 0u;
+            last_xt_k = 0u;
+            last_xt_mg = 1u;
+            last_xt_bias = 0u;
+            if (!tile) {
+                if constexpr (AT_MODEL_INPUT_BYTES == AT_MODEL_OUTPUT_BYTES &&
+                              AT_MODEL_INPUT_L1_ADDR != AT_MODEL_OUTPUT_L1_ADDR) {
+                    constexpr bool overlap =
+                        (AT_MODEL_INPUT_L1_ADDR < AT_MODEL_OUTPUT_L1_ADDR + AT_MODEL_OUTPUT_BYTES) &&
+                        (AT_MODEL_OUTPUT_L1_ADDR < AT_MODEL_INPUT_L1_ADDR + AT_MODEL_INPUT_BYTES);
+                    if constexpr (!overlap) {
+                        FENCE_L1();
+                        noc_write_sync(c->root_coord, AT_MODEL_INPUT_L1_ADDR, AT_MODEL_OUTPUT_L1_ADDR,
+                                       AT_MODEL_INPUT_BYTES);
+                        FENCE();
+                    } else {
+                        auto *dst32 = (uint32_t *)AT_MODEL_INPUT_L1_ADDR;
+                        const auto *src32 = (const uint32_t *)AT_MODEL_OUTPUT_L1_ADDR;
+                        const uint32_t n32 = AT_MODEL_INPUT_BYTES >> 2;
+                        if (AT_MODEL_INPUT_L1_ADDR < AT_MODEL_OUTPUT_L1_ADDR) {
+                            for (uint32_t i = 0u; i < n32; ++i) dst32[i] = src32[i];
+                        } else {
+                            for (uint32_t i = n32; i > 0u; --i) dst32[i - 1u] = src32[i - 1u];
+                        }
+                        FENCE_L1();
+                    }
+                }
+                if (active > 1u) {
+                    FENCE_L1();
+                    mcast_write_active(AT_MODEL_INPUT_L1_ADDR, AT_MODEL_INPUT_L1_ADDR, AT_MODEL_INPUT_BYTES);
+                }
+            }
+            if (active > 1u) {
+                at_sync_active();
+            }
+        }
+
+        // Prefetch layer 0 from GDDR6 DRAM on NoC0 immediately if layer 0 is DRAM-streamed.
+        maybe_prefetch_dram_layer(0u);
 
     for (uint32_t l = 0u; l < AT_MODEL_NUM_LAYERS; ++l) {
         const uint32_t lt0 = wall_clock();
@@ -2628,7 +3019,7 @@ static inline uint32_t at_align64(uint32_t v) {
                 if (lyr.dram_base_offset != 0xFFFFFFFFu) {
                     run_linear_dram_pipelined(tile, active, c, lyr, local_stage_addr,
                                               last_xt_src, last_xt_m, last_xt_k, last_xt_mg, last_xt_bias,
-                                              l, prefetched_dram_layer, prefetched_nseq);
+                                              l, prefetched_dram_layer, prefetched_dram_buf, prefetched_nseq);
                     ran_dram = true;
                 }
             }
@@ -2760,72 +3151,12 @@ static inline uint32_t at_align64(uint32_t v) {
                             s0 = s1;
                         }
                     } else if (lyr.out_count > 1u) {
-                        if (tile == 0u) {
-                            const auto *src32 = (const uint32_t *)AT_MODEL_STRIP_OUT_ADDR;
-                            for (uint32_t s = 0u; s < sh.strip_count; ++s) {
-                                const uint32_t g_s = uint32_t(sh.strip_start) + s;
-                                uint32_t b = 0u, base_s = 0u;
-                                while (b + 1u < lyr.out_count && g_s >= lyr.out_strip_end[b]) {
-                                    base_s = lyr.out_strip_end[b];
-                                    ++b;
-                                }
-                                const uint32_t dst_col = (g_s - base_s) * 16u;
-                                const uint32_t dst_stride = lyr.out_n_logical[b];
-                                auto *dst32 = (uint32_t *)lyr.out_l1_addrs[b];
-                                for (uint32_t r = 0u; r < mb; ++r) {
-                                    const uint32_t *sr = src32 + (s * nt + r) * 16u;
-                                    uint32_t *dr = dst32 + (m0 + r) * dst_stride + dst_col;
-                                    for (uint32_t i = 0u; i < 16u; ++i) dr[i] = sr[i];
-                                }
-                            }
-                            FENCE_L1();
-                        } else {
-                            const uint32_t base_acks = noc_write_acks();
-                            uint32_t exp_acks = 0u;
-                            for (uint32_t s = 0u; s < sh.strip_count; ++s) {
-                                const uint32_t g_s = uint32_t(sh.strip_start) + s;
-                                uint32_t b = 0u, base_s = 0u;
-                                while (b + 1u < lyr.out_count && g_s >= lyr.out_strip_end[b]) {
-                                    base_s = lyr.out_strip_end[b];
-                                    ++b;
-                                }
-                                const uint32_t dst_col = (g_s - base_s) * 16u;
-                                const uint32_t dst_stride = lyr.out_n_logical[b];
-                                const uint32_t dst_base = lyr.out_l1_addrs[b];
-                                for (uint32_t r = 0u; r < mb; ++r) {
-                                    const uint32_t src_a = AT_MODEL_STRIP_OUT_ADDR + (s * nt + r) * 64u;
-                                    const uint32_t dst_a = dst_base + ((m0 + r) * dst_stride + dst_col) * 4u;
-                                    exp_acks += noc_write_async(c->root_coord, dst_a, src_a, 64u);
-                                }
-                            }
-                            AT_WAIT(noc_write_acks() - base_acks >= exp_acks, AT_FAM_MCAST, AT_SITE(0x06u), true);
-                        }
-                    } else if (passthrough && (sh_n_start + sh_n_count <= lyr.n_logical)) {
-                        if (tile == 0u) {
-                            const auto *src32 = (const uint32_t *)AT_MODEL_STRIP_OUT_ADDR;
-                            auto *dst32 = (uint32_t *)lyr.output_l1_addr;
-                            for (uint32_t s = 0u; s < sh.strip_count; ++s) {
-                                const uint32_t col0 = (uint32_t(sh.strip_start) + s) * 16u;
-                                for (uint32_t r = 0u; r < mb; ++r) {
-                                    const uint32_t *sr = src32 + (s * nt + r) * 16u;
-                                    uint32_t *dr = dst32 + (m0 + r) * lyr.n_logical + col0;
-                                    for (uint32_t i = 0u; i < 16u; ++i) dr[i] = sr[i];
-                                }
-                            }
-                            FENCE_L1();
-                        } else {
-                            const uint32_t base_acks = noc_write_acks();
-                            uint32_t exp_acks = 0u;
-                            for (uint32_t s = 0u; s < sh.strip_count; ++s) {
-                                const uint32_t col0 = (uint32_t(sh.strip_start) + s) * 16u;
-                                for (uint32_t r = 0u; r < mb; ++r) {
-                                    const uint32_t src_a = AT_MODEL_STRIP_OUT_ADDR + (s * nt + r) * 64u;
-                                    const uint32_t dst_a = lyr.output_l1_addr + ((m0 + r) * lyr.n_logical + col0) * 4u;
-                                    exp_acks += noc_write_async(c->root_coord, dst_a, src_a, 64u);
-                                }
-                            }
-                            AT_WAIT(noc_write_acks() - base_acks >= exp_acks, AT_FAM_MCAST, AT_SITE(0x06u), true);
-                        }
+                        gather_fp32_multi_output_coalesced(tile, c->my_coord, c->root_coord, local_stage_addr,
+                                                           lyr, sh.strip_start, sh.strip_count, nt, mb, m0);
+                    } else if (passthrough && (sh_n_start + sh_n_count <= lyr.n_logical) && ((lyr.n_logical & 3u) == 0u)) {
+                        gather_fp32_run_coalesced(tile, c->my_coord, c->root_coord, local_stage_addr,
+                                                  0u, sh.strip_count, nt, mb,
+                                                  lyr.output_l1_addr, m0, lyr.n_logical, sh_n_start);
                     } else if (lyr.bias_l1_addr == 0u && lyr.residual_l1_addr != 0u &&
                                (lyr.activation == AT_ACT_NONE || hw_sfpu_act) &&
                                sh.strip_count == 1u && (sh_n_start + 16u <= lyr.n_logical)) {
@@ -2988,7 +3319,9 @@ static inline uint32_t at_align64(uint32_t v) {
                 last_xt_mg = nxt_mg;
                 last_xt_bias = lyr.next_bias_in_k;
                 if (!tile && l < AT_MAX_PROFILE_LAYERS) {
-                    PHYS_WR32(AT_LAYER_CYCLES_ADDR + 4u * l, wall_clock() - lt0);
+                    const uint32_t dt = wall_clock() - lt0;
+                    const uint32_t prev = (loop_i > 0u) ? PHYS_RD32(AT_LAYER_CYCLES_ADDR + 4u * l) : 0u;
+                    PHYS_WR32(AT_LAYER_CYCLES_ADDR + 4u * l, prev + dt);
                 }
                 continue;
             }
@@ -3004,7 +3337,9 @@ static inline uint32_t at_align64(uint32_t v) {
                 last_xt_mg = 1u;
                 last_xt_bias = lyr.next_bias_in_k;
                 if (!tile && l < AT_MAX_PROFILE_LAYERS) {
-                    PHYS_WR32(AT_LAYER_CYCLES_ADDR + 4u * l, wall_clock() - lt0);
+                    const uint32_t dt = wall_clock() - lt0;
+                    const uint32_t prev = (loop_i > 0u) ? PHYS_RD32(AT_LAYER_CYCLES_ADDR + 4u * l) : 0u;
+                    PHYS_WR32(AT_LAYER_CYCLES_ADDR + 4u * l, prev + dt);
                 }
                 continue;
             }
@@ -3125,9 +3460,11 @@ static inline uint32_t at_align64(uint32_t v) {
             }
             } // end else (REPLICATED ROPE)
         } else if (lyr.op_kind == AT_KOP_FLASH_ATTN) {
+            bool ran_fpu_attn = false;
             if constexpr (AT_MODEL_FPU_DYN_BYTES > 0u) {
                 if (lyr.attn_fpu != 0u) {
-                    run_fpu_flash_attn(tile, active, c->root_coord, lyr, local_stage_addr);
+                    ran_fpu_attn = true;
+                    run_fpu_flash_attn(tile, active, c, lyr, local_stage_addr);
                     if (lyr.out_to_xtiled != 0u) {
                         const uint32_t nxt_mg = lyr.next_m_groups;
                         const uint32_t nxt_max_m = (lyr.m_logical + nxt_mg - 1u) / nxt_mg;
@@ -3154,90 +3491,18 @@ static inline uint32_t at_align64(uint32_t v) {
                         last_xt_mg = nxt_mg;
                         last_xt_bias = 0u;
                         if (!tile && l < AT_MAX_PROFILE_LAYERS) {
-                            PHYS_WR32(AT_LAYER_CYCLES_ADDR + 4u * l, wall_clock() - lt0);
+                            const uint32_t dt = wall_clock() - lt0;
+                            const uint32_t prev = (loop_i > 0u) ? PHYS_RD32(AT_LAYER_CYCLES_ADDR + 4u * l) : 0u;
+                            PHYS_WR32(AT_LAYER_CYCLES_ADDR + 4u * l, prev + dt);
                         }
                         continue;
                     }
-                } else {
-                    const uint32_t dh = lyr.head_dim;
-                    const uint32_t dh_bytes = dh * 4u;
-                    const float *Q = (const float *)lyr.input_l1_addr;
-                    const float *K = (const float *)lyr.src1_l1_addr;
-                    const float *V = (const float *)lyr.src2_l1_addr;
-                    if (active >= lyr.num_q_heads) {
-                        const uint32_t tph = active / lyr.num_q_heads;
-                        const uint32_t used = tph * lyr.num_q_heads;
-                        if (tile < used) {
-                            const uint32_t h = tile / tph;
-                            const uint32_t sub = tile - h * tph;
-                            const uint32_t qi0 = (sub * lyr.m_logical) / tph;
-                            const uint32_t qi1 = ((sub + 1u) * lyr.m_logical) / tph;
-                            if (qi1 > qi0) {
-                                if (tile == 0u) {
-                                    at_flash_attn_rows(Q, K, V,
-                                                       (float *)lyr.output_l1_addr + qi0 * lyr.n_logical,
-                                                       lyr.n_logical, h * dh, lyr.m_logical,
-                                                       lyr.num_q_heads, lyr.num_kv_heads, dh, h, qi0, qi1,
-                                                       lyr.attn_scale, lyr.causal != 0u);
-                                    FENCE_L1();
-                                } else {
-                                    at_flash_attn_rows(Q, K, V, (float *)local_stage_addr, dh, 0u, lyr.m_logical,
-                                                       lyr.num_q_heads, lyr.num_kv_heads, dh, h, qi0, qi1,
-                                                       lyr.attn_scale, lyr.causal != 0u);
-                                    FENCE_L1();
-                                    const uint32_t base_acks = noc_write_acks();
-                                    uint32_t exp_acks = 0u;
-                                    for (uint32_t qi = qi0; qi < qi1; ++qi) {
-                                        const uint32_t src_a = local_stage_addr + (qi - qi0) * dh_bytes;
-                                        const uint32_t dst_a = lyr.output_l1_addr + (qi * lyr.n_logical + h * dh) * 4u;
-                                        exp_acks += noc_write_async(c->root_coord, dst_a, src_a, dh_bytes);
-                                    }
-                                    AT_WAIT(noc_write_acks() - base_acks >= exp_acks, AT_FAM_MCAST, AT_SITE(0x06u), true);
-                                }
-                            }
-                        }
-                    } else {
-                        const uint32_t total_work = lyr.num_q_heads * lyr.m_logical;
-                        const uint32_t w0 = (tile * total_work) / active;
-                        const uint32_t w1 = ((tile + 1u) * total_work) / active;
-                        if (w1 > w0) {
-                            uint32_t w = w0;
-                            while (w < w1) {
-                                const uint32_t h = w / lyr.m_logical;
-                                const uint32_t qi0 = w - h * lyr.m_logical;
-                                const uint32_t head_end = (h + 1u) * lyr.m_logical;
-                                const uint32_t w_seg = (w1 < head_end) ? w1 : head_end;
-                                const uint32_t qi1 = w_seg - h * lyr.m_logical;
-                                if (tile == 0u) {
-                                    at_flash_attn_rows(Q, K, V,
-                                                       (float *)lyr.output_l1_addr + qi0 * lyr.n_logical,
-                                                       lyr.n_logical, h * dh, lyr.m_logical,
-                                                       lyr.num_q_heads, lyr.num_kv_heads, dh, h, qi0, qi1,
-                                                       lyr.attn_scale, lyr.causal != 0u);
-                                } else {
-                                    at_flash_attn_rows(Q, K, V, (float *)local_stage_addr, dh, 0u, lyr.m_logical,
-                                                       lyr.num_q_heads, lyr.num_kv_heads, dh, h, qi0, qi1,
-                                                       lyr.attn_scale, lyr.causal != 0u);
-                                    FENCE_L1();
-                                    const uint32_t base_acks = noc_write_acks();
-                                    uint32_t exp_acks = 0u;
-                                    for (uint32_t qi = qi0; qi < qi1; ++qi) {
-                                        const uint32_t src_a = local_stage_addr + (qi - qi0) * dh_bytes;
-                                        const uint32_t dst_a = lyr.output_l1_addr + (qi * lyr.n_logical + h * dh) * 4u;
-                                        exp_acks += noc_write_async(c->root_coord, dst_a, src_a, dh_bytes);
-                                    }
-                                    AT_WAIT(noc_write_acks() - base_acks >= exp_acks, AT_FAM_MCAST, AT_SITE(0x06u), true);
-                                }
-                                w = w_seg;
-                            }
-                            if (tile == 0u) {
-                                FENCE_L1();
-                            }
-                        }
-                    }
                 }
-            } else {
-                // Head-aligned 2D (head, query_row)-sharded 2-pass Local-SRAM FlashAttention:
+            }
+            if (!ran_fpu_attn) {
+                // Head-aligned 2D (head, query_row)-sharded 2-pass Local-SRAM FlashAttention (self & cross-attn).
+                const uint32_t seq_q = lyr.m_logical;
+                const uint32_t seq_kv = (lyr.k_logical > 0u) ? lyr.k_logical : lyr.m_logical;
                 const uint32_t dh = lyr.head_dim;
                 const uint32_t dh_bytes = dh * 4u;
                 const float *Q = (const float *)lyr.input_l1_addr;
@@ -3250,18 +3515,18 @@ static inline uint32_t at_align64(uint32_t v) {
                     if (tile < used) {
                         const uint32_t h = tile / tph;
                         const uint32_t sub = tile - h * tph;
-                        const uint32_t qi0 = (sub * lyr.m_logical) / tph;
-                        const uint32_t qi1 = ((sub + 1u) * lyr.m_logical) / tph;
+                        const uint32_t qi0 = (sub * seq_q) / tph;
+                        const uint32_t qi1 = ((sub + 1u) * seq_q) / tph;
                         if (qi1 > qi0) {
                             if (tile == 0u) {
                                 at_flash_attn_rows(Q, K, V,
                                                    (float *)lyr.output_l1_addr + qi0 * lyr.n_logical,
-                                                   lyr.n_logical, h * dh, lyr.m_logical,
+                                                   lyr.n_logical, h * dh, seq_kv,
                                                    lyr.num_q_heads, lyr.num_kv_heads, dh, h, qi0, qi1,
                                                    lyr.attn_scale, lyr.causal != 0u);
                                 FENCE_L1();
                             } else {
-                                at_flash_attn_rows(Q, K, V, (float *)local_stage_addr, dh, 0u, lyr.m_logical,
+                                at_flash_attn_rows(Q, K, V, (float *)local_stage_addr, dh, 0u, seq_kv,
                                                    lyr.num_q_heads, lyr.num_kv_heads, dh, h, qi0, qi1,
                                                    lyr.attn_scale, lyr.causal != 0u);
                                 FENCE_L1();
@@ -3277,25 +3542,25 @@ static inline uint32_t at_align64(uint32_t v) {
                         }
                     }
                 } else {
-                    const uint32_t total_work = lyr.num_q_heads * lyr.m_logical;
+                    const uint32_t total_work = lyr.num_q_heads * seq_q;
                     const uint32_t w0 = (tile * total_work) / active;
                     const uint32_t w1 = ((tile + 1u) * total_work) / active;
                     if (w1 > w0) {
                         uint32_t w = w0;
                         while (w < w1) {
-                            const uint32_t h = w / lyr.m_logical;
-                            const uint32_t qi0 = w - h * lyr.m_logical;
-                            const uint32_t head_end = (h + 1u) * lyr.m_logical;
+                            const uint32_t h = w / seq_q;
+                            const uint32_t qi0 = w - h * seq_q;
+                            const uint32_t head_end = (h + 1u) * seq_q;
                             const uint32_t w_seg = (w1 < head_end) ? w1 : head_end;
-                            const uint32_t qi1 = w_seg - h * lyr.m_logical;
+                            const uint32_t qi1 = w_seg - h * seq_q;
                             if (tile == 0u) {
                                 at_flash_attn_rows(Q, K, V,
                                                    (float *)lyr.output_l1_addr + qi0 * lyr.n_logical,
-                                                   lyr.n_logical, h * dh, lyr.m_logical,
+                                                   lyr.n_logical, h * dh, seq_kv,
                                                    lyr.num_q_heads, lyr.num_kv_heads, dh, h, qi0, qi1,
                                                    lyr.attn_scale, lyr.causal != 0u);
                             } else {
-                                at_flash_attn_rows(Q, K, V, (float *)local_stage_addr, dh, 0u, lyr.m_logical,
+                                at_flash_attn_rows(Q, K, V, (float *)local_stage_addr, dh, 0u, seq_kv,
                                                    lyr.num_q_heads, lyr.num_kv_heads, dh, h, qi0, qi1,
                                                    lyr.attn_scale, lyr.causal != 0u);
                                 FENCE_L1();
@@ -3482,7 +3747,9 @@ static inline uint32_t at_align64(uint32_t v) {
                 last_xt_mg = 1u;
                 last_xt_bias = lyr.next_bias_in_k;
                 if (!tile && l < AT_MAX_PROFILE_LAYERS) {
-                    PHYS_WR32(AT_LAYER_CYCLES_ADDR + 4u * l, wall_clock() - lt0);
+                    const uint32_t dt = wall_clock() - lt0;
+                    const uint32_t prev = (loop_i > 0u) ? PHYS_RD32(AT_LAYER_CYCLES_ADDR + 4u * l) : 0u;
+                    PHYS_WR32(AT_LAYER_CYCLES_ADDR + 4u * l, prev + dt);
                 }
                 continue;
             }
@@ -3531,6 +3798,17 @@ static inline uint32_t at_align64(uint32_t v) {
             if (lyr.out_hs != 0u || tile == 0u) {
                 FENCE_L1();
             }
+        } else {
+            if constexpr (AT_MODEL_HAS_EXT_OPS > 0u) {
+                if (run_ext_op(tile, active, c, lyr, local_stage_addr, prefetched_dram_layer, prefetched_nseq)) {
+                    if (!tile && l < AT_MAX_PROFILE_LAYERS) {
+                        const uint32_t dt = wall_clock() - lt0;
+                        const uint32_t prev = (loop_i > 0u) ? PHYS_RD32(AT_LAYER_CYCLES_ADDR + 4u * l) : 0u;
+                        PHYS_WR32(AT_LAYER_CYCLES_ADDR + 4u * l, prev + dt);
+                    }
+                    continue;
+                }
+            }
         }
 
         // Invalidate x_tiled cache if any output slice of this step overlaps the cached source L1 buffer.
@@ -3562,9 +3840,12 @@ static inline uint32_t at_align64(uint32_t v) {
         }
 
         if (!tile && l < AT_MAX_PROFILE_LAYERS) {
-            PHYS_WR32(AT_LAYER_CYCLES_ADDR + 4u * l, wall_clock() - lt0);
+            const uint32_t dt = wall_clock() - lt0;
+            const uint32_t prev = (loop_i > 0u) ? PHYS_RD32(AT_LAYER_CYCLES_ADDR + 4u * l) : 0u;
+            PHYS_WR32(AT_LAYER_CYCLES_ADDR + 4u * l, prev + dt);
         }
     }
+    } // end loop_i
 
     if constexpr (AT_MODEL_HAS_DRAM_LAYERS > 0u) {
         if (prefetched_dram_layer != 0xFFFFFFFFu) {
@@ -3574,7 +3855,7 @@ static inline uint32_t at_align64(uint32_t v) {
     }
 
     if (!tile) {
-        at_status()->layers_executed = AT_MODEL_NUM_LAYERS;
+        at_status()->layers_executed = AT_MODEL_NUM_LAYERS * loops;
     }
 }
 
@@ -3625,6 +3906,13 @@ extern "C" void brisc_main() {
                 FENCE();
             }
             FENCE();
+            if (cmd->op == AT_OP_RUN_MODEL && cmd->arg1 == 0u) {
+                const uint32_t cfg_loops = PHYS_RD32(AT_CTRL_ADDR + 0x088u);
+                if (cfg_loops > 0u) {
+                    cmd->arg1 = cfg_loops;
+                    FENCE_L1();
+                }
+            }
             if (c->num_tiles > 1u) {
                 mcast_write(AT_CMD_ADDR, AT_CMD_ADDR, sizeof(AuturboCmd));
                 PHYS_WR32(AT_CMD_GO_ADDR, seq);
@@ -3661,7 +3949,7 @@ extern "C" void brisc_main() {
                 FENCE();
             }
         } else if (op == AT_OP_RUN_MODEL) {
-            op_run_model(cmd->arg0);
+            op_run_model(cmd->arg0, cmd->arg1);
         } else {
             if (!tile) {
                 at_status()->error_word = 0xBAD20000u | (op & 0xFFFFu);
