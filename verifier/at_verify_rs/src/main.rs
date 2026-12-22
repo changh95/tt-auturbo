@@ -5,8 +5,10 @@
 //!   at-verify-rs --spec targets/blackhole_p150/spec.json --schedule model.atschedule.json [--graph model.atgraph.json] [--json]
 
 use at_verify_rs::kernel::{
-    self, NocOp, OverlayOp, Region, ShardSpan, TargetSpecCore, TriscStep, GUARD_GLOBAL_LANDED,
-    GUARD_NONE, GUARD_OUTSTANDING_ID, GUARD_WR_ACK, NOC_DIR_MCAST, NOC_DIR_READ, NOC_DIR_WRITE,
+    self, L1Frame, NocOp, OverlayOp, Region, ShardSpan, StageCap, StaticLoopSpec, TargetSpecCore,
+    TriscStep, CAP_APPEND_SLICE, CAP_NONE, CAP_PING_PONG, CAP_RO, CAP_WO, GUARD_GLOBAL_LANDED,
+    GUARD_GLOBAL_LANDED_NOC0, GUARD_GLOBAL_LANDED_NOC1, GUARD_NONE, GUARD_OUTSTANDING_ID,
+    GUARD_WR_ACK, NOC_DIR_MCAST, NOC_DIR_READ, NOC_DIR_WRITE,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -19,6 +21,8 @@ struct SpecJson {
     target_id: String,
     grid: GridJson,
     memory: MemoryJson,
+    #[serde(default)]
+    noc: Option<NocJson>,
     compute: ComputeJson,
     #[serde(rename = "silicon_hazards")]
     hazards: HazardsJson,
@@ -38,6 +42,23 @@ struct MemoryJson {
     arc_scratch_bytes: u64,
     dram_min_req_bytes: u64,
     dram_align_bytes: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct NocJson {
+    #[serde(default)]
+    read_noc: u8,
+    #[serde(default = "default_write_noc")]
+    write_noc: u8,
+    #[serde(default = "default_max_bulk")]
+    max_bulk_bytes: u64,
+}
+
+fn default_write_noc() -> u8 {
+    1
+}
+fn default_max_bulk() -> u64 {
+    16384
 }
 
 #[derive(Debug, Deserialize)]
@@ -61,6 +82,69 @@ struct HazardsJson {
 }
 
 #[derive(Debug, Deserialize)]
+struct L1FrameJson {
+    fw_end: i64,
+    arena_base: i64,
+    arena_end: i64,
+    trisc_base: i64,
+    l1_end: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct StageContractJson {
+    #[serde(default)]
+    stage_idx: i64,
+    #[serde(default)]
+    slot_id: i64,
+    cap: serde_json::Value,
+    #[serde(default)]
+    slice_offset: serde_json::Value,
+    #[serde(default)]
+    slice_len: serde_json::Value,
+    #[serde(default)]
+    slot_capacity: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct StaticLoopJson {
+    #[serde(default)]
+    loop_id: String,
+    trip_count: serde_json::Value,
+    #[serde(default)]
+    base_offset: serde_json::Value,
+    #[serde(default)]
+    step_stride: serde_json::Value,
+    step_bytes: serde_json::Value,
+    slot_capacity: serde_json::Value,
+    #[serde(default = "default_one_val")]
+    barrier_seq_start: serde_json::Value,
+    #[serde(default = "default_one_val")]
+    barrier_seq_delta: serde_json::Value,
+    #[serde(default)]
+    ping_pong: bool,
+    #[serde(default)]
+    l1_align_bytes: Option<serde_json::Value>,
+}
+
+fn default_one_val() -> serde_json::Value {
+    serde_json::Value::from(1u64)
+}
+
+/// Parses a JSON integer into `Ok(u64)`, distinguishing null (default 0), negative, or >u64::MAX.
+fn parse_json_u64(v: &serde_json::Value, default_if_null: u64) -> Result<u64, String> {
+    if v.is_null() {
+        return Ok(default_if_null);
+    }
+    if let Some(u) = v.as_u64() {
+        return Ok(u);
+    }
+    if let Some(i) = v.as_i64() {
+        return Err(format!("negative integer {}", i));
+    }
+    Err(format!("invalid or out-of-u64-range value {}", v))
+}
+
+#[derive(Debug, Deserialize)]
 struct ScheduleJson {
     model_name: String,
     target_id: String,
@@ -75,6 +159,14 @@ struct ScheduleJson {
     #[serde(default)]
     overlay_loads: Vec<OverlayLoadJson>,
     barriers: Vec<BarrierJson>,
+    #[serde(default)]
+    l1_frame: Option<L1FrameJson>,
+    #[serde(default)]
+    stage_contracts: Vec<StageContractJson>,
+    #[serde(default)]
+    static_loops: Vec<StaticLoopJson>,
+    #[serde(default)]
+    summary: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -172,6 +264,8 @@ fn default_one() -> i64 {
 struct NocTransferJson {
     transfer_id: String,
     direction: String,
+    #[serde(default)]
+    noc_id: i64,
     src_space: String,
     dst_space: String,
     size_bytes: i64,
@@ -265,8 +359,30 @@ fn guard_code(s: &str) -> u8 {
         "OUTSTANDING_ID" => GUARD_OUTSTANDING_ID,
         "GLOBAL_LANDED" => GUARD_GLOBAL_LANDED,
         "WR_ACK" => GUARD_WR_ACK,
+        "GLOBAL_LANDED_NOC0" => GUARD_GLOBAL_LANDED_NOC0,
+        "GLOBAL_LANDED_NOC1" => GUARD_GLOBAL_LANDED_NOC1,
         _ => 255,
     }
+}
+
+fn cap_code(v: &serde_json::Value) -> u8 {
+    if let Some(n) = v.as_i64() {
+        if (0..=4).contains(&n) {
+            return n as u8;
+        }
+        return 255;
+    }
+    if let Some(s) = v.as_str() {
+        return match s.trim().to_ascii_uppercase().as_str() {
+            "NONE" | "CAP_NONE" => CAP_NONE,
+            "RO" | "CAP_RO" => CAP_RO,
+            "WO" | "CAP_WO" => CAP_WO,
+            "APPEND_SLICE" | "CAP_APPEND_SLICE" => CAP_APPEND_SLICE,
+            "PING_PONG" | "CAP_PING_PONG" => CAP_PING_PONG,
+            _ => 255,
+        };
+    }
+    255
 }
 
 fn single_producer_ok(p: &str) -> bool {
@@ -275,6 +391,39 @@ fn single_producer_ok(p: &str) -> bool {
     }
     let up = p.to_ascii_uppercase();
     up != "MULTI" && up != "BOTH" && up != "SHARED"
+}
+
+fn default_l1_frame(spec: &SpecJson) -> L1Frame {
+    let brisc_end = spec
+        .l1_layout_defaults
+        .get("brisc_fw_base")
+        .copied()
+        .unwrap_or(0)
+        .saturating_add(spec.l1_layout_defaults.get("brisc_fw_bytes").copied().unwrap_or(0x01_8000));
+    let ncrisc_end = spec
+        .l1_layout_defaults
+        .get("ncrisc_fw_base")
+        .copied()
+        .unwrap_or(0x01_8000)
+        .saturating_add(spec.l1_layout_defaults.get("ncrisc_fw_bytes").copied().unwrap_or(0x00_4000));
+    let fw_end = brisc_end.max(ncrisc_end);
+    let arena_base = spec
+        .l1_layout_defaults
+        .get("scratch_base")
+        .copied()
+        .unwrap_or(0x03_0000);
+    let trisc_base = spec
+        .l1_layout_defaults
+        .get("trisc0_base")
+        .copied()
+        .unwrap_or(0x16_E000);
+    L1Frame {
+        fw_end,
+        arena_base,
+        arena_end: trisc_base,
+        trisc_base,
+        l1_end: spec.memory.l1_end_addr,
+    }
 }
 
 fn dfs_cycle(
@@ -312,6 +461,11 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
         }};
     }
 
+    let read_noc = spec.noc.as_ref().map(|n| n.read_noc).unwrap_or(0);
+    let write_noc = spec.noc.as_ref().map(|n| n.write_noc).unwrap_or(1);
+    let dram_max_bulk = spec.noc.as_ref().map(|n| n.max_bulk_bytes).unwrap_or(16384);
+    let enforce_dual_noc_dram = read_noc == 0 && write_noc == 1;
+
     let core_spec = TargetSpecCore {
         usable_tiles: spec.grid.usable_tiles,
         l1_bytes: spec.memory.l1_end_addr,
@@ -319,7 +473,10 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
         arc_lo: spec.memory.arc_scratch_addr,
         arc_hi: spec.memory.arc_scratch_addr.saturating_add(spec.memory.arc_scratch_bytes),
         dram_min_req: spec.memory.dram_min_req_bytes,
+        dram_max_bulk,
+        dram_align: spec.memory.dram_align_bytes,
         require_global_landed: spec.hazards.noc_read_landing_race && spec.hazards.require_global_landed_barrier,
+        enforce_dual_noc_dram,
         require_overlay_icache: spec.hazards.require_overlay_icache_invalidate,
         forbid_unacked_linked_mcast: spec.hazards.forbid_unacked_linked_mcast,
         require_bounded_waits: spec.hazards.require_bounded_waits,
@@ -343,9 +500,70 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
     }
 
     // =========================================================================
-    // LEVEL 1: Static L1 & DRAM Memory Safety
+    // LEVEL 1: Static L1 & DRAM Memory Safety (5-Band L1Frame + O(R log R) Sweep-Line
+    //          + StageContract Framing + O(1) StaticLoop Bounds)
     // =========================================================================
     let l1_v_before = violations.len();
+
+    // 5-band L1Frame validation (explicit top-level, summary.l1_frame, or target default).
+    let mut core_frame = default_l1_frame(spec);
+    let explicit_frame: Option<L1FrameJson> = if let Some(ref f) = sched.l1_frame {
+        Some(L1FrameJson {
+            fw_end: f.fw_end,
+            arena_base: f.arena_base,
+            arena_end: f.arena_end,
+            trisc_base: f.trisc_base,
+            l1_end: f.l1_end,
+        })
+    } else if let Some(fv) = sched.summary.get("l1_frame") {
+        if fv.is_null() {
+            None
+        } else {
+            match serde_json::from_value::<L1FrameJson>(fv.clone()) {
+                Ok(parsed) => Some(parsed),
+                Err(e) => {
+                    fail!(1, "L1_FRAME_INVALID", format!("Malformed summary.l1_frame: {}", e));
+                    core_frame = L1Frame { fw_end: 0, arena_base: 0, arena_end: 0, trisc_base: 0, l1_end: 0 };
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(f) = explicit_frame {
+        if f.fw_end < 0 || f.arena_base < 0 || f.arena_end < 0 || f.trisc_base < 0 || f.l1_end < 0 {
+            fail!(
+                1,
+                "L1_FRAME_INVALID",
+                format!(
+                    "Negative L1Frame boundary: fw_end={}, arena=[{}, {}), trisc_base={}, l1_end={}",
+                    f.fw_end, f.arena_base, f.arena_end, f.trisc_base, f.l1_end
+                ),
+            );
+            core_frame = L1Frame { fw_end: 0, arena_base: 0, arena_end: 0, trisc_base: 0, l1_end: 0 };
+        } else {
+            core_frame = L1Frame {
+                fw_end: f.fw_end as u64,
+                arena_base: f.arena_base as u64,
+                arena_end: f.arena_end as u64,
+                trisc_base: f.trisc_base as u64,
+                l1_end: f.l1_end as u64,
+            };
+        }
+    }
+    if !kernel::check_l1_frame_valid(&core_frame, &core_spec) {
+        fail!(
+            1,
+            "L1_FRAME_INVALID",
+            format!(
+                "L1Frame violates monotonic aligned 5-band invariant: fw_end=0x{:x} arena=[0x{:x}, 0x{:x}) trisc=0x{:x} l1_end=0x{:x}",
+                core_frame.fw_end, core_frame.arena_base, core_frame.arena_end, core_frame.trisc_base, core_frame.l1_end
+            ),
+        );
+    }
+
     let mut core_regions: Vec<Region> = Vec::with_capacity(sched.l1_regions.len());
     for r in &sched.l1_regions {
         if r.size <= 0 {
@@ -389,24 +607,311 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
         });
     }
 
-    for i in 0..sched.l1_regions.len() {
-        for j in (i + 1)..sched.l1_regions.len() {
-            let a = &core_regions[i];
+    // O(R log R) sweep-line active-interval overlap check (equivalent to O(R^2) pairwise).
+    let mut reg_order: Vec<usize> = (0..core_regions.len())
+        .filter(|&idx| core_regions[idx].size > 0)
+        .collect();
+    reg_order.sort_by_key(|&idx| core_regions[idx].addr);
+    for oi in 0..reg_order.len() {
+        let i = reg_order[oi];
+        let a = &core_regions[i];
+        let a_end = a.addr.saturating_add(a.size);
+        for &j in &reg_order[(oi + 1)..] {
             let b = &core_regions[j];
-            if kernel::lifetimes_overlap(a, b)
-                && kernel::ranges_overlap(a.addr, a.addr.saturating_add(a.size), b.addr, b.addr.saturating_add(b.size))
-            {
+            if b.addr >= a_end {
+                break;
+            }
+            if kernel::lifetimes_overlap(a, b) {
                 fail!(
                     1,
                     "L1_REGION_OVERLAP",
                     format!(
                         "Regions {:?} [0x{:x}, 0x{:x}) and {:?} [0x{:x}, 0x{:x}) overlap in address and lifetime",
-                        sched.l1_regions[i].name, a.addr, a.addr + a.size,
-                        sched.l1_regions[j].name, b.addr, b.addr + b.size
+                        sched.l1_regions[i].name, a.addr, a_end,
+                        sched.l1_regions[j].name, b.addr, b.addr.saturating_add(b.size)
                     ),
                 );
             }
         }
+    }
+
+    // Optional StageContract capability framing (top-level or summary.stage_contracts).
+    let mut raw_stage_contracts: Vec<StageContractJson> = Vec::new();
+    for sc in &sched.stage_contracts {
+        raw_stage_contracts.push(StageContractJson {
+            stage_idx: sc.stage_idx,
+            slot_id: sc.slot_id,
+            cap: sc.cap.clone(),
+            slice_offset: sc.slice_offset.clone(),
+            slice_len: sc.slice_len.clone(),
+            slot_capacity: sc.slot_capacity.clone(),
+        });
+    }
+    if let Some(arr) = sched.summary.get("stage_contracts").and_then(|v| v.as_array()) {
+        for item in arr {
+            match serde_json::from_value::<StageContractJson>(item.clone()) {
+                Ok(parsed) => raw_stage_contracts.push(parsed),
+                Err(e) => {
+                    fail!(1, "STAGE_CONTRACT_MALFORMED", format!("Malformed summary.stage_contracts entry: {}", e));
+                }
+            }
+        }
+    }
+
+    let mut core_stage_caps: Vec<StageCap> = Vec::with_capacity(raw_stage_contracts.len());
+    for sc in &raw_stage_contracts {
+        let cap = cap_code(&sc.cap);
+        let off_res = parse_json_u64(&sc.slice_offset, 0);
+        let len_res = parse_json_u64(&sc.slice_len, 0);
+        let cap_res = parse_json_u64(&sc.slot_capacity, 0);
+        let range_bad = sc.stage_idx < 0
+            || sc.slot_id < 0
+            || sc.stage_idx > u32::MAX as i64
+            || sc.slot_id > u32::MAX as i64
+            || off_res.is_err()
+            || len_res.is_err()
+            || cap_res.is_err();
+        if range_bad {
+            fail!(
+                1,
+                "STAGE_CONTRACT_INVALID_RANGE",
+                format!(
+                    "StageContract (stage={}, slot={}) has negative or out-of-range fields",
+                    sc.stage_idx, sc.slot_id
+                ),
+            );
+        }
+        if cap > CAP_PING_PONG {
+            fail!(
+                1,
+                "STAGE_CONTRACT_INVALID_CAP",
+                format!("StageContract (stage={}, slot={}) has invalid capability {:?}", sc.stage_idx, sc.slot_id, sc.cap),
+            );
+        }
+        let off = off_res.unwrap_or(0);
+        let len = len_res.unwrap_or(0);
+        let cap_bytes = cap_res.unwrap_or(0);
+        let end_opt = off.checked_add(len);
+        if end_opt.map_or(true, |e| e > cap_bytes) {
+            fail!(
+                1,
+                "STAGE_CONTRACT_OOB",
+                format!(
+                    "StageContract (stage={}, slot={}) slice [{}, +{}) exceeds slot_capacity {}",
+                    sc.stage_idx, sc.slot_id, off, len, cap_bytes
+                ),
+            );
+        }
+        if cap == CAP_NONE && len != 0 {
+            fail!(
+                1,
+                "STAGE_CONTRACT_NONE_NONZERO",
+                format!("StageContract (stage={}, slot={}) CAP_NONE has nonzero slice_len={}", sc.stage_idx, sc.slot_id, len),
+            );
+        }
+        if cap == CAP_PING_PONG && (len == 0 || len.checked_mul(2).map_or(true, |two| cap_bytes < two)) {
+            fail!(
+                1,
+                "STAGE_CONTRACT_PING_PONG_CAPACITY",
+                format!(
+                    "StageContract (stage={}, slot={}) CAP_PING_PONG requires slice_len>0 and slot_capacity ({}) >= 2*slice_len ({})",
+                    sc.stage_idx, sc.slot_id, cap_bytes, len.saturating_mul(2)
+                ),
+            );
+        }
+        core_stage_caps.push(StageCap {
+            stage_idx: sc.stage_idx.clamp(0, u32::MAX as i64) as u32,
+            slot_id: sc.slot_id.clamp(0, u32::MAX as i64) as u32,
+            cap: if range_bad { 255 } else { cap },
+            slice_offset: off,
+            slice_len: len,
+            slot_capacity: cap_bytes,
+        });
+    }
+    for i in 0..core_stage_caps.len() {
+        let a = &core_stage_caps[i];
+        let a_end = a.slice_offset.saturating_add(a.slice_len);
+        for j in (i + 1)..core_stage_caps.len() {
+            let b = &core_stage_caps[j];
+            if a.slot_id == b.slot_id {
+                let b_end = b.slice_offset.saturating_add(b.slice_len);
+                let alias = if kernel::stage_cap_is_direct_write(a.cap) && kernel::stage_cap_is_direct_write(b.cap) {
+                    kernel::ranges_overlap(a.slice_offset, a_end, b.slice_offset, b_end)
+                } else if a.cap == CAP_PING_PONG && kernel::stage_cap_is_direct_write(b.cap) {
+                    kernel::ranges_overlap(0, a.slice_len.saturating_mul(2), b.slice_offset, b_end)
+                } else if kernel::stage_cap_is_direct_write(a.cap) && b.cap == CAP_PING_PONG {
+                    kernel::ranges_overlap(a.slice_offset, a_end, 0, b.slice_len.saturating_mul(2))
+                } else {
+                    false
+                };
+                if alias {
+                    fail!(
+                        1,
+                        "STAGE_CONTRACT_WRITE_ALIAS",
+                        format!(
+                            "StageContract write alias on slot {}: stage {} [{}, +{}) overlaps stage {} [{}, +{})",
+                            a.slot_id, a.stage_idx, a.slice_offset, a.slice_len, b.stage_idx, b.slice_offset, b.slice_len
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    // Optional StaticLoop O(1) inductive checks (top-level or summary.static_loops).
+    let mut raw_static_loops: Vec<StaticLoopJson> = Vec::new();
+    for lp in &sched.static_loops {
+        raw_static_loops.push(StaticLoopJson {
+            loop_id: lp.loop_id.clone(),
+            trip_count: lp.trip_count.clone(),
+            base_offset: lp.base_offset.clone(),
+            step_stride: lp.step_stride.clone(),
+            step_bytes: lp.step_bytes.clone(),
+            slot_capacity: lp.slot_capacity.clone(),
+            barrier_seq_start: lp.barrier_seq_start.clone(),
+            barrier_seq_delta: lp.barrier_seq_delta.clone(),
+            ping_pong: lp.ping_pong,
+            l1_align_bytes: lp.l1_align_bytes.clone(),
+        });
+    }
+    if let Some(arr) = sched.summary.get("static_loops").and_then(|v| v.as_array()) {
+        for item in arr {
+            match serde_json::from_value::<StaticLoopJson>(item.clone()) {
+                Ok(parsed) => raw_static_loops.push(parsed),
+                Err(e) => {
+                    fail!(1, "STATIC_LOOP_MALFORMED", format!("Malformed summary.static_loops entry: {}", e));
+                }
+            }
+        }
+    }
+
+    let mut core_static_loops: Vec<StaticLoopSpec> = Vec::with_capacity(raw_static_loops.len());
+    for (idx, lp) in raw_static_loops.iter().enumerate() {
+        let label = if lp.loop_id.is_empty() {
+            format!("loop_{}", idx)
+        } else {
+            lp.loop_id.clone()
+        };
+        let trip_res = parse_json_u64(&lp.trip_count, 0);
+        let base_res = parse_json_u64(&lp.base_offset, 0);
+        let stride_res = parse_json_u64(&lp.step_stride, 0);
+        let step_res = parse_json_u64(&lp.step_bytes, 0);
+        let cap_res = parse_json_u64(&lp.slot_capacity, 0);
+        let bstart_res = parse_json_u64(&lp.barrier_seq_start, 1);
+        let bdelta_res = parse_json_u64(&lp.barrier_seq_delta, 1);
+        let align_res = match &lp.l1_align_bytes {
+            Some(v) => parse_json_u64(v, spec.memory.l1_align_bytes),
+            None => Ok(spec.memory.l1_align_bytes),
+        };
+
+        let mut loop_bad = false;
+        let trip = match trip_res {
+            Ok(v) if v >= 1 => v,
+            _ => {
+                loop_bad = true;
+                fail!(1, "STATIC_LOOP_INVALID_TRIP", format!("StaticLoop {} has invalid trip_count={}", label, lp.trip_count));
+                0
+            }
+        };
+        let step_b = match step_res {
+            Ok(v) if v >= 1 => v,
+            _ => {
+                loop_bad = true;
+                fail!(1, "STATIC_LOOP_NONPOSITIVE_STEP", format!("StaticLoop {} has invalid step_bytes={}", label, lp.step_bytes));
+                0
+            }
+        };
+        if base_res.is_err() || stride_res.is_err() || cap_res.is_err() {
+            loop_bad = true;
+            fail!(1, "STATIC_LOOP_NEGATIVE_PARAM", format!("StaticLoop {} has negative or out-of-range offset/stride/capacity", label));
+        }
+        let base_off = base_res.unwrap_or(0);
+        let stride = stride_res.unwrap_or(0);
+        let slot_cap = cap_res.unwrap_or(0);
+        let align = align_res.unwrap_or(0);
+        if align == 0
+            || (base_off % align) != 0
+            || (step_b % align) != 0
+            || (!lp.ping_pong && (stride % align) != 0)
+        {
+            loop_bad = true;
+            fail!(1, "STATIC_LOOP_UNALIGNED", format!("StaticLoop {} violates {}-byte alignment", label, align));
+        }
+        if lp.ping_pong {
+            let pp_oob = step_b
+                .checked_mul(2)
+                .and_then(|two| base_off.checked_add(two))
+                .map_or(true, |end| end > slot_cap);
+            if pp_oob {
+                loop_bad = true;
+                fail!(
+                    1,
+                    "STATIC_LOOP_PING_PONG_OOB",
+                    format!("StaticLoop {} ping-pong requires base+2*step <= slot_capacity ({})", label, slot_cap),
+                );
+            }
+        } else {
+            if stride > 0 && step_b > stride {
+                loop_bad = true;
+                fail!(
+                    1,
+                    "STATIC_LOOP_STRIDE_ALIAS",
+                    format!("StaticLoop {} step_bytes ({}) > step_stride ({}) causes iteration aliasing", label, step_b, stride),
+                );
+            }
+            if trip >= 1 {
+                let last_oob = (trip - 1)
+                    .checked_mul(stride)
+                    .and_then(|span| base_off.checked_add(span))
+                    .and_then(|off| off.checked_add(step_b))
+                    .map_or(true, |end| end > slot_cap);
+                if last_oob {
+                    loop_bad = true;
+                    fail!(
+                        1,
+                        "STATIC_LOOP_OOB",
+                        format!("StaticLoop {} exceeds slot_capacity={} across {} iterations", label, slot_cap, trip),
+                    );
+                }
+            }
+        }
+        let (b_start, b_delta) = match (bstart_res, bdelta_res) {
+            (Ok(s), Ok(d)) if s >= 1 && d >= 1 => (s, d),
+            _ => {
+                loop_bad = true;
+                fail!(
+                    3,
+                    "STATIC_LOOP_BARRIER_INVALID",
+                    format!("StaticLoop {} barrier start={} delta={} must be >= 1", label, lp.barrier_seq_start, lp.barrier_seq_delta),
+                );
+                (0, 0)
+            }
+        };
+        if b_start >= 1 && b_delta >= 1 && trip >= 1 {
+            if trip
+                .checked_mul(b_delta)
+                .and_then(|tot| b_start.checked_add(tot))
+                .is_none()
+            {
+                loop_bad = true;
+                fail!(
+                    3,
+                    "STATIC_LOOP_BARRIER_OVERFLOW",
+                    format!("StaticLoop {} barrier sequence overflows u64", label),
+                );
+            }
+        }
+        core_static_loops.push(StaticLoopSpec {
+            trip_count: if loop_bad { 0 } else { trip },
+            base_offset: base_off,
+            step_stride: stride,
+            step_bytes: step_b,
+            slot_capacity: slot_cap,
+            barrier_seq_start: b_start,
+            barrier_seq_delta: b_delta,
+            ping_pong: lp.ping_pong,
+            l1_align_bytes: align,
+        });
     }
 
     let arena_lo = *spec.l1_layout_defaults.get("scratch_base").unwrap_or(&0x03_0000) as i64;
@@ -485,28 +990,90 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
     }
 
     // =========================================================================
-    // LEVEL 2: Blackhole Silicon Hazard & Protocol Soundness
+    // LEVEL 2: Blackhole Silicon Hazard & Dual-NoC Protocol Soundness
     // =========================================================================
     let l2_v_before = violations.len();
     let mut core_nocs: Vec<NocOp> = Vec::with_capacity(sched.noc_transfers.len());
     for tx in &sched.noc_transfers {
-        let from_dram = tx.src_space == "DRAM" || tx.dst_space == "DRAM";
+        let is_dram_src = tx.src_space == "DRAM";
+        let is_dram_dst = tx.dst_space == "DRAM";
+        let is_dram = is_dram_src || is_dram_dst;
         if tx.size_bytes <= 0 {
             fail!(2, "NOC_ZERO_SIZE", format!("Transfer {} has size_bytes={}", tx.transfer_id, tx.size_bytes));
         }
-        if from_dram && (tx.size_bytes as u64) < spec.memory.dram_min_req_bytes {
-            fail!(
-                2,
-                "NOC_DRAM_SYS1419",
-                format!("Transfer {} DRAM size {} < {} B (SYS-1419)", tx.transfer_id, tx.size_bytes, spec.memory.dram_min_req_bytes),
-            );
+        if tx.noc_id < 0 || tx.noc_id > 1 {
+            fail!(2, "NOC_INVALID_ID", format!("Transfer {} has invalid noc_id={}", tx.transfer_id, tx.noc_id));
         }
-        if tx.direction == "READ" && tx.used_after && core_spec.require_global_landed && tx.guard_kind != "GLOBAL_LANDED" {
-            fail!(
-                2,
-                "BH_NOC_READ_LANDING_RACE",
-                format!("Read transfer {} uses guard {:?}; Blackhole requires GLOBAL_LANDED (Design A)", tx.transfer_id, tx.guard_kind),
-            );
+        if is_dram {
+            if tx.size_bytes < (spec.memory.dram_min_req_bytes as i64) {
+                fail!(
+                    2,
+                    "NOC_DRAM_SYS1419",
+                    format!("Transfer {} DRAM size {} < {} B (SYS-1419)", tx.transfer_id, tx.size_bytes, spec.memory.dram_min_req_bytes),
+                );
+            } else if !kernel::check_dram_bulk_chunks_safe(
+                tx.size_bytes as u64,
+                core_spec.dram_max_bulk,
+                core_spec.dram_min_req,
+                core_spec.dram_align,
+            ) {
+                fail!(
+                    2,
+                    "NOC_DRAM_BULK_UNSAFE",
+                    format!(
+                        "Transfer {} DRAM size {} violates SYS-1419 tail-safe bulk alignment ({}-byte aligned)",
+                        tx.transfer_id, tx.size_bytes, core_spec.dram_align
+                    ),
+                );
+            }
+        }
+        if tx.direction == "READ" && tx.used_after && core_spec.require_global_landed {
+            if (tx.noc_id == 0 && tx.guard_kind == "GLOBAL_LANDED_NOC1")
+                || (tx.noc_id == 1 && tx.guard_kind == "GLOBAL_LANDED_NOC0")
+            {
+                fail!(
+                    2,
+                    "BH_NOC_GUARD_WRONG_NOC",
+                    format!(
+                        "Read transfer {} on NoC {} uses mismatched guard {:?}",
+                        tx.transfer_id, tx.noc_id, tx.guard_kind
+                    ),
+                );
+            } else {
+                let guard_ok = if tx.noc_id == 0 {
+                    tx.guard_kind == "GLOBAL_LANDED" || tx.guard_kind == "GLOBAL_LANDED_NOC0"
+                } else if tx.noc_id == 1 {
+                    tx.guard_kind == "GLOBAL_LANDED" || tx.guard_kind == "GLOBAL_LANDED_NOC1"
+                } else {
+                    false
+                };
+                if !guard_ok {
+                    fail!(
+                        2,
+                        "BH_NOC_READ_LANDING_RACE",
+                        format!(
+                            "Read transfer {} on NoC {} uses guard {:?}; Blackhole requires GLOBAL_LANDED or per-NoC GLOBAL_LANDED_NOC{}",
+                            tx.transfer_id, tx.noc_id, tx.guard_kind, tx.noc_id
+                        ),
+                    );
+                }
+            }
+        }
+        if core_spec.enforce_dual_noc_dram && is_dram {
+            if tx.direction == "READ" && tx.noc_id != 0 {
+                fail!(
+                    2,
+                    "BH_DRAM_READ_WRONG_NOC",
+                    format!("DRAM READ transfer {} must use NoC 0 (got NoC {})", tx.transfer_id, tx.noc_id),
+                );
+            }
+            if tx.direction == "WRITE" && tx.noc_id != 1 {
+                fail!(
+                    2,
+                    "BH_DRAM_WRITE_WRONG_NOC",
+                    format!("DRAM WRITE transfer {} must use NoC 1 (got NoC {})", tx.transfer_id, tx.noc_id),
+                );
+            }
         }
         if tx.direction == "MCAST" && core_spec.forbid_unacked_linked_mcast && (tx.linked_mcast || !tx.acked_mcast) {
             fail!(
@@ -518,9 +1085,16 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
         if core_spec.require_bounded_waits && !tx.bounded_wait {
             fail!(2, "UNBOUNDED_NOC_WAIT", format!("Transfer {} has unbounded wait", tx.transfer_id));
         }
+        let noc_id_u8 = if (0..=255).contains(&tx.noc_id) {
+            tx.noc_id as u8
+        } else {
+            255
+        };
         core_nocs.push(NocOp {
             direction: dir_code(&tx.direction),
-            from_dram,
+            noc_id: noc_id_u8,
+            is_dram_src,
+            is_dram_dst,
             size_bytes: tx.size_bytes.max(0) as u64,
             guard_kind: guard_code(&tx.guard_kind),
             linked_mcast: tx.linked_mcast,
@@ -809,16 +1383,19 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
         passed.push("L4_TENSOR_SEMANTIC_EQUIVALENCE".to_string());
     }
 
-    // Double-check against the Kani+Verus-proved core decision kernel.
+    // Double-check against the Kani+Verus-proved v0.2 core decision kernel.
     let core_shard_refs: Vec<(u64, &[ShardSpan])> = core_shard_plans_owned
         .iter()
         .map(|(exp, vec)| (*exp, vec.as_slice()))
         .collect();
-    let core_ok = kernel::verify_core_schedule(
+    let core_ok = kernel::verify_core_schedule_v2(
         &core_spec,
+        &core_frame,
         sched.batch_size.max(0) as u64,
         sched.active_tiles.max(0) as u64,
         &core_regions,
+        &core_stage_caps,
+        &core_static_loops,
         &core_nocs,
         &core_triscs,
         &core_overlays,

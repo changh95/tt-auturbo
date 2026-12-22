@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Resident Blackhole NCRISC asynchronous GDDR6 DRAM prefetcher on NoC1.
+// Resident Blackhole NCRISC asynchronous GDDR6 DRAM prefetcher on NoC0.
 // Resident at AT_NCRISC_ADDR [0x018000, 0x01C000) with 32 B mailbox at 0x01BFE0.
-// Enforces Blackhole Design (A) noc_reads_landed() (NIU_MST_RD_RESP_RECEIVED on NoC1)
-// and SYS-1419 >=2 KiB aligned DRAM reads, verified by check_reads.py (0 unguarded sites).
+// Enforces Blackhole Design (A) noc_reads_landed() (NIU_MST_RD_RESP_RECEIVED on NoC0)
+// and SYS-1419 tail-safe >=2 KiB aligned DRAM reads, verified by check_reads.py (0 U sites).
 
 #include <stdint.h>
 
@@ -26,64 +26,68 @@ static inline uint32_t read_csr_7c0() {
     return v;
 }
 
-static inline void noc1_wr(uint32_t offset, uint32_t value) {
-    PHYS_WR32(AT_NOC1_BASE + offset, value);
+static inline void noc0_wr(uint32_t offset, uint32_t value) {
+    PHYS_WR32(NOC0_BASE + offset, value);
 }
 
-static inline uint32_t noc1_rd(uint32_t offset) {
-    return PHYS_RD32(AT_NOC1_BASE + offset);
+static inline uint32_t noc0_rd(uint32_t offset) {
+    return PHYS_RD32(NOC0_BASE + offset);
 }
 
 static inline uint32_t noc_cmd_offset(uint32_t cmd_buf, uint32_t reg) {
     return cmd_buf * NOC_CMD_BUF_OFFSET + reg;
 }
 
-static inline void noc1_wait_cmd_ready(uint32_t cmd_buf) {
+static inline void noc0_wait_cmd_ready(uint32_t cmd_buf) {
     const uint32_t ctrl = noc_cmd_offset(cmd_buf, NOC_CMD_CTRL);
-    while (noc1_rd(ctrl) || !((noc1_rd(NOC_CMD_BUF_AVAIL) >> (8u * cmd_buf)) & 0xFFu)) {
+    while (noc0_rd(ctrl) || !((noc0_rd(NOC_CMD_BUF_AVAIL) >> (8u * cmd_buf)) & 0xFFu)) {
     }
 }
 
-static inline void noc1_wait_cmd_accepted(uint32_t cmd_buf) {
+static inline void noc0_wait_cmd_accepted(uint32_t cmd_buf) {
     const uint32_t ctrl = noc_cmd_offset(cmd_buf, NOC_CMD_CTRL);
-    while (noc1_rd(ctrl)) {
+    while (noc0_rd(ctrl)) {
     }
 }
 
 static inline __attribute__((always_inline)) void noc_wait_outstanding_id(uint32_t id) {
-    noc1_wait_cmd_accepted(NOC_READ_CMD_BUF);
-    while (noc1_rd(NOC_COUNTER_BASE + (NOC_MST_REQS_OUTSTANDING_ID0 + id) * sizeof(uint32_t)) & 0xFFu) {
+    noc0_wait_cmd_accepted(NOC_READ_CMD_BUF);
+    while (noc0_rd(NOC_COUNTER_BASE + (NOC_MST_REQS_OUTSTANDING_ID0 + id) * sizeof(uint32_t)) & 0xFFu) {
     }
 }
 
 static inline __attribute__((always_inline)) void noc_read_async_id(uint32_t id, uint32_t src_coord, uint32_t src_addr,
                                                                     uint32_t dst_addr, uint32_t size,
                                                                     uint32_t &reads_issued) {
-    noc1_wait_cmd_ready(NOC_READ_CMD_BUF);
-    noc1_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_TARG_ADDR_LO), src_addr);
-    noc1_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_TARG_ADDR_MID), 0u);
-    noc1_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_TARG_ADDR_HI), src_coord);
-    noc1_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_RET_ADDR_LO), dst_addr);
-    noc1_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_PACKET_TAG), id << 10);
-    noc1_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_AT_LEN_BE), size);
-    noc1_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_CMD_CTRL), 1u);
-    noc1_wait_cmd_accepted(NOC_READ_CMD_BUF);
+    noc0_wait_cmd_ready(NOC_READ_CMD_BUF);
+    noc0_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_TARG_ADDR_LO), src_addr);
+    noc0_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_TARG_ADDR_MID), 0u);
+    noc0_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_TARG_ADDR_HI), src_coord);
+    noc0_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_RET_ADDR_LO), dst_addr);
+    noc0_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_PACKET_TAG), id << 10);
+    noc0_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_AT_LEN_BE), size);
+    noc0_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_CMD_CTRL), 1u);
+    noc0_wait_cmd_accepted(NOC_READ_CMD_BUF);
     ++reads_issued;
 }
 
-// Blackhole Design (A) global-landed NoC1 read guard: waits for NIU_MST_RD_RESP_RECEIVED.
+// Blackhole Design (A) global-landed NoC0 read guard: waits for NIU_MST_RD_RESP_RECEIVED.
 [[gnu::always_inline]] static inline void noc_reads_landed(uint32_t site, uint32_t reads_issued) {
     (void)site;
-    while (int32_t(noc1_rd(NOC_RD_RESP_RECEIVED) - reads_issued) < 0) {
+    while (int32_t(noc0_rd(NOC_RD_RESP_RECEIVED) - reads_issued) < 0) {
     }
 }
 
 [[gnu::noinline]] static void ncrisc_dram_read(uint32_t src_coord, uint32_t src_addr, uint32_t dst_addr,
-                                               uint32_t size, uint32_t &reads_issued) {
+                                               uint32_t size) {
+    // Snapshot NoC0 RD_RESP_RECEIVED baseline per call so idle-window BRISC PCIe reads stay synced.
+    uint32_t reads_issued = noc0_rd(NOC_RD_RESP_RECEIVED);
     uint32_t done = 0u;
     while (done < size) {
         const uint32_t rest = size - done;
-        const uint32_t chunk = (rest <= NOC_MAX_BULK) ? rest : NOC_MAX_BULK;
+        const uint32_t chunk = (rest <= NOC_MAX_BULK)
+                                   ? rest
+                                   : ((rest - NOC_MAX_BULK < 2048u) ? (NOC_MAX_BULK - 2048u) : NOC_MAX_BULK);
         noc_read_async_id(0u, src_coord, src_addr + done, dst_addr + done, chunk, reads_issued);
         done += chunk;
     }
@@ -95,17 +99,16 @@ static inline __attribute__((always_inline)) void noc_read_async_id(uint32_t id,
 } // namespace
 
 extern "C" [[gnu::optimize("Os")]] void ncrisc_main() {
-    // Enable NoC1 16-entry command FIFO and configure non-posted read cmd buf 0.
-    noc1_wr(0x100u, noc1_rd(0x100u) | (1u << 16));
-    const uint32_t me1 = noc1_rd(NOC_ID_LOGICAL) & 0xFFFu;
-    noc1_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_TARG_ADDR_MID), 0u);
-    noc1_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_RET_ADDR_MID), 0u);
-    noc1_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_RET_ADDR_HI), me1);
-    noc1_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_PACKET_TAG), 0u);
-    noc1_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_CTRL), AT_NOC_CTRL_RD_NONPOSTED);
-    noc1_wr(NOC_COUNTER_CLEAR, 0xFFFFu);
+    // Enable NoC0 16-entry command FIFO (NIU_CFG_0 bit 16 = 1) and configure non-posted read cmd buf 0.
+    noc0_wr(0x100u, noc0_rd(0x100u) | (1u << 16));
+    const uint32_t me0 = noc0_rd(NOC_ID_LOGICAL) & 0xFFFu;
+    noc0_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_TARG_ADDR_MID), 0u);
+    noc0_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_RET_ADDR_MID), 0u);
+    noc0_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_RET_ADDR_HI), me0);
+    noc0_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_PACKET_TAG), 0u);
+    noc0_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_CTRL), AT_NOC_CTRL_RD_NONPOSTED);
+    noc0_wr(NOC_COUNTER_CLEAR, 0xFFFFu);
     FENCE();
-    uint32_t q4_reads_issued = noc1_rd(NOC_RD_RESP_RECEIVED);
 
     volatile AuturboTriscMailbox &box = ncrisc_mailbox();
     box.args[4] = AT_NCRISC_ALIVE;
@@ -134,7 +137,7 @@ extern "C" [[gnu::optimize("Os")]] void ncrisc_main() {
             box.args[1] = read_csr_7c0() & AT_CSR_CFG0_HARDENED_MASK;
             box.args[3] = (args[0] ^ 0x50494E04u) + 5u;
         } else if (cmd == AT_NCRISC_CMD_DRAM_READ) {
-            ncrisc_dram_read(args[0], args[1], args[2], args[3], q4_reads_issued);
+            ncrisc_dram_read(args[0], args[1], args[2], args[3]);
         }
         FENCE();
         box.done = seq;

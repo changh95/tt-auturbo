@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 from ir.at_schedule import L1Region
+from optimizer.dram_mapper import DramMappingResult, compute_tile_dram_assignment
 from targets.target_spec import TargetSpec
 
 
@@ -57,6 +58,7 @@ class WeightAllocation:
     dram_bytes: int
     dram_tile_channels: Optional[List[int]] = None
     dram_tile_offsets: Optional[List[int]] = None
+    dram_tile_slots: Optional[List[int]] = None
 
 
 def build_base_persistent_regions(spec: TargetSpec) -> List[L1Region]:
@@ -192,16 +194,39 @@ def plan_weights_and_handoff(
     active_tiles: int = 1,
     max_pin_bytes_per_tile: Optional[int] = None,
     min_dram_ping_bytes: int = 16384,
+    dram_mapping: Optional[DramMappingResult] = None,
 ) -> Tuple[List[WeightAllocation], List[L1Region]]:
     """Persistent L1 placement for biases, RoPE tables, L1-pinned weights, and DRAM ping-pong buffers.
 
     Packs seamlessly above ``arena_start`` inside the unified ``[scratch_base .. trisc0_base)``
-    L1 data arena and stripes spilled layers across all DRAM channels with SYS-1419 alignment.
+    L1 data arena and stripes spilled layers across all DRAM channels using the
+    topology-preserving Hungarian tile-to-channel mapping with SYS-1419 alignment.
     """
     lay = spec.l1_layout_defaults
     align = spec.memory.l1_align_bytes
     dram_min = spec.memory.dram_min_req_bytes
     dram_align = spec.memory.dram_align_bytes
+    nt = max(1, active_tiles)
+    n_ch = spec.memory.dram_channels
+
+    if dram_mapping is None:
+        dram_mapping = compute_tile_dram_assignment(
+            active_tiles=nt,
+            grid_rows=spec.grid.usable_rows,
+            grid_cols=spec.grid.usable_cols,
+            dram_channels=n_ch,
+        )
+    elif len(dram_mapping.tile_channels) != nt or len(dram_mapping.tile_slots) != nt:
+        raise ValueError(
+            f"dram_mapping length mismatch: expected {nt} tiles, got "
+            f"channels={len(dram_mapping.tile_channels)} slots={len(dram_mapping.tile_slots)}"
+        )
+
+    max_slots_per_ch = max(
+        max(dram_mapping.channel_counts, default=0),
+        max(dram_mapping.tile_slots, default=-1) + 1,
+        1,
+    )
 
     arena_limit = lay["trisc0_base"]
     cursor = align_up(arena_start if arena_start is not None else lay["handoff_base"], align)
@@ -264,7 +289,7 @@ def plan_weights_and_handoff(
         step_reqs,
         key=lambda item: (-item[4], item[1], item[0]),
     )
-    dram_cursors = [0] * spec.memory.dram_channels
+    dram_cursor = 0
     alloc_by_idx: Dict[int, WeightAllocation] = {}
 
     for step_idx, w_bytes, _b_b, _a_b, _reuse in priority_order:
@@ -286,25 +311,24 @@ def plan_weights_and_handoff(
             alloc_by_idx[step_idx] = WeightAllocation(
                 layer_idx=step_idx, l1_pinned=True, pin_l1_addr=pin_addr, pin_l1_bytes=w_sz_l1,
                 bias_l1_addr=b_addr, bias_l1_bytes=b_sz, aux_l1_addr=a_addr, aux_l1_bytes=a_sz,
-                dram_channel=step_idx % spec.memory.dram_channels, dram_offset=0, dram_bytes=0,
+                dram_channel=dram_mapping.tile_channels[0], dram_offset=0, dram_bytes=0,
+                dram_tile_channels=list(dram_mapping.tile_channels),
+                dram_tile_slots=list(dram_mapping.tile_slots),
             )
         else:
-            # Stripe tiles across all DRAM channels using closed-form per-tile offsets
-            # so BRISC computes (ch, offset) in O(1) without storing 120-tile lookup tables.
+            # Uniform layer_dram_base across all channels with Hungarian (channel, slot) assignment
+            # preserves O(1) firmware lookup: dram_base + AT_MODEL_DRAM_SLOT[tile] * d_sz.
             d_sz = align_up(max(w_bytes + dram_min, dram_min), dram_align)
-            nt = max(1, active_tiles)
-            n_ch = spec.memory.dram_channels
-            d_base = align_up(max(dram_cursors), dram_align)
-            per_ch_tiles = (nt + n_ch - 1) // n_ch
-            t_chs = [(step_idx + t) % n_ch for t in range(nt)]
-            t_offs = [d_base + (t // n_ch) * d_sz for t in range(nt)]
-            next_cur = d_base + per_ch_tiles * d_sz
-            dram_cursors = [next_cur] * n_ch
+            d_base = align_up(dram_cursor, dram_align)
+            t_chs = list(dram_mapping.tile_channels)
+            t_slots = list(dram_mapping.tile_slots)
+            t_offs = [d_base + s * d_sz for s in t_slots]
+            dram_cursor = d_base + max_slots_per_ch * d_sz
             alloc_by_idx[step_idx] = WeightAllocation(
                 layer_idx=step_idx, l1_pinned=False, pin_l1_addr=0, pin_l1_bytes=0,
                 bias_l1_addr=b_addr, bias_l1_bytes=b_sz, aux_l1_addr=a_addr, aux_l1_bytes=a_sz,
                 dram_channel=t_chs[0], dram_offset=d_base, dram_bytes=d_sz,
-                dram_tile_channels=t_chs, dram_tile_offsets=t_offs,
+                dram_tile_channels=t_chs, dram_tile_offsets=t_offs, dram_tile_slots=t_slots,
             )
 
     ordered = [alloc_by_idx[idx] for idx, _, _, _, _ in step_reqs]

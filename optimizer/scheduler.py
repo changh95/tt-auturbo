@@ -49,6 +49,7 @@ from ir.at_schedule import (
     TileShard,
     TriscDispatch,
 )
+from optimizer.dram_mapper import compute_tile_dram_assignment
 from optimizer.l1_planner import (
     align_up,
     allocate_ssa_scratch,
@@ -873,6 +874,12 @@ def schedule_graph(
         step_dims.append((m_log, m_pad, k_log, k_pad, n_log, n_pad, l_fmt, l_fid, extra_n_logs))
 
     active_tiles = _choose_active_tiles(spec, max_parallelism, max_tiles)
+    dram_mapping = compute_tile_dram_assignment(
+        active_tiles=active_tiles,
+        grid_rows=spec.grid.usable_rows,
+        grid_cols=spec.grid.usable_cols,
+        dram_channels=spec.memory.dram_channels,
+    )
 
     # Compute exact SSA tensor lifetimes [birth_step, last_use_step] across the DAG.
     birth: Dict[str, int] = {graph.inputs[0]: 0}
@@ -1111,6 +1118,7 @@ def schedule_graph(
                 active_tiles=active_tiles,
                 max_pin_bytes_per_tile=max_pin_bytes_per_tile,
                 min_dram_ping_bytes=min_dram_ping_bytes,
+                dram_mapping=dram_mapping,
             )
         except MemoryError:
             if attempt == 2:
@@ -1168,10 +1176,20 @@ def schedule_graph(
             strip_b = spec.strip_bytes(l_fmt, k_pad) * gu_mult
             for tile_idx, s_start, s_cnt in per_step_shards[i]:
                 p_bytes = align_up(s_cnt * strip_b, spec.memory.l1_align_bytes) if (wa.l1_pinned and s_cnt > 0) else 0
-                d_bytes = (
-                    align_up(max(s_cnt * strip_b + spec.memory.dram_min_req_bytes, spec.memory.dram_min_req_bytes), spec.memory.dram_align_bytes)
-                    if (not wa.l1_pinned and s_cnt > 0)
-                    else 0
+                d_bytes = wa.dram_bytes if (not wa.l1_pinned and s_cnt > 0) else 0
+                d_ch = (
+                    wa.dram_tile_channels[tile_idx]
+                    if wa.dram_tile_channels is not None
+                    else dram_mapping.tile_channels[tile_idx]
+                )
+                d_off = (
+                    wa.dram_tile_offsets[tile_idx]
+                    if (not wa.l1_pinned and s_cnt > 0 and wa.dram_tile_offsets is not None)
+                    else (
+                        wa.dram_offset + dram_mapping.tile_slots[tile_idx] * wa.dram_bytes
+                        if (not wa.l1_pinned and s_cnt > 0)
+                        else 0
+                    )
                 )
                 tile_shards.append(
                     TileShard(
@@ -1182,16 +1200,8 @@ def schedule_graph(
                         n_count=s_cnt * spec.compute.tile_dim,
                         pin_l1_addr=wa.pin_l1_addr if (wa.l1_pinned and s_cnt > 0) else 0,
                         pin_l1_bytes=p_bytes,
-                        dram_channel=(
-                            wa.dram_tile_channels[tile_idx]
-                            if (not wa.l1_pinned and wa.dram_tile_channels is not None)
-                            else wa.dram_channel
-                        ),
-                        dram_offset=(
-                            wa.dram_tile_offsets[tile_idx]
-                            if (not wa.l1_pinned and s_cnt > 0 and wa.dram_tile_offsets is not None)
-                            else (wa.dram_offset + tile_idx * wa.dram_bytes if (not wa.l1_pinned and s_cnt > 0) else 0)
-                        ),
+                        dram_channel=d_ch,
+                        dram_offset=d_off,
                         dram_bytes=d_bytes,
                     )
                 )
@@ -1203,7 +1213,7 @@ def schedule_graph(
                         transfer_id=f"s{i}_dram_w_read",
                         step_idx=i,
                         direction="READ",
-                        noc_id=1,  # NCRISC asynchronous DRAM prefetch on NoC1
+                        noc_id=spec.noc.read_noc,
                         src_space="DRAM",
                         dst_space="L1",
                         addr=ping_a_reg.addr if ping_a_reg is not None else scratch.x_tiled_addr,
@@ -1330,7 +1340,7 @@ def schedule_graph(
                         transfer_id=f"s{i}_bcast_mcast",
                         step_idx=i,
                         direction="MCAST",
-                        noc_id=spec.noc.read_noc,
+                        noc_id=spec.noc.write_noc,
                         src_space="L1",
                         dst_space="L1",
                         addr=out_addr,
@@ -1459,6 +1469,9 @@ def schedule_graph(
         "peak_scratch_bytes": peak_scratch_used,
         "l1_used_bytes_per_tile": persistent_used + peak_scratch_used,
         "l1_capacity_bytes_per_tile": spec.memory.l1_bytes_per_tile,
+        "dram_avg_resp_hops": dram_mapping.avg_resp_hops,
+        "dram_baseline_avg_resp_hops": dram_mapping.baseline_avg_resp_hops,
+        "dram_hop_reduction_pct": dram_mapping.hop_reduction_pct,
     }
 
     return ATSchedule(
@@ -1477,4 +1490,6 @@ def schedule_graph(
         overlay_loads=[],
         barriers=barriers,
         summary=summary,
+        dram_tile_channels=list(dram_mapping.tile_channels),
+        dram_tile_slots=list(dram_mapping.tile_slots),
     )

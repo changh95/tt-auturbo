@@ -41,11 +41,11 @@ All five canonical edge-AI submodules are defined as deterministic, `batch=1` Py
 
 | Model | `tt-nn` Traced Dev (us) | `tt-auturbo` Dev (us) | Dev Speedup | `tt-nn` Traced E2E (us) | `tt-auturbo` E2E (us) | E2E Speedup | `tt-nn` PCC | `tt-auturbo` PCC | Bit Diffs |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **YOLO-X** (`YOLOX-S`) | 347.40 | 359.76 | 0.97x | 534.68 | **366.23** | **1.46x** | 0.999904 | **0.999972** | **0** |
-| **BEVFormer** (`Small`) | 1,044.02 | 1,358.00 | 0.77x | 1,296.63 | 1,367.48 | 0.95x | 0.999955 | **0.999991** | **0** |
-| **METEOR 2** | 641.77 | **565.51** | **1.13x** | 837.63 | **572.00** | **1.46x** | 0.999902 | **0.999967** | **0** |
-| **Pi-0.5** (`311.5M`) | 6,278.11 | **4,638.20** | **1.35x** | 6,435.84 | **4,642.90** | **1.39x** | 0.999792 | **0.999916** | **0** |
-| **GR00T-N1.7** (`453.1M`) | 7,196.59 | **5,810.75** | **1.24x** | 7,354.03 | **5,815.42** | **1.26x** | 0.999699 | **0.999866** | **0** |
+| **YOLO-X** (`YOLOX-S`) | 347.40 | 367.19 | 0.95x | 534.68 | **373.03** | **1.43x** | 0.999904 | **0.999972** | **0** |
+| **BEVFormer** (`Small`) | 1,044.02 | 1,389.82 | 0.75x | 1,296.63 | 1,400.22 | 0.93x | 0.999955 | **0.999991** | **0** |
+| **METEOR 2** | 641.77 | **575.89** | **1.11x** | 837.63 | **581.86** | **1.44x** | 0.999902 | **0.999967** | **0** |
+| **Pi-0.5** (`311.5M`) | 6,278.11 | **4,153.22** | **1.51x** | 6,435.84 | **4,157.37** | **1.55x** | 0.999792 | **0.999916** | **0** |
+| **GR00T-N1.7** (`453.1M`) | 7,196.59 | **5,285.35** | **1.36x** | 7,354.03 | **5,289.97** | **1.39x** | 0.999699 | **0.999866** | **0** |
 
 ---
 
@@ -53,8 +53,8 @@ All five canonical edge-AI submodules are defined as deterministic, `batch=1` Py
 
 1. **Large `>L1` VLAs (Pi-0.5, GR00T-N1.7)**:
    - Both models exceed Blackhole's `180 MiB` aggregate L1 capacity by 1.8x–2.6x.
-   - `tt-auturbo` pins early hot layers in L1 and streams the remaining layers via resident `NCRISC` (`NoC1`) striped across all 8 GDDR6 channels into ping-pong L1 double-buffers with inter-layer prefetch, overlapping DRAM loads with `BRISC` packing and `TRISC0/1/2` FPU/SFPU execution.
-   - Combined with zero-BAR0 Host DMA (`< 6 us` host overhead vs `158 us` in `tt-nn`), `tt-auturbo` delivers **1.26x–1.39x** end-to-end speedup and **higher numerical PCC** than `tt-nn` Traced across both VLAs.
+   - `tt-auturbo` pins early hot layers in L1 and streams the remaining layers via resident `NCRISC` on **NoC 0** (`DRAM READ`) with Kuhn-Munkres topology-preserving channel assignment (`62.75%` fewer directional NoC 0 response hops: `11.21 -> 4.18` hops) and per-tile nearest physical DRAM endpoints, while `BRISC` runs writes/mcasts/barriers on **NoC 1** (`NIU_CFG_0` bit 16 = 0) with zero NIU contention.
+   - Combined with zero-BAR0 Host DMA (`< 6 us` host overhead vs `158 us` in `tt-nn`), `tt-auturbo` delivers **1.39x–1.55x** end-to-end speedup (and `-485.5 us` / `-525.4 us` faster than `v0.1.0`) with **higher numerical PCC** than `tt-nn` Traced across both VLAs.
 2. **Vision & Multi-Task Driving Backbones (YOLO-X, METEOR 2)**:
    - Homogeneous FPU bias folding moves all BatchNorm-folded convolutions onto the 32-lane hardware SFPU (`SiLU` / `ReLU`) and zero-copy passthrough gathers.
    - Coalesced 2D `(k_tile, row)` `IM2COL -> x_tiled` eliminates FP32 Im2Col materialization, keeping all `21/21` layers of METEOR 2 (`12.27M` params) and `18/18` layers of YOLO-X 100% L1-pinned for **1.46x** E2E speedups.

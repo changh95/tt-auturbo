@@ -210,6 +210,8 @@ class ATSchedule:
     overlay_loads: List[OverlayLoad]
     barriers: List[SyncBarrier]
     summary: Dict[str, Any] = field(default_factory=dict)
+    dram_tile_channels: List[int] = field(default_factory=list)
+    dram_tile_slots: List[int] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize the schedule to a JSON-compatible dictionary."""
@@ -239,6 +241,8 @@ class ATSchedule:
             overlay_loads=[OverlayLoad(**o) for o in d["overlay_loads"]],
             barriers=[SyncBarrier(**b) for b in d["barriers"]],
             summary=dict(d.get("summary", {})),
+            dram_tile_channels=[int(c) for c in d.get("dram_tile_channels", [])],
+            dram_tile_slots=[int(s) for s in d.get("dram_tile_slots", [])],
         )
 
     def save(self, path: Path) -> None:

@@ -9,9 +9,9 @@ This guide covers local setup, everyday development commands, programmatic APIs,
 | Directory | Purpose | Key Entry Points |
 |---|---|---|
 | `targets/` | Hardware specifications and calibrated cycle cost models | `targets/target_spec.py`, `targets/blackhole_p150/spec.json`, `cost_model.py` |
-| `ir/` | Hardware-agnostic `ATGraph` and low-level `ATSchedule` IRs | `ir/at_graph.py`, `ir/at_schedule.py` |
-| `frontend/` | PyTorch (`torch.export`) and ONNX ingestion + FP32 algebraic folding | `frontend/export_torch.py`, `export_onnx.py`, `fold_fp32.py` |
-| `optimizer/` | Fusion, Global DP placement, unified L1/DRAM planner, auto-quantizer, auto-tuner | `optimizer/scheduler.py`, `placement_dp.py`, `l1_planner.py`, `auto_tune.py` |
+| `ir/` | Hardware-agnostic `ATGraph` / `ATGraphV2`, lazy `ParamStore`, and `ATSchedule` IRs | `ir/at_graph.py`, `ir/regions.py`, `ir/param_store.py`, `ir/at_schedule.py` |
+| `frontend/` | PyTorch/ONNX ingestion, FP32 folding, static loop LICM, and host/device partitioning | `frontend/export_torch.py`, `export_onnx.py`, `fold_fp32.py`, `loop_opt.py`, `partition_host_device.py` |
+| `optimizer/` | Fusion, Global DP placement, Hungarian DRAM mapping, L1/DRAM planner, auto-quantizer, auto-tuner | `optimizer/scheduler.py`, `dram_mapper.py`, `placement_dp.py`, `l1_planner.py`, `auto_tune.py` |
 | `verifier/` | Stage 4 formal schedule verifier (Rust `at-verify-rs` proved by Verus & Kani) | `verifier/at_verify.py`, `rust_verify.py`, `verifier/at_verify_rs/` |
 | `emitter/` | 32-lane hardware SFPU DAG compiler and Blackhole lockstep emitter | `emitter/sfpu_codegen.py`, `emitter/emit_p150.py` |
 | `runtime/` | Bare-metal 5-core RISC-V firmware (`BRISC`/`NCRISC`/`TRISC0..2`) and C++20 host runtime | `runtime/brisc_auturbo.cpp`, `ncrisc_auturbo.cpp`, `trisc_auturbo.cpp`, `auturbo_device.cpp` |
@@ -48,10 +48,10 @@ Paths to the SFPI RISC-V compiler (`riscv-tt-elf-g++`) and `ttsim-race` (`libtts
 | Task | Command |
 |---|---|
 | List registered targets | `python auturbo.py targets` |
-| Run full Python test suite (42 tests incl. 4 `ttsim-race` E2E builds) | `pytest tests/` |
-| Run fast unit + 23 mutation tests only (~0.5 s) | `pytest tests/ --ignore=tests/test_e2e_ttsim.py` |
-| Run Rust verification kernel unit tests | `cargo test --manifest-path verifier/at_verify_rs/Cargo.toml` |
-| Re-run Verus (43 Z3 proofs) + Kani (12 CBMC harnesses) | `python verifier/rust_verify.py --prove` |
+| Run full Python test suite (91 tests incl. 4 `ttsim-race` E2E builds) | `pytest tests/` |
+| Run fast unit + 40 mutation tests only (~1.5 s) | `pytest tests/ --ignore=tests/test_e2e_ttsim.py` |
+| Run Rust verification kernel unit tests (10 tests) | `cargo test --manifest-path verifier/at_verify_rs/Cargo.toml` |
+| Re-run Verus (107 Z3 proofs) + Kani (19 CBMC harnesses) | `python verifier/rust_verify.py --prove` |
 | Manually verify a saved schedule JSON (`~6 ms`) | `verifier/at_verify_rs/target/release/at-verify-rs --spec targets/blackhole_p150/spec.json --schedule build/m/m.atschedule.json --graph build/m/m.atgraph.json` |
 | Compile all 5 benchmark models (CPU only) | `python benchmarks/bench_auturbo.py --mode compile --out build/bench5` |
 | Run Gate 2 `ttsim-race` on vision/BEV benchmarks | `python benchmarks/bench_auturbo.py --models yolox bevformer meteor2 --mode sim --out build/bench5` |

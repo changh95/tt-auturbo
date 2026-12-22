@@ -532,10 +532,22 @@ Device::Device(uint32_t id, const std::string &sim_path, uint32_t active_tiles)
         pc.pcie_coord = pcie_coord;
         pc.host_out_lo = uint32_t(d.host_physical);
         pc.host_out_hi = uint32_t(d.host_physical >> 32);
-        const uint32_t half1 = (pc.row + pc.col) & 1u;
+        // Nearest physical DRAM endpoint selection on NoC 0 (directional +Y response hops mod 12),
+        // keeping dram_noc1 strictly disjoint (ep1 = 2 - cmfw).
+        static constexpr uint32_t dram_ep_phys_y[4][3] = {
+            {0u, 1u, 11u},  // ch 0, 4: y_tr 12, 13, 14
+            {2u, 10u, 3u},  // ch 1, 5: y_tr 15, 16, 17
+            {9u, 4u, 8u},   // ch 2, 6: y_tr 18, 19, 20
+            {5u, 7u, 6u},   // ch 3, 7: y_tr 21, 22, 23
+        };
+        const uint32_t tile_phys_y = coords_[t] >> 6;
         for (uint32_t ch = 0u; ch < AT_DRAM_CHANNELS; ++ch) {
             const uint32_t cmfw = (ch >= 1u && ch <= 3u) ? 0u : 2u;
-            const uint32_t ep0 = ((half1 ^ ch) & 1u) ? 1u : cmfw;
+            const uint32_t hops_1 = (tile_phys_y + 12u - dram_ep_phys_y[ch % 4u][1u]) % 12u;
+            const uint32_t hops_c = (tile_phys_y + 12u - dram_ep_phys_y[ch % 4u][cmfw]) % 12u;
+            const uint32_t ep0 = (hops_1 < hops_c)
+                                     ? 1u
+                                     : ((hops_c < hops_1) ? cmfw : (((pc.row + pc.col + ch) & 1u) ? 1u : cmfw));
             const uint32_t ep1 = 2u - cmfw;
             pc.dram_noc0[ch] = (17u + ch / 4u) | ((12u + 3u * (ch % 4u) + ep0) << 6);
             pc.dram_noc1[ch] = (17u + ch / 4u) | ((12u + 3u * (ch % 4u) + ep1) << 6);

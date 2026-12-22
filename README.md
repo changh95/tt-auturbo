@@ -12,7 +12,7 @@
 
 - **Offline Compilation**: Compiles PyTorch (`torch.export`) and ONNX models into one persistent program.
 - **Automatic Optimization**: Fuses operators, plans L1 SRAM lifetimes, selects 1D/2D sharding, and streams large weights from DRAM.
-- **Formal Verification**: Checks every schedule with `at-verify-rs`. Verus (43 proofs) and Kani (12 harnesses) verify this Rust checker.
+- **Formal Verification**: Checks every schedule with `at-verify-rs`. Verus (107 proofs) and Kani (19 harnesses) verify this Rust checker.
 - **Bit-Exact Testing**: Builds a C++ host proxy with every binary to check simulator and hardware outputs bit for bit.
 - **Target Abstraction**: Isolates chip parameters under `targets/` to support future Tenstorrent hardware.
 
@@ -26,11 +26,11 @@ These v0.1 benchmarks measure core single-stage submodules (reduced spatial inpu
 
 | Submodule Workload | Params | `tt-nn` Traced (Dev / E2E) | `tt-auturbo` (Dev / E2E) | E2E Speedup | Rate | PCC vs FP32 |
 |---|---:|---:|---:|---:|---:|---:|
-| **YOLO-X** (Stages 2–5, `16×16`) | 3.85M | 347.4 / 534.7 us | 359.8 / **366.2 us** | **1.46x** | **2,731 Hz** | 0.99997 |
-| **BEVFormer** (6L Block, `seq=128`) | 3.16M | 1,044.0 / 1,296.6 us | 1,358.0 / 1,367.5 us | 0.95x | **731 Hz** | 0.99999 |
-| **METEOR 2** (Backbone+Heads, `16×16`) | 12.27M | 641.8 / 837.6 us | **565.5** / **572.0 us** | **1.46x** | **1,748 Hz** | 0.99997 |
-| **Pi-0.5** (18L Expert, 1-step `H=16`) | 311.53M | 6,278.1 / 6,435.8 us | **4,638.2** / **4,642.9 us** | **1.39x** | **215 Hz** | 0.99992 |
-| **GR00T-N1.7** (16L DiT, 1-step `H=16`) | 453.13M | 7,196.6 / 7,354.0 us | **5,810.8** / **5,815.4 us** | **1.26x** | **172 Hz** | 0.99987 |
+| **YOLO-X** (Stages 2–5, `16×16`) | 3.85M | 347.4 / 534.7 us | 367.2 / **373.0 us** | **1.43x** | **2,681 Hz** | 0.99997 |
+| **BEVFormer** (6L Block, `seq=128`) | 3.16M | 1,044.0 / 1,296.6 us | 1,389.8 / 1,400.2 us | 0.93x | **714 Hz** | 0.99999 |
+| **METEOR 2** (Backbone+Heads, `16×16`) | 12.27M | 641.8 / 837.6 us | **575.9** / **581.9 us** | **1.44x** | **1,719 Hz** | 0.99997 |
+| **Pi-0.5** (18L Expert, 1-step `H=16`) | 311.53M | 6,278.1 / 6,435.8 us | **4,153.2** / **4,157.4 us** | **1.55x** | **241 Hz** | 0.99992 |
+| **GR00T-N1.7** (16L DiT, 1-step `H=16`) | 453.13M | 7,196.6 / 7,354.0 us | **5,285.4** / **5,290.0 us** | **1.39x** | **189 Hz** | 0.99987 |
 
 See [docs/benchmarks.md](docs/benchmarks.md) for workload scope, model definitions, and reproduction steps.
 
@@ -102,6 +102,7 @@ Read the developer guides in `docs/` for technical details and workflows:
 - [Blackhole p150 Hardware Guide](docs/hardware-blackhole-p150.md) — Static L1 map, five-core ABI, and silicon hazards.
 - [Benchmarks](docs/benchmarks.md) — Benchmark methodology, submodule scopes, and full Blackhole p150b results.
 - [Adding a Hardware Target](docs/adding-a-target.md) — Step-by-step guide to support new Tenstorrent chips.
+- [End-to-End v2.0 Roadmap](docs/roadmap-v2.md) — Four-milestone plan for full-model, low-latency end-to-end compilation.
 
 ---
 

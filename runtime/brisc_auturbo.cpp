@@ -78,6 +78,19 @@ static inline uint32_t noc_rd(uint32_t offset) {
     return PHYS_RD32(NOC0_BASE + offset);
 }
 
+static inline void noc1_wr(uint32_t offset, uint32_t value) {
+    PHYS_WR32(AT_NOC1_BASE + offset, value);
+}
+
+static inline uint32_t noc1_rd(uint32_t offset) {
+    return PHYS_RD32(AT_NOC1_BASE + offset);
+}
+
+// On Blackhole NoC 1, multicast rectangles swap (start, end) corners vs NoC 0.
+static inline uint32_t noc0_rect_to_noc1(uint32_t rc) {
+    return ((rc & 0xFFFu) << 12) | ((rc >> 12) & 0xFFFu);
+}
+
 static inline uint32_t noc_cmd_offset(uint32_t cmd_buf, uint32_t reg) {
     return cmd_buf * NOC_CMD_BUF_OFFSET + reg;
 }
@@ -134,22 +147,21 @@ static inline uint32_t wall_clock() {
         }
         FENCE_L1();
         const uint32_t wb = NOC_WRITE_CMD_BUF;
-        if (tile && noc_ok && !noc_rd(noc_cmd_offset(wb, NOC_CMD_CTRL)) &&
-            ((noc_rd(NOC_CMD_BUF_AVAIL) >> (8u * wb)) & 0xFFu)) {
-            noc_wr(noc_cmd_offset(wb, NOC_TARG_ADDR_LO), AT_FAIL_STAGE_ADDR);
-            noc_wr(noc_cmd_offset(wb, NOC_RET_ADDR_LO), AT_FAIL_SLOTS_ADDR + tile * AT_FAIL_SLOT_BYTES);
-            noc_wr(noc_cmd_offset(wb, NOC_RET_ADDR_MID), 0u);
-            noc_wr(noc_cmd_offset(wb, NOC_RET_ADDR_HI), at_cfg()->root_coord);
-            noc_wr(noc_cmd_offset(wb, NOC_PACKET_TAG), 0u);
-            noc_wr(noc_cmd_offset(wb, NOC_AT_LEN_BE), AT_FAIL_SLOT_BYTES);
-            noc_wr(noc_cmd_offset(wb, NOC_CMD_CTRL), 1u);
-            while (noc_rd(noc_cmd_offset(wb, NOC_CMD_CTRL))) {
+        if (tile && noc_ok && !noc1_rd(noc_cmd_offset(wb, NOC_CMD_CTRL))) {
+            noc1_wr(noc_cmd_offset(wb, NOC_TARG_ADDR_LO), AT_FAIL_STAGE_ADDR);
+            noc1_wr(noc_cmd_offset(wb, NOC_RET_ADDR_LO), AT_FAIL_SLOTS_ADDR + tile * AT_FAIL_SLOT_BYTES);
+            noc1_wr(noc_cmd_offset(wb, NOC_RET_ADDR_MID), 0u);
+            noc1_wr(noc_cmd_offset(wb, NOC_RET_ADDR_HI), at_cfg()->root_coord);
+            noc1_wr(noc_cmd_offset(wb, NOC_PACKET_TAG), 0u);
+            noc1_wr(noc_cmd_offset(wb, NOC_AT_LEN_BE), AT_FAIL_SLOT_BYTES);
+            noc1_wr(noc_cmd_offset(wb, NOC_CMD_CTRL), 1u);
+            while (noc1_rd(noc_cmd_offset(wb, NOC_CMD_CTRL))) {
             }
-            noc_wr(noc_cmd_offset(wb, NOC_TARG_ADDR_LO), AT_ERROR_ADDR);
-            noc_wr(noc_cmd_offset(wb, NOC_RET_ADDR_LO), AT_ERROR_ADDR);
-            noc_wr(noc_cmd_offset(wb, NOC_RET_ADDR_HI), at_cfg()->root_coord);
-            noc_wr(noc_cmd_offset(wb, NOC_AT_LEN_BE), 4u);
-            noc_wr(noc_cmd_offset(wb, NOC_CMD_CTRL), 1u);
+            noc1_wr(noc_cmd_offset(wb, NOC_TARG_ADDR_LO), AT_ERROR_ADDR);
+            noc1_wr(noc_cmd_offset(wb, NOC_RET_ADDR_LO), AT_ERROR_ADDR);
+            noc1_wr(noc_cmd_offset(wb, NOC_RET_ADDR_HI), at_cfg()->root_coord);
+            noc1_wr(noc_cmd_offset(wb, NOC_AT_LEN_BE), 4u);
+            noc1_wr(noc_cmd_offset(wb, NOC_CMD_CTRL), 1u);
         }
     }
     for (;;) {
@@ -166,28 +178,35 @@ static inline void wait_tensix(uint32_t wait_mask) {
     AT_WAIT(*done, AT_FAM_TENSIX, AT_SITE(0x02u), true);
 }
 
-static inline void noc_wait_cmd_ready(uint32_t cmd_buf) {
+[[gnu::always_inline]] static inline void noc_wait_cmd_ready(uint32_t cmd_buf) {
     const uint32_t ctrl = noc_cmd_offset(cmd_buf, NOC_CMD_CTRL);
     AT_WAIT(!noc_rd(ctrl) && ((noc_rd(NOC_CMD_BUF_AVAIL) >> (8u * cmd_buf)) & 0xFFu),
             AT_FAM_NOC_CMD, AT_SITE(0x03u), false);
 }
 
-static inline void noc_trigger(uint32_t cmd_buf) {
+[[gnu::always_inline]] static inline void noc_trigger(uint32_t cmd_buf) {
     noc_wr(noc_cmd_offset(cmd_buf, NOC_CMD_CTRL), 1u);
 }
 
-static inline void noc_wait_cmd_accepted(uint32_t cmd_buf) {
+[[gnu::always_inline]] static inline void noc_wait_cmd_accepted(uint32_t cmd_buf) {
     AT_WAIT(!noc_rd(noc_cmd_offset(cmd_buf, NOC_CMD_CTRL)), AT_FAM_NOC_CMD, AT_SITE(0x04u), false);
 }
 
-static inline void noc_wait_cmd_fifos_empty() {
-    for (uint32_t b = 0u; b < 4u; ++b) {
-        noc_wait_cmd_accepted(b);
-    }
+[[gnu::always_inline]] static inline void noc1_wait_cmd_ready(uint32_t cmd_buf) {
+    // NoC 1 runs with NIU_CFG_0 bit 16 = 0 (DRAM/NoC1 separation invariant; 1-entry command buffer).
+    AT_WAIT(!noc1_rd(noc_cmd_offset(cmd_buf, NOC_CMD_CTRL)), AT_FAM_NOC_CMD, AT_SITE(0x03u), false);
+}
+
+[[gnu::always_inline]] static inline void noc1_trigger(uint32_t cmd_buf) {
+    noc1_wr(noc_cmd_offset(cmd_buf, NOC_CMD_CTRL), 1u);
+}
+
+[[gnu::always_inline]] static inline void noc1_wait_cmd_accepted(uint32_t cmd_buf) {
+    AT_WAIT(!noc1_rd(noc_cmd_offset(cmd_buf, NOC_CMD_CTRL)), AT_FAM_NOC_CMD, AT_SITE(0x04u), false);
 }
 
 static inline __attribute__((always_inline)) void noc_wait_outstanding_id(uint32_t id) {
-    noc_wait_cmd_fifos_empty();
+    noc_wait_cmd_accepted(NOC_READ_CMD_BUF);
     AT_WAIT(!(noc_rd(NOC_COUNTER_BASE + (NOC_MST_REQS_OUTSTANDING_ID0 + id) * sizeof(uint32_t)) & 0xFFu),
             AT_FAM_NOC_ID, AT_SITE(0x05u), false);
 }
@@ -207,13 +226,14 @@ static inline __attribute__((always_inline)) void noc_read_async_id(uint32_t id,
     ++q4_reads_issued;
 }
 
-// Blackhole Design (A) global-landed NoC read guard: waits for NIU_MST_RD_RESP_RECEIVED.
+// Blackhole Design (A) global-landed NoC0 read guard: waits for NIU_MST_RD_RESP_RECEIVED.
 [[gnu::always_inline]] static inline void noc_reads_landed(uint32_t site) {
     AT_WAIT(int32_t(noc_rd(NOC_RD_RESP_RECEIVED) - q4_reads_issued) >= 0, AT_FAM_NOC_ID, 0xBAD5F500u | site, false);
 }
 
 [[gnu::noinline]] static void at_noc_read(uint32_t src_coord, uint32_t src_addr, uint32_t dst_addr, uint32_t size,
                                           uint32_t site) {
+    q4_reads_issued = noc_rd(NOC_RD_RESP_RECEIVED);
     uint32_t done = 0u;
     while (done < size) {
         const uint32_t rest = size - done;
@@ -227,6 +247,7 @@ static inline __attribute__((always_inline)) void noc_read_async_id(uint32_t id,
 
 [[gnu::noinline]] static void at_noc_read_pcie(uint32_t pcie_coord, uint64_t host_paddr, uint32_t dst_addr,
                                                uint32_t size, uint32_t site) {
+    q4_reads_issued = noc_rd(NOC_RD_RESP_RECEIVED);
     uint32_t done = 0u;
     while (done < size) {
         const uint32_t rest = size - done;
@@ -243,22 +264,26 @@ static uint32_t noc_write_async(uint32_t dst_coord, uint32_t dst_addr, uint32_t 
     uint32_t packets = 0u;
     for (uint32_t done = 0u; done < size; done += NOC_MAX_BULK) {
         const uint32_t rest = size - done;
-        noc_wait_cmd_ready(NOC_WRITE_CMD_BUF);
-        noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_TARG_ADDR_LO), src_addr + done);
-        noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_LO), dst_addr + done);
-        noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_MID), 0u);
-        noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_HI), dst_coord);
-        noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_PACKET_TAG), 0u);
-        noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_AT_LEN_BE), rest < NOC_MAX_BULK ? rest : NOC_MAX_BULK);
-        noc_trigger(NOC_WRITE_CMD_BUF);
-        noc_wait_cmd_accepted(NOC_WRITE_CMD_BUF);
+        noc1_wait_cmd_ready(NOC_WRITE_CMD_BUF);
+        noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_TARG_ADDR_LO), src_addr + done);
+        noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_LO), dst_addr + done);
+        noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_MID), 0u);
+        noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_HI), dst_coord);
+        noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_PACKET_TAG), 0u);
+        noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_AT_LEN_BE), rest < NOC_MAX_BULK ? rest : NOC_MAX_BULK);
+        noc1_trigger(NOC_WRITE_CMD_BUF);
+        noc1_wait_cmd_accepted(NOC_WRITE_CMD_BUF);
         ++packets;
     }
     return packets;
 }
 
-static inline uint32_t noc_write_acks() {
+static inline uint32_t noc0_write_acks() {
     return noc_rd(NOC_WR_ACK_RECEIVED);
+}
+
+static inline uint32_t noc_write_acks() {
+    return noc1_rd(NOC_WR_ACK_RECEIVED);
 }
 
 static void noc_write_sync(uint32_t dst_coord, uint32_t dst_addr, uint32_t src_addr, uint32_t size) {
@@ -268,7 +293,7 @@ static void noc_write_sync(uint32_t dst_coord, uint32_t dst_addr, uint32_t src_a
 }
 
 static void noc_write_pcie_sync(uint32_t pcie_coord, uint64_t host_paddr, uint32_t src_addr, uint32_t size) {
-    const uint32_t base = noc_write_acks();
+    const uint32_t base = noc0_write_acks();
     uint32_t expected = 0u;
     for (uint32_t done = 0u; done < size; done += NOC_MAX_BULK) {
         const uint32_t rest = size - done;
@@ -285,16 +310,18 @@ static void noc_write_pcie_sync(uint32_t pcie_coord, uint64_t host_paddr, uint32
         noc_wait_cmd_accepted(NOC_WRITE_CMD_BUF);
         ++expected;
     }
-    AT_WAIT(noc_write_acks() - base >= expected, AT_FAM_MCAST, AT_SITE(0x0Cu), true);
+    AT_WAIT(noc0_write_acks() - base >= expected, AT_FAM_MCAST, AT_SITE(0x0Cu), true);
 }
 
 static void mcast_write_list(uint32_t dst, uint32_t src, uint32_t bytes,
                              const volatile uint32_t (*rects)[2], uint32_t rect_count, uint32_t fallback_tiles) {
     if (!rect_count) {
+        const uint32_t base = noc_write_acks();
+        uint32_t expected = 0u;
         for (uint32_t t = 1u; t < fallback_tiles; ++t) {
-            noc_write_async(PHYS_RD32(AT_COORDS_ADDR + 4u * t), dst, src, bytes);
+            expected += noc_write_async(PHYS_RD32(AT_COORDS_ADDR + 4u * t), dst, src, bytes);
         }
-        noc_wait_outstanding_id(0u);
+        AT_WAIT(noc_write_acks() - base >= expected, AT_FAM_MCAST, AT_SITE(0x07u), true);
         return;
     }
     const uint32_t base = noc_write_acks();
@@ -304,13 +331,13 @@ static void mcast_write_list(uint32_t dst, uint32_t src, uint32_t bytes,
         const uint32_t chunk = rest < NOC_MAX_BULK ? rest : NOC_MAX_BULK;
         for (uint32_t r = 0u; r < rect_count; ++r) {
             if (!rects[r][1]) continue;
-            noc_wait_cmd_ready(NOC_MCAST_CMD_BUF);
-            noc_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_TARG_ADDR_LO), src + done);
-            noc_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_RET_ADDR_LO), dst + done);
-            noc_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_RET_ADDR_HI), rects[r][0]);
-            noc_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_AT_LEN_BE), chunk);
-            noc_trigger(NOC_MCAST_CMD_BUF);
-            noc_wait_cmd_accepted(NOC_MCAST_CMD_BUF);
+            noc1_wait_cmd_ready(NOC_MCAST_CMD_BUF);
+            noc1_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_TARG_ADDR_LO), src + done);
+            noc1_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_RET_ADDR_LO), dst + done);
+            noc1_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_RET_ADDR_HI), noc0_rect_to_noc1(rects[r][0]));
+            noc1_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_AT_LEN_BE), chunk);
+            noc1_trigger(NOC_MCAST_CMD_BUF);
+            noc1_wait_cmd_accepted(NOC_MCAST_CMD_BUF);
             expected += rects[r][1];
         }
     }
@@ -346,11 +373,11 @@ static void at_sync_active() {
         FENCE_L1();
         mcast_write_active(AT_ACTIVE_STEP_GO, AT_ACTIVE_STEP_GO, 4u);
     } else {
-        noc_wait_cmd_ready(NOC_ATOMIC_CMD_BUF);
-        noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_TARG_ADDR_LO), AT_ACTIVE_BARRIER_CNT);
-        noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_AT_LEN_BE), NOC_AT_INCR_GET | ((AT_ACTIVE_BARRIER_CNT >> 2) & 3u));
-        noc_trigger(NOC_ATOMIC_CMD_BUF);
-        noc_wait_cmd_accepted(NOC_ATOMIC_CMD_BUF);
+        noc1_wait_cmd_ready(NOC_ATOMIC_CMD_BUF);
+        noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_TARG_ADDR_LO), AT_ACTIVE_BARRIER_CNT);
+        noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_AT_LEN_BE), NOC_AT_INCR_GET | ((AT_ACTIVE_BARRIER_CNT >> 2) & 3u));
+        noc1_trigger(NOC_ATOMIC_CMD_BUF);
+        noc1_wait_cmd_accepted(NOC_ATOMIC_CMD_BUF);
         const uint32_t next = PHYS_RD32(AT_ACTIVE_STEP_SEQ) + 1u;
         PHYS_WR32(AT_ACTIVE_STEP_SEQ, next);
         AT_WAIT(([&] {
@@ -380,11 +407,11 @@ static void at_sync() {
         FENCE_L1();
         mcast_write(AT_STEP_GO_ADDR, AT_STEP_GO_ADDR, 4u);
     } else {
-        noc_wait_cmd_ready(NOC_ATOMIC_CMD_BUF);
-        noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_TARG_ADDR_LO), AT_BARRIER_COUNT_ADDR);
-        noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_AT_LEN_BE), NOC_AT_INCR_GET | ((AT_BARRIER_COUNT_ADDR >> 2) & 3u));
-        noc_trigger(NOC_ATOMIC_CMD_BUF);
-        noc_wait_cmd_accepted(NOC_ATOMIC_CMD_BUF);
+        noc1_wait_cmd_ready(NOC_ATOMIC_CMD_BUF);
+        noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_TARG_ADDR_LO), AT_BARRIER_COUNT_ADDR);
+        noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_AT_LEN_BE), NOC_AT_INCR_GET | ((AT_BARRIER_COUNT_ADDR >> 2) & 3u));
+        noc1_trigger(NOC_ATOMIC_CMD_BUF);
+        noc1_wait_cmd_accepted(NOC_ATOMIC_CMD_BUF);
         const uint32_t next = PHYS_RD32(AT_STEP_SEQ_ADDR) + 1u;
         PHYS_WR32(AT_STEP_SEQ_ADDR, next);
         AT_WAIT(([&] {
@@ -648,6 +675,7 @@ static void ncrisc_wait(uint32_t seq) {
     const uint32_t me0 = noc_rd(NOC_ID_LOGICAL) & 0xFFFu;
     const uint32_t root = at_cfg()->root_coord;
 
+    // NoC 0: NIU_CFG_0 bit 16 = 1 (16-entry command FIFO); used for NCRISC DRAM reads and idle-window PCIe DMA.
     noc_wr(0x100u, noc_rd(0x100u) | (1u << 16));
     noc_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_TARG_ADDR_MID), 0u);
     noc_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_RET_ADDR_MID), 0u);
@@ -660,24 +688,39 @@ static void ncrisc_wait(uint32_t seq) {
     noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_MID), 0u);
     noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_PACKET_TAG), 0u);
     noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_CTRL), AT_NOC_CTRL_WR_NONPOSTED);
-
-    noc_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_TARG_ADDR_MID), 0u);
-    noc_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_TARG_ADDR_HI), me0);
-    noc_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_RET_ADDR_MID), 0u);
-    noc_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_PACKET_TAG), AT_NOC_MCAST_ID << 10);
-    noc_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_CTRL), AT_NOC_CTRL_WR_MCAST);
-
-    noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_TARG_ADDR_MID), 0u);
-    noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_RET_ADDR_LO), AT_ATOMIC_RET_ADDR);
-    noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_RET_ADDR_MID), 0u);
-    noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_RET_ADDR_HI), me0);
-    noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_PACKET_TAG), 0u);
-    noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_CTRL), NOC_CTRL_AT_POSTED);
-    noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_AT_DATA), 1u);
-    noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_TARG_ADDR_LO), AT_BARRIER_COUNT_ADDR);
-    noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_TARG_ADDR_HI), root);
-    noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_AT_LEN_BE), NOC_AT_INCR_GET | ((AT_BARRIER_COUNT_ADDR >> 2) & 3u));
     noc_wr(NOC_COUNTER_CLEAR, 0xFFFFu);
+
+    // NoC 1: NIU_CFG_0 bit 16 = 0 (Blackhole DRAM/NoC1 separation invariant); owns all in-flight writes, mcasts, atomics.
+    const uint32_t me1 = noc1_rd(NOC_ID_LOGICAL) & 0xFFFu;
+    for (uint32_t b = 0u; b < 4u; ++b) {
+        noc1_wait_cmd_accepted(b);
+    }
+    noc1_wr(0x100u, noc1_rd(0x100u) & ~(1u << 16));
+    FENCE();
+
+    noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_TARG_ADDR_MID), 0u);
+    noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_TARG_ADDR_HI), me1);
+    noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_MID), 0u);
+    noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_PACKET_TAG), 0u);
+    noc1_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_CTRL), AT_NOC_CTRL_WR_NONPOSTED);
+
+    noc1_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_TARG_ADDR_MID), 0u);
+    noc1_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_TARG_ADDR_HI), me1);
+    noc1_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_RET_ADDR_MID), 0u);
+    noc1_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_PACKET_TAG), AT_NOC_MCAST_ID << 10);
+    noc1_wr(noc_cmd_offset(NOC_MCAST_CMD_BUF, NOC_CTRL), AT_NOC_CTRL_WR_MCAST);
+
+    noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_TARG_ADDR_MID), 0u);
+    noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_RET_ADDR_LO), AT_ATOMIC_RET_ADDR);
+    noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_RET_ADDR_MID), 0u);
+    noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_RET_ADDR_HI), me1);
+    noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_PACKET_TAG), 0u);
+    noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_CTRL), NOC_CTRL_AT_POSTED);
+    noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_AT_DATA), 1u);
+    noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_TARG_ADDR_LO), AT_BARRIER_COUNT_ADDR);
+    noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_TARG_ADDR_HI), root);
+    noc1_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_AT_LEN_BE), NOC_AT_INCR_GET | ((AT_BARRIER_COUNT_ADDR >> 2) & 3u));
+    noc1_wr(NOC_COUNTER_CLEAR, 0xFFFFu);
 
     FENCE();
     q4_reads_issued = noc_rd(NOC_RD_RESP_RECEIVED);
@@ -1496,8 +1539,8 @@ static inline uint32_t at_align64(uint32_t v) {
 }
 
 // 5-core asynchronous NCRISC GDDR6 DRAM prefetch + ping-pong L1 double-buffering.
-// Overlaps NCRISC NoC1 DRAM reads into ping_a/ping_b with BRISC input pack, 3-TRISC Tensix FPU,
-// and BRISC output epilogue / NoC0 gather. Enforces SYS-1419 (>=2 KiB) & Blackhole Design (A).
+// Overlaps NCRISC NoC0 DRAM reads into ping_a/ping_b with BRISC input pack, 3-TRISC Tensix FPU,
+// and BRISC output epilogue / NoC1 gather. Enforces SYS-1419 (>=2 KiB) & Blackhole Design (A).
 [[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static void run_linear_dram_pipelined(uint32_t tile, uint32_t active,
                                                                       const volatile AuturboConfig *c,
                                                                       const AtLayerDesc &lyr,
@@ -1541,7 +1584,7 @@ static inline uint32_t at_align64(uint32_t v) {
         const uint32_t raw_b = b_strips * slot_stride;
         const uint32_t read_b = at_align64((raw_b >= 2048u) ? raw_b : 2048u);
         const uint32_t d_ch = ds.dram_bytes_and_ch >> 28;
-        return ncrisc_issue4(AT_NCRISC_CMD_DRAM_READ, c->dram_noc1[d_ch],
+        return ncrisc_issue4(AT_NCRISC_CMD_DRAM_READ, c->dram_noc0[d_ch],
                              ds.dram_offset + s_off * slot_stride, dst_buf, read_b);
     };
 
@@ -1614,7 +1657,7 @@ static inline uint32_t at_align64(uint32_t v) {
                 } else {
                     ncrisc_wait(nseq);
                 }
-                // Prefetch next batch on NCRISC (NoC1) into the disjoint ping-pong buffer.
+                // Prefetch next batch on NCRISC (NoC0) into the disjoint ping-pong buffer.
                 if (b + 1u < n_batches) {
                     nseq = issue_batch(b + 1u, nxt_buf);
                 }
@@ -2397,7 +2440,7 @@ static inline uint32_t at_align64(uint32_t v) {
                         const uint32_t raw_b = b_strips * slot_stride;
                         const uint32_t read_b = at_align64((raw_b >= 2048u) ? raw_b : 2048u);
                         const uint32_t d_ch = nds.dram_bytes_and_ch >> 28;
-                        prefetched_nseq = ncrisc_issue4(AT_NCRISC_CMD_DRAM_READ, c->dram_noc1[d_ch],
+                        prefetched_nseq = ncrisc_issue4(AT_NCRISC_CMD_DRAM_READ, c->dram_noc0[d_ch],
                                                         nds.dram_offset, AT_MODEL_DRAM_PING_A, read_b);
                         prefetched_dram_layer = tgt_l;
                     }
@@ -2406,7 +2449,7 @@ static inline uint32_t at_align64(uint32_t v) {
         }
     };
 
-    // Prefetch layer 0 from GDDR6 DRAM on NoC1 immediately if layer 0 is DRAM-streamed.
+    // Prefetch layer 0 from GDDR6 DRAM on NoC0 immediately if layer 0 is DRAM-streamed.
     maybe_prefetch_dram_layer(0u);
 
     for (uint32_t l = 0u; l < AT_MODEL_NUM_LAYERS; ++l) {
@@ -3316,6 +3359,13 @@ static inline uint32_t at_align64(uint32_t v) {
 
         if (!tile && l < AT_MAX_PROFILE_LAYERS) {
             PHYS_WR32(AT_LAYER_CYCLES_ADDR + 4u * l, wall_clock() - lt0);
+        }
+    }
+
+    if constexpr (AT_MODEL_HAS_DRAM_LAYERS > 0u) {
+        if (prefetched_dram_layer != 0xFFFFFFFFu) {
+            ncrisc_wait(prefetched_nseq);
+            prefetched_dram_layer = 0xFFFFFFFFu;
         }
     }
 
