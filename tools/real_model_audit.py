@@ -45,15 +45,17 @@ from benchmarks.real_models import (
     RealStageSpec,
     resolve_real_model_spec,
 )
+from frontend.export_torch import EXPORTER_SUPPORTED_ATEN_OPS
 from frontend.partition_host_device import V1_DEVICE_OPS
-from ir.at_graph import SUPPORTED_OPS
+import ir.at_graph as at_graph_ir
 from targets.target_spec import TargetSpec, get_target
 
 DEFAULT_L1_THRESHOLD_BYTES = 512 * 1024  # 512 KiB per-tile L1 warning threshold
 BFP8_BYTES_PER_PARAM = 17.0 / 16.0  # 1.0625 B/param (272 B / 256 elements)
 BFP4_BYTES_PER_PARAM = 9.0 / 16.0   # 0.5625 B/param (144 B / 256 elements)
 
-# Exact ATen op -> AT-Graph primitive mapping aligned with ir.at_graph.SUPPORTED_OPS.
+# Exact ATen op -> AT-Graph primitive mapping aligned with ir.at_graph.SUPPORTED_OPS
+# (covering Layer 1 pattern lifting, Layer 2 static constant folding & canonical lowerings).
 _ATEN_TO_ATGRAPH: Dict[str, str] = {
     # Contractions
     "aten.linear.default": "Linear",
@@ -74,7 +76,7 @@ _ATEN_TO_ATGRAPH: Dict[str, str] = {
     "aten.scaled_dot_product_attention.default": "ScaledDotProductAttn",
     "aten._scaled_dot_product_flash_attention_for_cpu.default": "ScaledDotProductAttn",
     "tt_auturbo.rope.default": "RoPE",
-    # Activations & elementwise
+    # Activations, elementwise & canonical SFPU math primitives
     "aten.gelu.default": "GELU",
     "aten.silu.default": "SiLU",
     "aten.silu_.default": "SiLU",
@@ -85,28 +87,71 @@ _ATEN_TO_ATGRAPH: Dict[str, str] = {
     "aten.hardswish_.default": "HardSwish",
     "aten.sigmoid.default": "Sigmoid",
     "aten.sigmoid_.default": "Sigmoid",
+    "aten.tanh.default": "Tanh",
+    "aten.tanh_.default": "Tanh",
     "aten.abs.default": "Abs",
+    "aten.abs_.default": "Abs",
     "aten.neg.default": "Neg",
+    "aten.neg_.default": "Neg",
     "aten.clamp.default": "Clamp",
     "aten.clamp.Tensor": "Clamp",
     "aten.clamp_min.default": "Clamp",
     "aten.clamp_max.default": "Clamp",
+    "aten.hardtanh.default": "Clamp",
+    "aten.hardtanh_.default": "Clamp",
     "aten.add.Tensor": "Add",
     "aten.add_.Tensor": "Add",
     "aten.add.Scalar": "AddConst",
+    "aten.add_.Scalar": "AddConst",
     "aten.sub.Tensor": "Sub",
     "aten.sub_.Tensor": "Sub",
     "aten.sub.Scalar": "AddConst",
+    "aten.sub_.Scalar": "AddConst",
+    "aten.rsub.Scalar": "Neg",
+    "aten.rsub.Tensor": "Sub",
     "aten.mul.Tensor": "Mul",
     "aten.mul_.Tensor": "Mul",
     "aten.mul.Scalar": "Scale",
+    "aten.mul_.Scalar": "Scale",
+    "aten.div.Tensor": "Div",
+    "aten.div.Scalar": "Scale",
+    "aten.true_divide.Tensor": "Div",
+    "aten.true_divide.Scalar": "Scale",
+    "aten.divide.Tensor": "Div",
+    "aten.divide.Scalar": "Scale",
+    "aten.reciprocal.default": "Rcp",
+    "aten.rsqrt.default": "Rsqrt",
+    "aten.sqrt.default": "Rsqrt",
+    "aten.exp.default": "Exp",
+    "aten.log.default": "Log",
+    "aten.pow.Tensor_Scalar": "Pow",
+    "aten.pow.Tensor_Tensor": "Pow",
+    "aten.sin.default": "Sin",
+    "aten.cos.default": "Cos",
+    "aten.erf.default": "Erf",
     # Reductions & softmax
     "aten._softmax.default": "Softmax",
     "aten.softmax.int": "Softmax",
+    "aten._log_softmax.default": "Log",
+    "aten.log_softmax.int": "Log",
     "aten.sum.dim_IntList": "ReduceSum",
     "aten.sum.default": "ReduceSum",
+    "aten.mean.dim": "ReduceMean",
+    "aten.mean.default": "ReduceMean",
     "aten.amax.default": "ReduceMax",
     "aten.max.dim": "ReduceMax",
+    # Static constant creation (Layer 2 compile-time constant folding -> Broadcast/params)
+    "aten.arange.default": "Broadcast",
+    "aten.arange.start": "Broadcast",
+    "aten.arange.start_step": "Broadcast",
+    "aten.linspace.default": "Broadcast",
+    "aten.full.default": "Broadcast",
+    "aten.full_like.default": "Broadcast",
+    "aten.zeros.default": "Broadcast",
+    "aten.zeros_like.default": "Broadcast",
+    "aten.ones.default": "Broadcast",
+    "aten.ones_like.default": "Broadcast",
+    "aten.scalar_tensor.default": "Broadcast",
     # Spatial, pooling, indexing, data movement
     "aten.max_pool2d.default": "Pool2d",
     "aten.max_pool2d_with_indices.default": "Pool2d",
@@ -122,21 +167,28 @@ _ATEN_TO_ATGRAPH: Dict[str, str] = {
     "aten.embedding.default": "Embedding",
     "aten.index_select.default": "Gather",
     "aten.gather.default": "Gather",
+    "aten.index.Tensor": "Gather",
+    "aten._unsafe_index.Tensor": "Gather",
     "aten.cat.default": "Concat",
+    "aten.stack.default": "Concat",
     "aten.slice.Tensor": "Slice",
     "aten.narrow.default": "Slice",
     "aten.split.Tensor": "Slice",
     "aten.split_with_sizes.default": "Slice",
     "aten.chunk.default": "Slice",
     "aten.select.int": "Slice",
+    "aten.expand.default": "Broadcast",
+    "aten.expand_copy.default": "Broadcast",
+    "aten.broadcast_to.default": "Broadcast",
     "aten.constant_pad_nd.default": "Pad",
     "aten.pad.default": "Pad",
-    # Shape / layout views
+    # Shape / layout views & dtype casts
     "aten.view.default": "Reshape",
     "aten._unsafe_view.default": "Reshape",
     "aten.reshape.default": "Reshape",
     "aten.flatten.using_ints": "Reshape",
     "aten.unsqueeze.default": "Reshape",
+    "aten.squeeze.default": "Reshape",
     "aten.squeeze.dim": "Reshape",
     "aten.squeeze.dims": "Reshape",
     "aten.contiguous.default": "Reshape",
@@ -144,69 +196,29 @@ _ATEN_TO_ATGRAPH: Dict[str, str] = {
     "aten.detach.default": "Reshape",
     "aten.detach_.default": "Reshape",
     "aten.alias.default": "Reshape",
+    "aten.to.dtype": "Reshape",
+    "aten.to.dtype_layout": "Reshape",
+    "aten._to_copy.default": "Reshape",
+    "aten.copy.default": "Reshape",
+    "aten.lift_fresh_copy.default": "Reshape",
     "aten.transpose.int": "Transpose",
     "aten.permute.default": "Transpose",
     "aten.t.default": "Transpose",
 }
 
-# ATen ops currently lowered directly by frontend/export_torch.py::export_pytorch_model.
-_EXPORTER_LOWERED_ATEN_OPS: Set[str] = {
-    "aten.linear.default",
-    "aten.layer_norm.default",
-    "aten.rms_norm.default",
-    "tt_auturbo.rope.default",
-    "aten.scaled_dot_product_attention.default",
-    "aten.matmul.default",
-    "aten.bmm.default",
-    "aten.conv2d.default",
-    "aten.max_pool2d.default",
-    "aten.max_pool2d_with_indices.default",
-    "aten.avg_pool2d.default",
-    "aten.adaptive_avg_pool2d.default",
-    "aten.upsample_nearest2d.vec",
-    "aten.upsample_nearest2d.default",
-    "aten.upsample_bilinear2d.vec",
-    "aten.upsample_bilinear2d.default",
-    "aten.grid_sampler_2d.default",
-    "aten.grid_sampler.default",
-    "aten.embedding.default",
-    "aten.index_select.default",
-    "aten.gather.default",
-    "aten.batch_norm.default",
-    "aten._native_batch_norm_legit_no_training.default",
-    "aten.cat.default",
-    "aten.slice.Tensor",
-    "aten.narrow.default",
-    "aten.split.Tensor",
-    "aten.split_with_sizes.default",
-    "aten.chunk.default",
-    "aten.gelu.default",
-    "aten.hardswish.default",
-    "aten.silu.default",
-    "aten.leaky_relu.default",
-    "aten.relu.default",
-    "aten.sigmoid.default",
-    "aten.abs.default",
-    "aten.neg.default",
-    "aten.clamp.default",
-    "aten.clamp.Tensor",
-    "aten.clamp_min.default",
-    "aten.clamp_max.default",
-    "aten.add.Tensor",
-    "aten.add.Scalar",
-    "aten.sub.Tensor",
-    "aten.sub.Scalar",
-    "aten.mul.Tensor",
-    "aten.mul.Scalar",
-    "aten.view.default",
-    "aten._unsafe_view.default",
-    "aten.reshape.default",
-    "aten.contiguous.default",
-    "aten.clone.default",
-    "aten.detach.default",
-    "aten.detach_.default",
-    "aten.transpose.int",
-    "aten.permute.default",
+ATEN_TO_AT_OP: Dict[str, str] = _ATEN_TO_ATGRAPH
+
+# Synchronized directly with frontend/export_torch.py::EXPORTER_SUPPORTED_ATEN_OPS.
+_EXPORTER_LOWERED_ATEN_OPS: Set[str] = set(EXPORTER_SUPPORTED_ATEN_OPS)
+EXPORTER_HANDLED_ATENS: Set[str] = _EXPORTER_LOWERED_ATEN_OPS
+
+_STRUCTURAL_FX_ATENS: Set[str] = {
+    "operator.getitem",
+    "aten._assert_tensor_metadata.default",
+    "aten._assert_scalar.default",
+    "aten._assert_async.msg",
+    "aten.sym_constrain_range.default",
+    "aten.sym_constrain_range_for_size.default",
 }
 
 
@@ -369,8 +381,126 @@ def _numel(shape: Sequence[int]) -> int:
     return total
 
 
-def _classify_fx_node(node: torch.fx.Node) -> Tuple[str, Optional[str], bool, bool]:
-    """Classify an FX ``call_function`` node.
+def _unwrap_cast_fx_node(node: Any) -> Any:
+    """Walk backward through dtype-cast / clone / detach no-op FX wrappers."""
+    cur = node
+    while isinstance(cur, torch.fx.Node) and cur.op == "call_function":
+        cname = _canonical_target_name(cur.target)
+        if cname in (
+            "aten.to.dtype",
+            "aten.to.dtype_layout",
+            "aten._to_copy.default",
+            "aten.clone.default",
+            "aten.detach.default",
+            "aten.detach_.default",
+            "aten.alias.default",
+        ):
+            cur = cur.args[0]
+            continue
+        break
+    return cur
+
+
+def _detect_unfused_rmsnorm_fx_nodes(gm: torch.fx.GraphModule) -> Dict[str, str]:
+    """Model-agnostic FX pattern detector matching Layer 1 unfused RMSNorm / AdaRMSNorm lifting.
+
+    Returns a mapping from FX node name -> lifted AT-Graph op type (``RMSNorm`` or ``AdaRMSNorm``).
+    Works identically on both ``cpu`` and ``meta`` traced graphs.
+    """
+    lifted: Dict[str, str] = {}
+
+    for node in gm.graph.nodes:
+        if node.op != "call_function":
+            continue
+        if _canonical_target_name(node.target) != "aten.mul.Tensor" or len(node.args) < 2:
+            continue
+        for x_arg, r_arg in ((node.args[0], node.args[1]), (node.args[1], node.args[0])):
+            if not isinstance(x_arg, torch.fx.Node) or not isinstance(r_arg, torch.fx.Node):
+                continue
+            r_node = _unwrap_cast_fx_node(r_arg)
+            if not isinstance(r_node, torch.fx.Node) or r_node.op != "call_function":
+                continue
+            if _canonical_target_name(r_node.target) != "aten.rsqrt.default":
+                continue
+            add_node = _unwrap_cast_fx_node(r_node.args[0])
+            if not isinstance(add_node, torch.fx.Node) or add_node.op != "call_function":
+                continue
+            add_name = _canonical_target_name(add_node.target)
+            if add_name not in ("aten.add.Tensor", "aten.add.Scalar") or len(add_node.args) < 2:
+                continue
+            if isinstance(add_node.args[1], (int, float)) and float(add_node.args[1]) > 0.0:
+                mean_node = _unwrap_cast_fx_node(add_node.args[0])
+            elif isinstance(add_node.args[0], (int, float)) and float(add_node.args[0]) > 0.0:
+                mean_node = _unwrap_cast_fx_node(add_node.args[1])
+            else:
+                continue
+            if not isinstance(mean_node, torch.fx.Node) or mean_node.op != "call_function":
+                continue
+            if _canonical_target_name(mean_node.target) != "aten.mean.dim":
+                continue
+            keepdim = bool(mean_node.args[2]) if len(mean_node.args) > 2 else bool(mean_node.kwargs.get("keepdim", False))
+            if not keepdim:
+                continue
+            x_base = _unwrap_cast_fx_node(x_arg)
+            x_sh = _node_shape(x_base)
+            if x_sh is None or len(x_sh) == 0:
+                continue
+            raw_dims = mean_node.args[1] if len(mean_node.args) > 1 else None
+            if not isinstance(raw_dims, (list, tuple)) or len(raw_dims) != 1:
+                continue
+            if (int(raw_dims[0]) % len(x_sh)) != (len(x_sh) - 1):
+                continue
+            sq_node = _unwrap_cast_fx_node(mean_node.args[0])
+            if not isinstance(sq_node, torch.fx.Node) or sq_node.op != "call_function":
+                continue
+            sq_name = _canonical_target_name(sq_node.target)
+            is_sq = (
+                sq_name == "aten.pow.Tensor_Scalar"
+                and len(sq_node.args) >= 2
+                and _unwrap_cast_fx_node(sq_node.args[0]) is x_base
+                and isinstance(sq_node.args[1], (int, float))
+                and abs(float(sq_node.args[1]) - 2.0) < 1e-7
+            ) or (
+                sq_name == "aten.mul.Tensor"
+                and len(sq_node.args) >= 2
+                and _unwrap_cast_fx_node(sq_node.args[0]) is x_base
+                and _unwrap_cast_fx_node(sq_node.args[1]) is x_base
+            )
+            if not is_sq:
+                continue
+
+            # Determine whether this RMSNorm feeds AdaRMSNorm: normed * (1 + scale) + shift.
+            label = "RMSNorm"
+            if len(node.users) == 1:
+                u_mul = next(iter(node.users))
+                if u_mul.op == "call_function" and _canonical_target_name(u_mul.target) == "aten.mul.Tensor":
+                    other_u = u_mul.args[1] if u_mul.args[0] is node else u_mul.args[0]
+                    if (
+                        isinstance(other_u, torch.fx.Node)
+                        and other_u.op == "call_function"
+                        and _canonical_target_name(other_u.target) in ("aten.add.Tensor", "aten.add.Scalar")
+                        and len(other_u.args) >= 2
+                        and (
+                            (isinstance(other_u.args[0], (int, float)) and abs(float(other_u.args[0]) - 1.0) < 1e-6)
+                            or (isinstance(other_u.args[1], (int, float)) and abs(float(other_u.args[1]) - 1.0) < 1e-6)
+                        )
+                        and len(u_mul.users) == 1
+                    ):
+                        u_add = next(iter(u_mul.users))
+                        if u_add.op == "call_function" and _canonical_target_name(u_add.target) == "aten.add.Tensor":
+                            label = "AdaRMSNorm"
+            for comp in (sq_node, mean_node, add_node, r_node, node):
+                lifted[comp.name] = label
+            break
+
+    return lifted
+
+
+def _classify_fx_node(
+    node: torch.fx.Node,
+    lifted_node_ops: Optional[Dict[str, str]] = None,
+) -> Tuple[str, Optional[str], bool, bool]:
+    """Classify an FX ``call_function`` node against live ``ir.at_graph.SUPPORTED_OPS``.
 
     Returns ``(aten_name, at_graph_op, is_structural, exporter_supported)``.
     """
@@ -378,9 +508,15 @@ def _classify_fx_node(node: torch.fx.Node) -> Tuple[str, Optional[str], bool, bo
         return "operator.getitem", None, True, True
 
     aten_name = _canonical_target_name(node.target)
+    if aten_name in _STRUCTURAL_FX_ATENS:
+        return aten_name, None, True, True
 
-    # Dynamic refinement for ops whose AT-Graph primitive depends on attributes/shapes.
-    at_op: Optional[str] = _ATEN_TO_ATGRAPH.get(aten_name)
+    # Layer 1 lifted pattern override (e.g., unfused RMSNorm / AdaRMSNorm) takes precedence.
+    at_op: Optional[str] = (
+        lifted_node_ops[node.name]
+        if (lifted_node_ops is not None and node.name in lifted_node_ops)
+        else _ATEN_TO_ATGRAPH.get(aten_name)
+    )
 
     if aten_name in ("aten.conv2d.default", "aten.convolution.default"):
         groups = int(node.args[6]) if (aten_name == "aten.conv2d.default" and len(node.args) > 6) else (
@@ -402,15 +538,21 @@ def _classify_fx_node(node: torch.fx.Node) -> Tuple[str, Optional[str], bool, bo
             if q_sh[-2] != k_sh[-2]:
                 at_op = "CrossAttn"
 
-    elif aten_name in ("aten.add.Tensor", "aten.sub.Tensor"):
+    elif aten_name in ("aten.add.Tensor", "aten.sub.Tensor") and at_op not in ("RMSNorm", "AdaRMSNorm"):
         if len(node.args) >= 2 and (isinstance(node.args[0], (int, float)) or isinstance(node.args[1], (int, float))):
             at_op = "AddConst"
 
-    elif aten_name == "aten.mul.Tensor":
+    elif aten_name == "aten.mul.Tensor" and at_op not in ("RMSNorm", "AdaRMSNorm"):
         if len(node.args) >= 2 and (isinstance(node.args[0], (int, float)) or isinstance(node.args[1], (int, float))):
             at_op = "Scale"
 
-    if at_op is not None and at_op not in SUPPORTED_OPS:
+    elif aten_name in ("aten.div.Tensor", "aten.true_divide.Tensor", "aten.divide.Tensor"):
+        if len(node.args) >= 2 and isinstance(node.args[1], (int, float)):
+            at_op = "Scale"
+
+    # Dynamically query ir.at_graph.SUPPORTED_OPS so IR classification stays authoritative.
+    live_supported_ops = at_graph_ir.SUPPORTED_OPS
+    if at_op is not None and at_op not in live_supported_ops:
         at_op = None
 
     exporter_supported = aten_name in _EXPORTER_LOWERED_ATEN_OPS
@@ -542,6 +684,17 @@ def _estimate_fx_node_flops(node: torch.fx.Node, aten_name: str) -> Tuple[int, i
         "aten.gelu.default",
         "aten.silu.default",
         "aten.sigmoid.default",
+        "aten.tanh.default",
+        "aten.exp.default",
+        "aten.log.default",
+        "aten.rsqrt.default",
+        "aten.sqrt.default",
+        "aten.reciprocal.default",
+        "aten.sin.default",
+        "aten.cos.default",
+        "aten.erf.default",
+        "aten.pow.Tensor_Scalar",
+        "aten.pow.Tensor_Tensor",
     ):
         return 0, 4 * out_numel
     if aten_name in (
@@ -550,10 +703,14 @@ def _estimate_fx_node_flops(node: torch.fx.Node, aten_name: str) -> Tuple[int, i
         "aten.add.Scalar",
         "aten.sub.Tensor",
         "aten.sub.Scalar",
+        "aten.rsub.Scalar",
+        "aten.rsub.Tensor",
         "aten.mul.Tensor",
         "aten.mul.Scalar",
         "aten.div.Tensor",
         "aten.div.Scalar",
+        "aten.mean.dim",
+        "aten.mean.default",
     ):
         return 0, out_numel
     return 0, 0
@@ -753,6 +910,9 @@ def audit_module(
             peak_node = node_name
             peak_op = op_label
 
+    lifted_node_ops = _detect_unfused_rmsnorm_fx_nodes(gm)
+    live_supported_ops = at_graph_ir.SUPPORTED_OPS
+
     for fx_node in gm.graph.nodes:
         if fx_node.op == "placeholder":
             if fx_node.name not in non_activation_placeholders:
@@ -763,14 +923,14 @@ def audit_module(
         if fx_node.op != "call_function":
             continue
 
-        aten_name, at_op, is_structural, exporter_ok = _classify_fx_node(fx_node)
+        aten_name, at_op, is_structural, exporter_ok = _classify_fx_node(fx_node, lifted_node_ops)
         if is_structural:
             structural_counts[aten_name] += 1
             continue
 
         total_fx_ops += 1
         aten_counts[aten_name] += 1
-        if at_op is not None and at_op in SUPPORTED_OPS:
+        if at_op is not None and at_op in live_supported_ops:
             aten_to_atgraph_sets.setdefault(aten_name, set()).add(at_op)
             supported_instances += 1
             supported_aten[aten_name] += 1
@@ -1169,7 +1329,7 @@ def reports_to_json(
         "schema_version": "1.0",
         "target_id": target_spec.target_id,
         "target_display_name": target_spec.display_name,
-        "supported_ir_ops": sorted(SUPPORTED_OPS),
+        "supported_ir_ops": sorted(at_graph_ir.SUPPORTED_OPS),
         "models": [asdict(r) for r in reports],
     }
 

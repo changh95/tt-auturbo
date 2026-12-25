@@ -87,9 +87,9 @@
 #define AT_COL_BARRIER_CNT     (AT_CTRL_ADDR + 0x080u)
 #define AT_COL_BARRIER_TGT     (AT_CTRL_ADDR + 0x084u)
 
-// Per-layer cycle profiling slots inside AT_CTRL_ADDR + 0x100 (up to 256 steps).
+// Per-layer cycle profiling slots inside AT_CTRL_ADDR + 0x100 (up to 1024 steps; fits in [0x1D900, 0x1E900) << 0x21000).
 #define AT_LAYER_CYCLES_ADDR   (AT_CTRL_ADDR + 0x100u)
-#define AT_MAX_PROFILE_LAYERS  256u
+#define AT_MAX_PROFILE_LAYERS  1024u
 
 // Blackhole NoC & CSR constants.
 #define AT_NOC1_BASE               0xFFB30000u
@@ -172,6 +172,13 @@
 #define AT_KOP_DRAM_LOAD       14u
 #define AT_KOP_CONV2D_STREAM   15u
 #define AT_KOP_FOCUS_S2D       16u
+#define AT_KOP_SLICE           17u
+#define AT_KOP_TRANSPOSE       18u
+
+// RoPE parameterization styles for AT_KOP_ROPE.
+#define AT_ROPE_STYLE_THETA       0u
+#define AT_ROPE_STYLE_HALF_SPLIT  1u
+#define AT_ROPE_STYLE_ROTATE_HALF 2u
 
 // 3-TRISC STRIP_MM execution modes.
 #define AT_STRIP_MODE_STD      0u
@@ -189,6 +196,18 @@
 #define AT_GATED_SIGMOID       8u
 #define AT_GATED_SOFTMAX       9u
 #define AT_GATED_CONCAT_M      10u
+#define AT_GATED_DIV           11u
+#define AT_GATED_RSQRT         12u
+#define AT_GATED_RCP           13u
+#define AT_GATED_EXP           14u
+#define AT_GATED_LOG           15u
+#define AT_GATED_TANH          16u
+#define AT_GATED_SUB           17u
+#define AT_GATED_SQUARE        18u
+#define AT_GATED_SCALE         19u
+#define AT_GATED_ADD_CONST     20u
+#define AT_GATED_CLAMP         21u
+#define AT_GATED_NEG           22u
 
 struct AuturboConfig {
     uint32_t tile_idx;
@@ -237,7 +256,8 @@ struct AuturboStatus {
     uint32_t csr_7c0_sample;
     uint32_t total_cycles;
     uint32_t layers_executed;
-    uint32_t pad[8];
+    uint32_t total_cycles_hi;
+    uint32_t pad[7];
 };
 
 struct AuturboTriscMailbox {

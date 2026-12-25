@@ -439,3 +439,69 @@ def allocate_tier3_dram_activations(
         )
 
     return slots, high_water - arena_lo
+
+
+def allocate_tier3_readonly_dram(
+    const_specs: Sequence[Tuple[str, int, int, int]],
+    aux_specs: Sequence[Tuple[str, int]],
+    weight_dram_end: int,
+    spec: TargetSpec,
+) -> Tuple[Dict[str, DramActSlot], Dict[str, Tuple[int, int]], int]:
+    """Allocate read-only Tier-3 GDDR6 regions for constant tensors and replicated aux tables.
+
+    Places both regions strictly disjoint from weight DRAM ``[0, weight_dram_end)`` starting
+    at ``align_up(weight_dram_end, 4096)``:
+      1. Read-only ``const_param_slots`` striped across all GDDR6 channels via
+         ``compute_tier3_stripe_geometry`` (BF16 row-striped, SYS-1419 >= 2 KiB, 64 B aligned).
+      2. Read-only replicated ``aux_dram`` blobs (64 B aligned, padded to
+         ``align_up(max(2048, raw_bytes), 64)`` for SYS-1419 safety, replicated identically
+         across all GDDR6 channels so every tile reads from its own nearest channel).
+
+    Returns ``(const_slots_dict, aux_offsets_dict, readonly_dram_end)`` where
+    ``aux_offsets_dict`` maps each aux key to ``(dram_base, padded_bytes)``, allowing
+    mutable activations from ``allocate_tier3_dram_activations`` to begin at
+    ``align_up(readonly_dram_end, 4096)``.
+    """
+    base_end = max(0, int(weight_dram_end))
+    if not const_specs and not aux_specs:
+        return {}, {}, base_end
+
+    dram_min = max(2048, spec.memory.dram_min_req_bytes)
+    dram_align = spec.memory.dram_align_bytes
+    cursor = align_up(base_end, 4096)
+
+    const_slots: Dict[str, DramActSlot] = {}
+    for name, h_raw, w_raw, c_raw in const_specs:
+        if name in const_slots:
+            continue
+        h = max(1, int(h_raw))
+        w = max(1, int(w_raw))
+        c = max(1, int(c_raw))
+        rows_per_stripe, row_stride, num_stripes, per_ch_bytes = compute_tier3_stripe_geometry(
+            h, w, c, spec
+        )
+        cand = align_up(cursor, dram_align)
+        const_slots[name] = DramActSlot(
+            name=name,
+            base=cand,
+            row_stride=row_stride,
+            rows_per_stripe=rows_per_stripe,
+            num_rows=h,
+            num_cols=w,
+            channels=c,
+            num_stripes=num_stripes,
+            per_channel_bytes=per_ch_bytes,
+        )
+        cursor = cand + per_ch_bytes
+
+    aux_offsets: Dict[str, Tuple[int, int]] = {}
+    for name, raw_bytes in aux_specs:
+        if name in aux_offsets:
+            continue
+        cand = align_up(cursor, dram_align)
+        padded_bytes = align_up(max(dram_min, int(raw_bytes)), dram_align)
+        aux_offsets[name] = (cand, padded_bytes)
+        cursor = cand + padded_bytes
+
+    return const_slots, aux_offsets, cursor
+

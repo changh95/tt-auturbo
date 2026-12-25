@@ -30,12 +30,40 @@
 #endif
 
 // Private Tier-3 4-CPU on-tile parallel worker commands (BRISC = cpu 0, TRISC0/1/2 = cpu 1..3).
+#ifndef AT_MODEL_HAS_TIER3_ACT
+#define AT_MODEL_HAS_TIER3_ACT 1u
+#endif
+#ifndef AT_TRISC_OP_MASK
+#define AT_TRISC_OP_MASK 0xFFFFFFFFu
+#endif
+#ifndef AT_TRISC_L1_OP_MASK
+#if AT_MODEL_HAS_TIER3_ACT
+#define AT_TRISC_L1_OP_MASK 0u
+#else
+#define AT_TRISC_L1_OP_MASK 0xFFFFFFFFu
+#endif
+#endif
 #ifndef AT_TRISC_CMD_T3_PACK_XT
 #define AT_TRISC_CMD_T3_PACK_XT    8u
 #define AT_TRISC_CMD_T3_SCATTER    9u
 #define AT_TRISC_CMD_T3_POOL_MAX   10u
 #define AT_TRISC_CMD_T3_ELTWISE    11u
+#define AT_TRISC_CMD_T3_FA_WORK    12u
 #endif
+
+struct AtT3FaDesc {
+    uint32_t src_addr;
+    uint32_t dst_addr;
+    uint32_t aux_addr;
+    uint32_t mode; // 0=pack_k_head, 1=pack_v_head, 2=merge_pv, 3=split_k_acc
+    uint32_t p0;
+    uint32_t p1;
+    uint32_t p2;
+    uint32_t p3;
+    uint32_t p4;
+    uint32_t p5;
+    uint32_t p6;
+};
 
 struct AtT3PackDesc {
     uint32_t x_addr;
@@ -510,6 +538,8 @@ static void run_strip_trisc2(const AuturboStripDesc &sd) {
 
 #endif
 
+#if AT_MODEL_HAS_TIER3_ACT
+
 [[gnu::noinline, gnu::optimize("O2")]] static float t3_q4_silu(float x) {
     return q4_silu(x);
 }
@@ -842,7 +872,7 @@ static inline float t3_apply_act(float x, uint32_t act) {
     }
 }
 
-[[gnu::noinline, gnu::optimize("Os")]] static void at_t3_scatter_worker(uint32_t cpu) {
+[[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static void at_t3_scatter_worker(uint32_t cpu) {
     AtT3ScatterDesc d;
     FENCE();
     const auto *src_d = (const volatile uint32_t *)AT_MM_DESC_ADDR;
@@ -960,7 +990,7 @@ static inline float t3_apply_act(float x, uint32_t act) {
     }
 }
 
-[[gnu::noinline, gnu::optimize("O2")]] static void at_t3_pool_max_worker(uint32_t cpu) {
+[[gnu::noinline, gnu::optimize("O2"), maybe_unused]] static void at_t3_pool_max_worker(uint32_t cpu) {
     AtT3PoolMaxDesc d;
     FENCE();
     const auto *src_d = (const volatile uint32_t *)AT_MM_DESC_ADDR;
@@ -1053,7 +1083,7 @@ static inline float t3_apply_act(float x, uint32_t act) {
     }
 }
 
-[[gnu::noinline, gnu::optimize("O2")]] static void t3_softmax_sram(
+[[gnu::noinline, gnu::optimize("O2"), maybe_unused]] static void t3_softmax_sram(
     uint32_t a_addr, uint32_t out_addr, uint32_t c_out, uint32_t p0, uint32_t p1) {
     if (p1 <= p0 || c_out == 0u || c_out > 256u) return;
     float row_sram[256];
@@ -1113,7 +1143,7 @@ static inline float t3_apply_act(float x, uint32_t act) {
     }
 }
 
-[[gnu::noinline, gnu::optimize("Os")]] static void at_t3_eltwise_worker(uint32_t cpu) {
+[[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static void at_t3_eltwise_worker(uint32_t cpu) {
     AtT3EltDesc d;
     FENCE();
     const auto *src_d = (const volatile uint32_t *)AT_MM_DESC_ADDR;
@@ -1176,7 +1206,7 @@ static inline float t3_apply_act(float x, uint32_t act) {
     }
 
     const uint32_t mode = (d.flags >> 8) & 0xFFu;
-    const bool is_binary = (mode >= 1u && mode <= 4u);
+    const bool is_binary = (mode >= 1u && mode <= 4u) || (mode == AT_GATED_SUB);
     const uint32_t n_pairs = d.count >> 1;
     const uint32_t j0 = (cpu * n_pairs) / 4u;
     const uint32_t j1 = ((cpu + 1u) * n_pairs) / 4u;
@@ -1197,11 +1227,34 @@ static inline float t3_apply_act(float x, uint32_t act) {
             const float y1 = q4_add(at_bf16_to_f32(uint16_t(wa >> 16)), at_bf16_to_f32(uint16_t(wb >> 16)));
             o32[j] = uint32_t(at_bh_pack_bf16(y0)) | (uint32_t(at_bh_pack_bf16(y1)) << 16);
         }
+    } else if (mode == AT_GATED_SUB) {
+        for (uint32_t j = j0; j < j1; ++j) {
+            const uint32_t wa = a32[j], wb = b32[j];
+            const float y0 = q4_sub(at_bf16_to_f32(uint16_t(wa)), at_bf16_to_f32(uint16_t(wb)));
+            const float y1 = q4_sub(at_bf16_to_f32(uint16_t(wa >> 16)), at_bf16_to_f32(uint16_t(wb >> 16)));
+            o32[j] = uint32_t(at_bh_pack_bf16(y0)) | (uint32_t(at_bh_pack_bf16(y1)) << 16);
+        }
     } else if (mode == AT_GATED_MUL) {
         for (uint32_t j = j0; j < j1; ++j) {
             const uint32_t wa = a32[j], wb = b32[j];
             const float y0 = q4_mul(at_bf16_to_f32(uint16_t(wa)), at_bf16_to_f32(uint16_t(wb)));
             const float y1 = q4_mul(at_bf16_to_f32(uint16_t(wa >> 16)), at_bf16_to_f32(uint16_t(wb >> 16)));
+            o32[j] = uint32_t(at_bh_pack_bf16(y0)) | (uint32_t(at_bh_pack_bf16(y1)) << 16);
+        }
+    } else if (mode == AT_GATED_SCALE) {
+        const float sc = q4_float(d.c0);
+        for (uint32_t j = j0; j < j1; ++j) {
+            const uint32_t wa = a32[j];
+            const float y0 = q4_mul(at_bf16_to_f32(uint16_t(wa)), sc);
+            const float y1 = q4_mul(at_bf16_to_f32(uint16_t(wa >> 16)), sc);
+            o32[j] = uint32_t(at_bh_pack_bf16(y0)) | (uint32_t(at_bh_pack_bf16(y1)) << 16);
+        }
+    } else if (mode == AT_GATED_ADD_CONST) {
+        const float sc = q4_float(d.c0);
+        for (uint32_t j = j0; j < j1; ++j) {
+            const uint32_t wa = a32[j];
+            const float y0 = q4_add(at_bf16_to_f32(uint16_t(wa)), sc);
+            const float y1 = q4_add(at_bf16_to_f32(uint16_t(wa >> 16)), sc);
             o32[j] = uint32_t(at_bh_pack_bf16(y0)) | (uint32_t(at_bh_pack_bf16(y1)) << 16);
         }
     } else if (mode == AT_GATED_SILU) {
@@ -1229,6 +1282,197 @@ static inline float t3_apply_act(float x, uint32_t act) {
         ((uint16_t *)d.out_addr)[idx] = at_bh_pack_bf16(t3_eval_gated(va, vb, mode));
     }
 }
+
+[[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static void at_t3_fa_work_worker(uint32_t cpu) {
+    AtT3FaDesc d;
+    FENCE();
+    const auto *src_d = (const volatile uint32_t *)AT_MM_DESC_ADDR;
+    auto *dst_d = (uint32_t *)&d;
+    for (uint32_t i = 0u; i < sizeof(AtT3FaDesc) / 4u; ++i) {
+        dst_d[i] = src_d[i];
+    }
+    if (d.mode == 0u) {
+        // 4-CPU K-head pack (paired 32-bit stores): cpu owns strip ks = cpu (k_strips <= 4).
+        const uint32_t k_valid = d.p0, k_strips = d.p1, kv_row_elems = d.p2;
+        const uint32_t head_off = d.p3, dh = d.p4, dh_kt = d.p5;
+        if (cpu >= k_strips) return;
+        const uint32_t ks = cpu;
+        auto *kw32 = (uint32_t *)(d.dst_addr + ks * dh_kt * 512u);
+        const uint32_t kz = dh_kt * 128u;
+        for (uint32_t w = 0u; w < kz; ++w) kw32[w] = 0u;
+        const uint32_t n0 = ks * 16u;
+        const uint32_t n1 = (n0 + 16u < k_valid) ? (n0 + 16u) : k_valid;
+        uint32_t n = n0;
+        const bool align32 = ((dh & 1u) == 0u) && (((d.src_addr + head_off * 2u) & 3u) == 0u) && ((kv_row_elems & 1u) == 0u);
+        for (; n + 1u < n1; n += 2u) {
+            const uint32_t pair = (n - n0) >> 1;
+            const auto *r0 = (const uint16_t *)(d.src_addr + (n * kv_row_elems + head_off) * 2u);
+            const auto *r1 = (const uint16_t *)(d.src_addr + ((n + 1u) * kv_row_elems + head_off) * 2u);
+            if (align32) {
+                const auto *r0_32 = reinterpret_cast<const uint32_t *>(r0);
+                const auto *r1_32 = reinterpret_cast<const uint32_t *>(r1);
+                for (uint32_t dd = 0u; dd < dh; dd += 2u) {
+                    const uint32_t w0 = r0_32[dd >> 1];
+                    const uint32_t w1 = r1_32[dd >> 1];
+                    const uint32_t base_w = ((dd >> 4) << 7) + ((dd & 15u) << 3) + pair;
+                    kw32[base_w] = (w0 & 0xFFFFu) | ((w1 & 0xFFFFu) << 16);
+                    kw32[base_w + 8u] = (w0 >> 16) | (w1 & 0xFFFF0000u);
+                }
+            } else {
+                for (uint32_t dd = 0u; dd < dh; ++dd) {
+                    kw32[((dd >> 4) << 7) + ((dd & 15u) << 3) + pair] = uint32_t(r0[dd]) | (uint32_t(r1[dd]) << 16);
+                }
+            }
+        }
+        if (n < n1) {
+            auto *kw16 = (uint16_t *)(d.dst_addr + ks * dh_kt * 512u);
+            const uint32_t n_loc = n - n0;
+            const auto *r0 = (const uint16_t *)(d.src_addr + (n * kv_row_elems + head_off) * 2u);
+            for (uint32_t dd = 0u; dd < dh; ++dd) {
+                kw16[((dd >> 4) << 8) + ((dd & 15u) << 4) + n_loc] = r0[dd];
+            }
+        }
+        return;
+    }
+    if (d.mode == 1u) {
+        // 4-CPU V-head pack: cpu owns kt_v = cpu (0..3).
+        const uint32_t k_valid = d.p0, d_strips = d.p1, kv_row_elems = d.p2;
+        const uint32_t head_off = d.p3, dh = d.p4;
+        const uint32_t kt_v = cpu;
+        auto *vw32 = (uint32_t *)d.dst_addr;
+        auto *vw16 = (uint16_t *)d.dst_addr;
+        for (uint32_t ds = 0u; ds < d_strips; ++ds) {
+            uint32_t *z = vw32 + ((ds * 4u + kt_v) << 7);
+            for (uint32_t w = 0u; w < 128u; ++w) z[w] = 0u;
+        }
+        const uint32_t k0 = kt_v * 16u;
+        if (k0 >= k_valid) return;
+        const uint32_t k1 = (k0 + 16u < k_valid) ? (k0 + 16u) : k_valid;
+        const uint32_t d_full_t = dh >> 4;
+        for (uint32_t k = k0; k < k1; ++k) {
+            const uint32_t k_loc = k - k0;
+            const auto *vr16 = (const uint16_t *)(d.src_addr + (k * kv_row_elems + head_off) * 2u);
+            const auto *vr32 = reinterpret_cast<const uint32_t *>(vr16);
+            for (uint32_t dt = 0u; dt < d_full_t; ++dt) {
+                const uint32_t *sf = vr32 + dt * 8u;
+                uint32_t *df = vw32 + (((dt * 4u + kt_v) << 7) + (k_loc << 3));
+                for (uint32_t w = 0u; w < 8u; ++w) df[w] = sf[w];
+            }
+            for (uint32_t dd = d_full_t << 4; dd < dh; ++dd) {
+                vw16[(((dd >> 4) * 4u + kt_v) << 8) + (k_loc << 4) + (dd & 15u)] = vr16[dd];
+            }
+        }
+        return;
+    }
+    if (d.mode == 2u) {
+        // 4-CPU online FlashAttention PV merge: cpu handles rows [r0, r1).
+        const uint32_t bq = d.p0, bq_step = d.p1, nt = d.p2, d_pad = d.p3;
+        const uint32_t dh = d.p4, ds0 = d.p5, ds_cnt = d.p6;
+        const uint32_t r0 = (cpu * bq) >> 2;
+        const uint32_t r1 = ((cpu + 1u) * bq) >> 2;
+        const auto *pv_f32 = (const float *)d.src_addr;
+        auto *oa = (float *)d.dst_addr;
+        const auto *ml = (const float *)d.aux_addr;
+        for (uint32_t r = r0; r < r1; ++r) {
+            const float ar = ml[2u * bq_step + r];
+            const float br = ml[3u * bq_step + r];
+            for (uint32_t ds = 0u; ds < ds_cnt; ++ds) {
+                const uint32_t d_base = (ds0 + ds) * 16u;
+                const uint32_t dv = (d_base + 16u <= dh) ? 16u : (dh - d_base);
+                const float *pvr = pv_f32 + (ds * nt + r) * 16u;
+                float *oar = oa + r * d_pad + d_base;
+                for (uint32_t i = 0u; i < dv; ++i) {
+                    oar[i] = q4_fma(oar[i], ar, q4_mul(pvr[i], br));
+                }
+            }
+        }
+        return;
+    }
+    if (d.mode == 3u) {
+        // 4-CPU split-K FP32 partial accumulation.
+        const uint32_t n_f = d.p0;
+        const uint32_t is_first = d.p1;
+        const uint32_t i0 = (cpu * n_f) >> 2;
+        const uint32_t i1 = ((cpu + 1u) * n_f) >> 2;
+        const auto *pf = (const float *)d.src_addr;
+        auto *acc = (float *)d.dst_addr;
+        if (is_first) {
+            for (uint32_t i = i0; i < i1; ++i) acc[i] = pf[i];
+        } else {
+            for (uint32_t i = i0; i < i1; ++i) acc[i] = q4_add(acc[i], pf[i]);
+        }
+        return;
+    }
+#if (AT_TRISC_OP_MASK & (1u << AT_KOP_GRID_SAMPLE)) != 0u
+    if (d.mode == 4u) {
+        // 4-CPU NCHW GridSample over pre-loaded 2-stripe input plane + grid stripe.
+        const auto *p0 = (const uint16_t *)d.src_addr;
+        const auto *p1 = (const uint16_t *)d.p0;
+        const uint32_t rel0 = d.p1, in_rps = d.p2, h_in = d.p3, w_in = d.p4, g_run = d.p5;
+        const uint32_t w_out_n = d.p6 & 0xFFFFu;
+        const bool border_pad = ((d.p6 >> 16) & 1u) != 0u;
+        const bool align_corners = ((d.p6 >> 17) & 1u) != 0u;
+        const uint32_t r0 = (cpu * g_run) >> 2;
+        const uint32_t r1 = ((cpu + 1u) * g_run) >> 2;
+        const float max_x = float(w_in - 1u), max_y = float(h_in - 1u);
+        const float fw = float(w_in), fh = float(h_in);
+        for (uint32_t r = r0; r < r1; ++r) {
+            const auto *g32 = ((const uint32_t *)d.aux_addr) + r * w_out_n;
+            auto *o16 = ((uint16_t *)d.dst_addr) + r * w_out_n;
+            for (uint32_t wo = 0u; wo < w_out_n; ++wo) {
+                const uint32_t gp32 = g32[wo];
+                const float gx = at_bf16_to_f32(uint16_t(gp32));
+                const float gy = at_bf16_to_f32(uint16_t(gp32 >> 16));
+                float ix = align_corners ? q4_mul(q4_mul(q4_add(gx, 1.0f), 0.5f), max_x)
+                                         : q4_sub(q4_mul(q4_mul(q4_add(gx, 1.0f), fw), 0.5f), 0.5f);
+                float iy = align_corners ? q4_mul(q4_mul(q4_add(gy, 1.0f), 0.5f), max_y)
+                                         : q4_sub(q4_mul(q4_mul(q4_add(gy, 1.0f), fh), 0.5f), 0.5f);
+                if (border_pad) {
+                    if (ix < 0.0f) ix = 0.0f;
+                    if (ix > max_x) ix = max_x;
+                    if (iy < 0.0f) iy = 0.0f;
+                    if (iy > max_y) iy = max_y;
+                }
+                int32_t x0 = at_f32_floor_to_i32(ix), y0 = at_f32_floor_to_i32(iy);
+                int32_t x1 = x0 + 1, y1 = y0 + 1;
+                const float wx = q4_sub(ix, float(x0)), wy = q4_sub(iy, float(y0));
+                const float ox_w = q4_sub(1.0f, wx), oy_w = q4_sub(1.0f, wy);
+                const float w00 = q4_mul(oy_w, ox_w), w01 = q4_mul(oy_w, wx);
+                const float w10 = q4_mul(wy, ox_w), w11 = q4_mul(wy, wx);
+                if (border_pad) {
+                    if (x0 < 0) x0 = 0;
+                    if (x0 >= int32_t(w_in)) x0 = int32_t(w_in) - 1;
+                    if (x1 < 0) x1 = 0;
+                    if (x1 >= int32_t(w_in)) x1 = int32_t(w_in) - 1;
+                    if (y0 < 0) y0 = 0;
+                    if (y0 >= int32_t(h_in)) y0 = int32_t(h_in) - 1;
+                    if (y1 < 0) y1 = 0;
+                    if (y1 >= int32_t(h_in)) y1 = int32_t(h_in) - 1;
+                }
+                const bool y0_ok = (y0 >= 0 && y0 < int32_t(h_in));
+                const bool y1_ok = (y1 >= 0 && y1 < int32_t(h_in));
+                const bool x0_ok = (x0 >= 0 && x0 < int32_t(w_in));
+                const bool x1_ok = (x1 >= 0 && x1 < int32_t(w_in));
+                float acc = 0.0f;
+                if (y0_ok && (x0_ok || x1_ok)) {
+                    const uint32_t ry0 = rel0 + uint32_t(y0);
+                    const uint16_t *r0p = (ry0 < in_rps) ? (p0 + ry0 * w_in) : (p1 + (ry0 - in_rps) * w_in);
+                    if (x0_ok) acc = q4_fma(w00, at_bf16_to_f32(r0p[x0]), acc);
+                    if (x1_ok) acc = q4_fma(w01, at_bf16_to_f32(r0p[x1]), acc);
+                }
+                if (y1_ok && (x0_ok || x1_ok)) {
+                    const uint32_t ry1 = rel0 + uint32_t(y1);
+                    const uint16_t *r1p = (ry1 < in_rps) ? (p0 + ry1 * w_in) : (p1 + (ry1 - in_rps) * w_in);
+                    if (x0_ok) acc = q4_fma(w10, at_bf16_to_f32(r1p[x0]), acc);
+                    if (x1_ok) acc = q4_fma(w11, at_bf16_to_f32(r1p[x1]), acc);
+                }
+                o16[wo] = at_bh_pack_bf16(acc);
+            }
+        }
+    }
+#endif
+}
+#endif // AT_MODEL_HAS_TIER3_ACT
 
 } // namespace
 
@@ -1277,6 +1521,7 @@ extern "C" [[gnu::optimize("Os")]] void trisc_main() {
 #else
             run_strip_trisc2(sd);
 #endif
+#if (AT_TRISC_L1_OP_MASK & ((1u << AT_KOP_LINEAR_FUSED) | (1u << AT_KOP_NORM))) != 0u
         } else if (cmd == AT_TRISC_CMD_PACK_X) {
             // 4-CPU on-tile parallel [optional Pre-Norm] + FP32 -> x_tiled BF16 pack
             // (args: in_addr, x_tiled_addr, k_log|k_pad<<16, m_log|nt<<16; pre_norm & eps in AT_MM_DESC_ADDR[0..1])
@@ -1296,6 +1541,7 @@ extern "C" [[gnu::optimize("Os")]] void trisc_main() {
                                           k_log, k_pad, nt, r0, r1);
                 FENCE_L1();
             }
+#endif
         } else if (cmd == AT_TRISC_CMD_PACK_ROW) {
             // Parallel 1-row [Pre-Norm] + BF16 pack into contiguous staging buffer.
             const float *row_in = (const float *)args[0];
@@ -1303,12 +1549,16 @@ extern "C" [[gnu::optimize("Os")]] void trisc_main() {
             const uint32_t k_log = args[2] & 0xFFFFu;
             const uint32_t k_pad = args[2] >> 16;
             const uint32_t pre_norm = args[3];
+            (void)pre_norm;
+#if AT_TRISC_L1_OP_MASK != 0u
             const float norm_eps = q4_float(PHYS_RD32(AT_MM_DESC_ADDR + 0u));
             if (pre_norm == AT_NORM_LAYERNORM) {
                 at_layernorm_pack_bf16(row_in, row_buf, k_log, norm_eps);
             } else if (pre_norm == AT_NORM_RMSNORM) {
                 at_rmsnorm_pack_bf16(row_in, row_buf, k_log, norm_eps);
-            } else if ((k_log & 1u) == 0u && ((uintptr_t(row_buf) & 3u) == 0u)) {
+            } else
+#endif
+            if ((k_log & 1u) == 0u && ((uintptr_t(row_buf) & 3u) == 0u)) {
                 auto *dst32 = reinterpret_cast<uint32_t *>(row_buf);
                 for (uint32_t k = 0u; k < k_log; k += 2u) {
                     dst32[k >> 1] = uint32_t(at_pack_bf16(row_in[k])) | (uint32_t(at_pack_bf16(row_in[k + 1u])) << 16);
@@ -1318,18 +1568,31 @@ extern "C" [[gnu::optimize("Os")]] void trisc_main() {
             }
             for (uint32_t k = k_log; k < k_pad; ++k) row_buf[k] = 0u;
             FENCE_L1();
+#if AT_MODEL_HAS_TIER3_ACT
         } else if (cmd == AT_TRISC_CMD_T3_PACK_XT) {
             at_t3_pack_xt_worker(TT_TRISC_INDEX + 1u);
             FENCE_L1();
+#if (AT_TRISC_OP_MASK & (1u << AT_KOP_CONV2D_STREAM)) != 0u
         } else if (cmd == AT_TRISC_CMD_T3_SCATTER) {
             at_t3_scatter_worker(TT_TRISC_INDEX + 1u);
             FENCE_L1();
+#endif
+#if (AT_TRISC_OP_MASK & (1u << AT_KOP_POOL2D)) != 0u
         } else if (cmd == AT_TRISC_CMD_T3_POOL_MAX) {
             at_t3_pool_max_worker(TT_TRISC_INDEX + 1u);
             FENCE_L1();
+#endif
+#if (AT_TRISC_OP_MASK & ((1u << AT_KOP_GATED_ACT) | (1u << AT_KOP_CONCAT_C))) != 0u
         } else if (cmd == AT_TRISC_CMD_T3_ELTWISE) {
             at_t3_eltwise_worker(TT_TRISC_INDEX + 1u);
             FENCE_L1();
+#endif
+#if (AT_TRISC_OP_MASK & ((1u << AT_KOP_FLASH_ATTN) | (1u << AT_KOP_LINEAR_FUSED) | (1u << AT_KOP_GRID_SAMPLE))) != 0u
+        } else if (cmd == AT_TRISC_CMD_T3_FA_WORK) {
+            at_t3_fa_work_worker(TT_TRISC_INDEX + 1u);
+            FENCE_L1();
+#endif
+#endif
         }
         FENCE();
         box.done = seq;

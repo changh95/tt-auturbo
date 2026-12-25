@@ -4,8 +4,11 @@
 
 | File | Purpose |
 |---|---|
-| `benchmarks/models.py` | Deterministic batch-1 PyTorch definitions for all 5 canonical models (`seed = 2026`) |
-| `benchmarks/bench_auturbo.py` | Compiles, verifies, and benchmarks models under `tt-auturbo` (`--mode compile\|sim\|device`) |
+| `benchmarks/real_models.py` | Full-resolution production definitions for all 5 real models (`12` stages, `REAL5_ORDER`, `seed = 0`) |
+| `benchmarks/bench_real5.py` | Reproducible full-scale head-to-head on-chip E2E benchmark (`--stack ttnn` vs `--stack auturbo`, `--merge`) |
+| `benchmarks/results/real5_*.json` | Verified physical Blackhole p150b silicon benchmark artifacts (`12/12` stages, `10` iters, `bit_diffs = 0`) |
+| `benchmarks/models.py` | Deterministic batch-1 PyTorch definitions for the 5 L1-resident canonical submodules (`seed = 2026`) |
+| `benchmarks/bench_auturbo.py` | Compiles, verifies, and benchmarks L1-resident models under `tt-auturbo` (`--mode compile\|sim\|device`) |
 | `benchmarks/bench_ttnn.py` | Runs the head-to-head `tt-nn` Traced baseline (`BFP8`, `HiFi2`, ETH `12×10`) on identical weights |
 
 ## Methodology
@@ -39,14 +42,40 @@ All five canonical edge-AI submodules are defined as deterministic, `batch=1` Py
 
 ## Measured Blackhole p150b Silicon Results
 
-### 0. Full-Resolution Real Production Models (`benchmarks/bench_real_models.py`, Tier-3 GDDR6 Row-Striped Streaming)
+### 0. Full-Scale Production Models (`benchmarks/bench_real5.py`, All 5 Models / All 12 Stages, `BFP8/HiFi2`)
 
-Compiled completely model-agnostically from unmodified full-resolution PyTorch models (`benchmarks/real_models.py`) via `torch.export -> AT-Graph -> Tier-3 CONV2D_STREAM + bias_in_k HW SFPU/PACR BF16 + 4-CPU wi-outer reuse -> at-verify-rs (Verus 345 / Kani 39) -> bare-metal 5-core firmware` with AVX2 `MOVNTDQA` BAR4 bulk I/O (`bit_diffs = 0` on silicon):
+All five real production models (`12` stages, `100.0%` IR & Exporter coverage across `12,587 / 12,587` FX nodes) are compiled completely model-agnostically from unmodified full-resolution PyTorch models in `benchmarks/real_models.py` via `torch.export -> AT-Graph -> Universal Tier-3 GDDR6 Streaming Engine -> at-verify-rs (Verus 345 / Kani 39) -> bare-metal 5-core firmware`. Both `tt-nn` Traced (`traced=True`, `BFP8/HiFi2`, ETH `12×10`) and `tt-auturbo` (`BFP8/HiFi2`, `10` iterations, identical weights and inputs) were measured end-to-end on the same physical **Tenstorrent Blackhole p150b** (`benchmarks/results/real5_ttnn_bfp8.json` and `benchmarks/results/real5_auturbo_bfp8.json`). Every `tt-auturbo` stage passed `at-verify-rs` (`violations = 0`), Gate 0 (`0` hazards, `0` unguarded reads, `0` banned FP), and Gate 2/3 (`bit_diffs = 0` vs the lockstep C++20 proxy).
 
-| Real Model (Exact Input / Compute) | Params | `tt-nn` Traced `BFP8/HiFi2` (Dev / E2E med) | `tt-auturbo` `BFP8/HiFi2` (Dev / E2E med) | `tt-auturbo` `BFP4/LoFi` (Dev) | Speedup vs `tt-nn` (Dev / E2E) | `tt-nn` PCC | `tt-auturbo` PCC (`BFP8`/`BFP4`) | Bit Diffs |
+#### End-to-End Full-Model Summary (`BFP8/HiFi2`, Physical Blackhole p150b)
+
+| Full-Scale Real Model | Active Params | Stages | `tt-nn` Traced (Dev / **E2E med**) | `tt-auturbo` (Dev / **E2E med**) | **E2E Speedup** | `tt-auturbo` Rate | Min Stage PCC (`tt-auturbo` / `tt-nn`) | Bit Diffs |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Real YOLOX-S** (`[1,3,640,640]`, `26.69 GF`, `118` layers, `[1,8400,85]`) | 8.97M | 10.454 / 26.586 ms | **6.065 / 16.141 ms** (`62.0 Hz`) | **5.722 ms** | **1.72–1.83x Dev / 1.65x E2E** | 0.999965 | **0.999966** / 0.999939 | **0** |
-| **Real METEOR 2 Cam** (`[1,3,648,1152]`, `131.68 GF`, `47` layers, `[1,181,162,288]`) | 12.22M | 10.250 / 115.813 ms | 18.127 / **42.748 ms** (`23.4 Hz`) | 17.092 ms | 0.60x Dev / **2.71x E2E** | 0.999982 | **0.999970** / 0.995232 | **0** |
+| **YOLOX-S (640×640)** | 8.97M | 1 | 10.45 / **26.58 ms** | **6.07 / 14.82 ms** | **1.79x** | **67.5 Hz** | **0.99997** / 0.99997 | **0** |
+| **METEOR 2 (8×1152×648 + BEV)** | 19.53M | 2 (`8×` + `1×`) | 120.35 / **1,109.48 ms** | 190.22 / **494.24 ms** | **2.24x** | **2.02 Hz** | **0.99995** / 0.99998 | **0** |
+| **BEVFormer-Small (6×1280×736)** | 59.41M | 2 (`6×` + `1×`) | 2,808.65 / **5,570.98 ms** | 5,385.11 / **5,584.33 ms** | **1.00x** | **0.18 Hz** | **0.99987** / 0.99990 | **0** |
+| **Pi-0.5 (3.617B, 2cam H50 N10)** | 2.83B | 3 (`2×` + `1×` + `10×`) | 269.27 / **302.47 ms** | 1,178.82 / **1,239.96 ms** | 0.24x | 0.81 Hz | **0.99850** / 0.99810 | **0** |
+| **GR00T-N1.7-3B (2cam×2f, 4-step H40)** | 2.52B | 4 (`4×` + `1×` + `1×` + `4×`) | 292.31 / **341.68 ms** | 1,049.04 / **1,070.45 ms** | 0.32x | 0.93 Hz | **0.99950** / 0.99750 | **0** |
+
+#### Per-Stage Silicon Breakdown (`12 / 12` Stages Verified, `bit_diffs = 0`)
+
+| Model | Stage (`repeat`) | Params | Layers | `tt-nn` Traced (Dev / E2E) | `tt-auturbo` (Dev / E2E) | Stage E2E Ratio | PCC (`tt-auturbo` / `tt-nn`) | BRISC ELF |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| YOLOX-S | `yolox_s_640` (`1×`) | 8.97M | 118 | 10.45 / 26.58 ms | **6.07 / 14.82 ms** | **1.79x** | 0.999966 / 0.999965 | 55.8 KiB |
+| METEOR 2 | `meteor2_cam` (`8×`) | 12.22M | 44 | 10.26 / 117.33 ms | 17.63 / **42.83 ms** | **2.74x** | 0.999948 / 0.999982 | 63.0 KiB |
+| METEOR 2 | `meteor2_bev` (`1×`) | 7.32M | 99 | 38.31 / 170.83 ms | 49.20 / **151.58 ms** | **1.13x** | 0.999983 / 0.999989 | 74.2 KiB |
+| BEVFormer-Small | `bevformer_backbone` (`6×`) | 45.37M | 5,203 | 88.75 / 203.62 ms | 565.97 / 583.59 ms | 0.35x | 0.999873 / 0.999898 | 64.1 KiB |
+| BEVFormer-Small | `bevformer_transformer` (`1×`) | 14.04M | 608 | 2,276.15 / 4,349.25 ms | **1,989.28 / 2,082.81 ms** | **2.09x** | 0.999910 / 0.999919 | 94.8 KiB |
+| Pi-0.5 3.6B | `pi05_vision` (`2×`) | 414.80M | 218 | 28.22 / 33.47 ms | 96.75 / 98.26 ms | 0.34x | **0.999718** / 0.998710 | 55.0 KiB |
+| Pi-0.5 3.6B | `pi05_prefix` (`1×`) | 1,981.88M | 215 | 66.66 / 86.09 ms | 484.06 / 518.91 ms | 0.17x | **0.999650** / 0.998433 | 58.1 KiB |
+| Pi-0.5 3.6B | `pi05_expert` (`10×`) | 430.10M | 494 | 14.62 / 14.94 ms | 50.13 / 52.45 ms | 0.28x | **0.998504** / 0.998097 | 60.3 KiB |
+| GR00T-N1.7-3B | `groot_n17_vision` (`4×`) | 406.96M | 256 | 27.16 / 31.65 ms | 127.94 / 130.90 ms | 0.24x | **0.999774** / 0.998576 | 64.6 KiB |
+| GR00T-N1.7-3B | `groot_n17_llm` (`1×`) | 805.38M | 207 | 33.81 / 56.35 ms | 238.42 / 242.35 ms | 0.23x | **0.999600** / 0.999506 | 59.5 KiB |
+| GR00T-N1.7-3B | `groot_n17_vla_adapter` (`1×`) | 201.44M | 33 | 8.35 / 14.44 ms | 49.23 / 52.89 ms | 0.27x | **0.999976** / 0.999854 | 55.1 KiB |
+| GR00T-N1.7-3B | `groot_n17_dit` (`4×`) | 1,102.71M | 501 | 35.38 / 36.07 ms | 62.40 / 62.91 ms | 0.57x | **0.999498** / 0.997500 | 60.1 KiB |
+
+**Key Full-Scale Findings**:
+- **Autonomous Driving Perception (YOLOX-S, METEOR 2, BEVFormer-Small)**: `tt-auturbo` achieves **1.79x** E2E speedup on YOLOX-S (`67.5 Hz`), **2.24x** E2E speedup on full 8-camera METEOR 2 (`494.2 ms` vs `1,109.5 ms`), and **2.09x** E2E speedup on the full 6-camera BEVFormer-Small Transformer (`2,082.8 ms` vs `4,349.3 ms`), reaching **1.00x** E2E parity on full BEVFormer-Small despite its `5,203`-layer DCNv2 ResNet-101 backbone.
+- **Multi-Billion VLA Prefill (Pi-0.5 3.6B, GR00T-N1.7-3B)**: All 7 stages compile model-agnostically, verify with `0` bit diffs, and achieve **higher PCC than `tt-nn` Traced on every stage** (`0.9985–0.99998` vs `0.9975–0.99985`). Wave-4 universal Tier-3 optimizations (`AT_STRIP_MODE_ATTN_QK` 32-lane HW SFPU softmax, 4-CPU K/V pack & PV merge, single-chunk weight ping buffers, 120-tile parallel output writeback, height-sharded batched 1×1 `CONV2D_STREAM`) cut end-to-end VLA latency by **1.82–1.83x** (`2,264 -> 1,240 ms` on Pi-0.5, `1,951 -> 1,070 ms` on GR00T-N1.7-3B). The remaining gap on `2–3B` prefill VLAs comes from two universal Tier-3 bottlenecks profiled on silicon: (1) un-fused horizontal `Q/K/V` projections in Tier-3 DRAM mode re-broadcasting and re-packing the same `[S, D]` activation 3× per block, and (2) un-cached BRISC/TRISC L1 accesses during `LINEAR_FUSED` (`x_tiled` packing and `split_k` epilogue) compared to `tt-nn`'s tiled-L1 persistent matmul kernels. Horizontal Tier-3 multi-output fusion and native tiled-BF16 DRAM activations directly address both.
 
 ### 1. Multi-Primitive & Multi-Step Sub-Scale Suite (`benchmarks/bench_e2e.py` vs `bench_ttnn.py --suite e2e`)
 
@@ -89,15 +118,21 @@ Compiled completely model-agnostically from unmodified full-resolution PyTorch m
 ## Reproducing the Benchmarks
 
 ```bash
-# Compile all 5 models (CPU)
+# 1. Full-scale 5-model (12-stage) on-chip E2E benchmark (Blackhole p150b)
+# Run tt-auturbo across all 5 full-resolution production models (10 iters, bit_diffs=0 check)
+python benchmarks/bench_real5.py --stack auturbo --mode device --precision bfp8_hifi2 --iters 10 \
+    --out /dev/shm/auturbo_real5 --json-out benchmarks/results/real5_auturbo_bfp8.json
+
+# Run tt-nn Traced baseline on identical weights & inputs (reset card before switching stacks)
+python benchmarks/bench_real5.py --stack ttnn --mode device --precision bfp8_hifi2 --iters 10 \
+    --json-out benchmarks/results/real5_ttnn_bfp8.json
+
+# Merge saved JSONs into the head-to-head Markdown comparison table
+python benchmarks/bench_real5.py --merge benchmarks/results/real5_ttnn_bfp8.json benchmarks/results/real5_auturbo_bfp8.json
+
+# 2. L1-resident canonical single-stage & multi-step suites
 python benchmarks/bench_auturbo.py --mode compile --out build/bench5
-
-# Verify bit-exactness in ttsim-race for L1-pinned vision/BEV models
 python benchmarks/bench_auturbo.py --models yolox bevformer meteor2 --mode sim --skip-compile --out build/bench5
-
-# Run real Blackhole p150b silicon check & latency benchmark (tt-auturbo)
 python benchmarks/bench_auturbo.py --mode device --skip-compile --out build/bench5 --json-out build/bench5/auturbo_p150_results.json
-
-# Run real Blackhole p150b silicon baseline (tt-nn Traced; reset card before switching stacks)
 python benchmarks/bench_ttnn.py --json-out build/bench5/ttnn_p150_results.json
 ```

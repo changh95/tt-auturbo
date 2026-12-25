@@ -1,0 +1,227 @@
+{
+  "schema_version": "1.0",
+  "stack": "ttnn",
+  "mode": "device",
+  "precision": "bfp8_hifi2",
+  "iters": 10,
+  "seed": 2026,
+  "models": [
+    {
+      "model_name": "real_yolox_s_640",
+      "display_name": "YOLOX-S (640x640)",
+      "domain": "Autonomous Driving (2D Detection)",
+      "input_summary": "[1, 3, 640, 640]",
+      "published_tflops": 0.0268,
+      "published_baseline_label": "est ~3.5 ms (ttnn)",
+      "total_params": 8968255,
+      "total_dev_ms": 10.454,
+      "total_e2e_mean_ms": 26.608,
+      "total_e2e_median_ms": 26.582,
+      "e2e_hz": 37.62,
+      "min_stage_pcc": 0.999965,
+      "total_bit_diffs": 0,
+      "stages": [
+        {
+          "stage_name": "yolox_s_640",
+          "repeat_count": 1,
+          "params": 8968255,
+          "traced": true,
+          "dev_ms": 10.454,
+          "e2e_mean_ms": 26.608,
+          "e2e_median_ms": 26.582,
+          "pcc": 0.999965,
+          "max_abs_diff": 0.0
+        }
+      ]
+    },
+    {
+      "model_name": "real_meteor2_8cam",
+      "display_name": "METEOR 2 (8x1152x648 + BEV)",
+      "domain": "Autonomous Driving (Multi-Task E2E)",
+      "input_summary": "[8, 3, 648, 1152] + 400x250 BEV",
+      "published_tflops": 1.5,
+      "published_baseline_label": "26.7 ms MK / 74.8 ms ttnn",
+      "total_params": 19534872,
+      "total_dev_ms": 120.347,
+      "total_e2e_mean_ms": 1112.193,
+      "total_e2e_median_ms": 1109.476,
+      "e2e_hz": 0.9,
+      "min_stage_pcc": 0.999982,
+      "total_bit_diffs": 0,
+      "stages": [
+        {
+          "stage_name": "meteor2_cam",
+          "repeat_count": 8,
+          "params": 12217781,
+          "traced": true,
+          "dev_ms": 10.255,
+          "e2e_mean_ms": 117.59,
+          "e2e_median_ms": 117.331,
+          "pcc": 0.999982,
+          "max_abs_diff": 0.0
+        },
+        {
+          "stage_name": "meteor2_bev",
+          "repeat_count": 1,
+          "params": 7317091,
+          "traced": true,
+          "dev_ms": 38.307,
+          "e2e_mean_ms": 171.473,
+          "e2e_median_ms": 170.828,
+          "pcc": 0.999989,
+          "max_abs_diff": 0.002881229
+        }
+      ]
+    },
+    {
+      "model_name": "real_bevformer_small",
+      "display_name": "BEVFormer-Small (6x1280x736)",
+      "domain": "Autonomous Driving (3D BEV)",
+      "input_summary": "[6, 3, 736, 1280] + 150x150 BEV",
+      "published_tflops": 1.97,
+      "published_baseline_label": "49.3 ms fast / 79.6 ms acc",
+      "total_params": 59410169,
+      "total_dev_ms": 2808.646,
+      "total_e2e_mean_ms": 5614.867,
+      "total_e2e_median_ms": 5570.985,
+      "e2e_hz": 0.18,
+      "min_stage_pcc": 0.999898,
+      "total_bit_diffs": 0,
+      "stages": [
+        {
+          "stage_name": "bevformer_backbone",
+          "repeat_count": 6,
+          "params": 45366846,
+          "traced": true,
+          "dev_ms": 88.75,
+          "e2e_mean_ms": 205.075,
+          "e2e_median_ms": 203.622,
+          "pcc": 0.999898,
+          "max_abs_diff": 0.00321497
+        },
+        {
+          "stage_name": "bevformer_transformer",
+          "repeat_count": 1,
+          "params": 14043323,
+          "traced": true,
+          "dev_ms": 2276.146,
+          "e2e_mean_ms": 4384.417,
+          "e2e_median_ms": 4349.253,
+          "pcc": 0.999919,
+          "max_abs_diff": 0.1193633
+        }
+      ]
+    },
+    {
+      "model_name": "real_pi05_3b",
+      "display_name": "Pi-0.5 (3.617B, 2cam H50 N10)",
+      "domain": "Robotics VLA",
+      "input_summary": "2x[1, 3, 224, 224] + L224 + H50 x 10",
+      "published_tflops": 3.32,
+      "published_baseline_label": "48.4 ms tt-lab / 55.2 ms gen_op",
+      "total_params": 2826786576,
+      "total_dev_ms": 269.271,
+      "total_e2e_mean_ms": 303.708,
+      "total_e2e_median_ms": 302.467,
+      "e2e_hz": 3.31,
+      "min_stage_pcc": 0.998097,
+      "total_bit_diffs": 0,
+      "stages": [
+        {
+          "stage_name": "pi05_vision",
+          "repeat_count": 2,
+          "params": 414803696,
+          "traced": true,
+          "dev_ms": 28.221,
+          "e2e_mean_ms": 33.523,
+          "e2e_median_ms": 33.471,
+          "pcc": 0.99871,
+          "max_abs_diff": 0.1413854
+        },
+        {
+          "stage_name": "pi05_prefix",
+          "repeat_count": 1,
+          "params": 1981884416,
+          "traced": true,
+          "dev_ms": 66.659,
+          "e2e_mean_ms": 86.952,
+          "e2e_median_ms": 86.095,
+          "pcc": 0.998433,
+          "max_abs_diff": 0.3166624
+        },
+        {
+          "stage_name": "pi05_expert",
+          "repeat_count": 10,
+          "params": 430098464,
+          "traced": true,
+          "dev_ms": 14.617,
+          "e2e_mean_ms": 14.971,
+          "e2e_median_ms": 14.943,
+          "pcc": 0.998097,
+          "max_abs_diff": 0.121502
+        }
+      ]
+    },
+    {
+      "model_name": "real_groot_n17_3b",
+      "display_name": "GR00T-N1.7-3B (2camx2f, 4-step H40)",
+      "domain": "Humanoid Robotics VLA",
+      "input_summary": "4x[448, 1536] + S469 + H40 x 4",
+      "published_tflops": 3.1,
+      "published_baseline_label": "52.4 ms trace replay",
+      "total_params": 2516484740,
+      "total_dev_ms": 292.311,
+      "total_e2e_mean_ms": 343.223,
+      "total_e2e_median_ms": 341.679,
+      "e2e_hz": 2.93,
+      "min_stage_pcc": 0.9975,
+      "total_bit_diffs": 0,
+      "stages": [
+        {
+          "stage_name": "groot_n17_vision",
+          "repeat_count": 4,
+          "params": 406957056,
+          "traced": true,
+          "dev_ms": 27.155,
+          "e2e_mean_ms": 31.708,
+          "e2e_median_ms": 31.649,
+          "pcc": 0.998576,
+          "max_abs_diff": 0.0581049
+        },
+        {
+          "stage_name": "groot_n17_llm",
+          "repeat_count": 1,
+          "params": 805376000,
+          "traced": true,
+          "dev_ms": 33.814,
+          "e2e_mean_ms": 56.55,
+          "e2e_median_ms": 56.353,
+          "pcc": 0.999506,
+          "max_abs_diff": 0.1777663
+        },
+        {
+          "stage_name": "groot_n17_vla_adapter",
+          "repeat_count": 1,
+          "params": 201437184,
+          "traced": true,
+          "dev_ms": 8.353,
+          "e2e_mean_ms": 15.473,
+          "e2e_median_ms": 14.438,
+          "pcc": 0.999854,
+          "max_abs_diff": 0.09576154
+        },
+        {
+          "stage_name": "groot_n17_dit",
+          "repeat_count": 4,
+          "params": 1102714500,
+          "traced": true,
+          "dev_ms": 35.381,
+          "e2e_mean_ms": 36.092,
+          "e2e_median_ms": 36.073,
+          "pcc": 0.9975,
+          "max_abs_diff": 0.03101148
+        }
+      ]
+    }
+  ]
+}

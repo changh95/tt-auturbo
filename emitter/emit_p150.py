@@ -41,14 +41,19 @@ KOP_CODE = {
     "POOL2D": 8, "RESIZE": 9, "GRID_SAMPLE": 10, "GATHER": 11,
     "ADARMS_NORM": 12, "DRAM_SPILL": 13, "DRAM_LOAD": 14,
     "CONV2D_STREAM": 15, "FOCUS_S2D": 16,
+    "SLICE": 17, "TRANSPOSE": 18,
 }
+ROPE_STYLE_CODE = {"THETA": 0, "HALF_SPLIT": 1, "ROTATE_HALF": 2}
 GATED_CODE = {
     "NONE": 0, "SWIGLU": 1, "GEGLU": 2, "MUL": 3, "ADD": 4, "RELU": 5, "SILU": 6, "GELU": 7,
     "SIGMOID": 8, "SOFTMAX": 9, "CONCAT_M": 10,
+    "DIV": 11, "RSQRT": 12, "RCP": 13, "EXP": 14, "LOG": 15, "TANH": 16, "SUB": 17, "SQUARE": 18,
+    "SCALE": 19, "ADD_CONST": 20, "CLAMP": 21, "NEG": 22,
     "MAX": 0, "AVG": 1, "AVG_NOPAD": 2,
     "NEAREST": 0, "BILINEAR": 1, "BILINEAR_AC": 2,
     "ZEROS": 0, "BORDER": 1, "ZEROS_AC": 2, "BORDER_AC": 3,
-    "IDX_FP32": 0, "IDX_U32": 1,
+    "ZEROS_NCHW": 4, "BORDER_NCHW": 5, "ZEROS_AC_NCHW": 6, "BORDER_AC_NCHW": 7,
+    "IDX_FP32": 0, "IDX_U32": 1, "CONST_IDX": 2,
     "BCAST": 0, "PER_ROW": 1,
     "CH0": 0, "CH1": 1, "CH2": 2, "CH3": 3, "CH4": 4, "CH5": 5, "CH6": 6, "CH7": 7,
 }
@@ -63,6 +68,19 @@ def _gated_mode_code(mode: str | int) -> int:
     return int(key)
 
 
+def _rope_style_code(style: str | int) -> int:
+    if isinstance(style, int):
+        return style
+    key = str(style).upper()
+    if key in ROPE_STYLE_CODE:
+        return ROPE_STYLE_CODE[key]
+    return int(key)
+
+
+def _align_up(val: int, align: int) -> int:
+    return ((val + align - 1) // align) * align
+
+
 def _pack_bf16_u16(arr: np.ndarray) -> np.ndarray:
     """Round-to-nearest-even FP32 -> BF16 uint16 matching at_pack_bf16 bit-for-bit."""
     u = np.ascontiguousarray(arr, dtype=np.float32).view(np.uint32)
@@ -70,6 +88,16 @@ def _pack_bf16_u16(arr: np.ndarray) -> np.ndarray:
     lsb = (u >> np.uint32(16)) & np.uint32(1)
     rounded = (u + np.uint32(0x7FFF) + lsb) >> np.uint32(16)
     return np.where(is_nan, np.uint32(0x7FC0), rounded).astype(np.uint16)
+
+
+def _bh_pack_bf16_u16(arr: np.ndarray) -> np.ndarray:
+    """Round-half-away-from-zero FP32 -> BF16 uint16 matching at_bh_pack_bf16 bit-for-bit."""
+    u = np.ascontiguousarray(arr, dtype=np.float32).view(np.uint32)
+    is_nan = (u & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
+    clamped = np.where(is_nan, (u & np.uint32(0x80000000)) | np.uint32(0x7F800000), u)
+    val = (clamped + np.uint32(0x8000)) >> np.uint32(16)
+    val = np.where((val & np.uint32(0x7FFF)) < np.uint32(0x80), np.uint32(0), val)
+    return val.astype(np.uint16)
 
 
 def _round_shift_u32(mant: np.ndarray, d: np.ndarray) -> np.ndarray:
@@ -195,11 +223,16 @@ def _slot_dram_info(
         base_names = (f"{slot}_dram_base",)
         stride_names = (f"{slot}_row_stride", f"{slot}_dram_row_stride", f"{slot}_dram_stride", f"{slot}_dram_stripe_bytes")
         rps_names = (f"{slot}_rows_per_stripe", f"{slot}_dram_rows_per_stripe", f"{slot}_dram_rps")
-        tname = (
-            getattr(lyr, "input_tensor", None)
-            if slot == "in"
-            else (getattr(lyr, "output_tensor", None) if slot == "out" else getattr(lyr, "src1_tensor", None))
-        )
+        if slot == "in":
+            tname = getattr(lyr, "input_tensor", None)
+        elif slot == "out":
+            tname = getattr(lyr, "output_tensor", None)
+        elif slot == "src1":
+            tname = getattr(lyr, "src1_tensor", None)
+        elif slot == "src2":
+            tname = getattr(lyr, "src2_tensor", None)
+        else:
+            tname = None
 
     in_dram = bool(_get_field_any(lyr, flag_names, False))
     if not in_dram:
@@ -234,7 +267,13 @@ def _slot_dram_info(
 
 
 def _schedule_has_tier3_act(schedule: ATSchedule) -> bool:
-    if bool(getattr(schedule, "input_in_dram", False)) or bool(getattr(schedule, "output_in_dram", False)):
+    if (
+        bool(getattr(schedule, "input_in_dram", False))
+        or bool(getattr(schedule, "output_in_dram", False))
+        or bool(getattr(schedule, "tier3_inputs", None))
+        or bool(getattr(schedule, "tier3_outputs", None))
+        or bool(getattr(schedule, "const_param_slots", None))
+    ):
         return True
     if isinstance(schedule.summary, dict) and (
         schedule.summary.get("has_tier3_act")
@@ -247,12 +286,129 @@ def _schedule_has_tier3_act(schedule: ATSchedule) -> bool:
     if tmap:
         return True
     for lyr in schedule.layers:
-        if lyr.op_kind in ("CONV2D_STREAM", "FOCUS_S2D"):
+        if lyr.op_kind in ("CONV2D_STREAM", "FOCUS_S2D", "SLICE", "TRANSPOSE"):
             return True
-        for slot in ("in", "out", "src1", "res"):
+        if bool(getattr(lyr, "aux_in_dram", False)):
+            return True
+        for slot in ("in", "out", "src1", "src2", "res"):
             if _slot_dram_info(lyr, slot, tmap)[0]:
                 return True
     return False
+
+
+def _shape_to_hwc(shape: List[int]) -> Tuple[int, int, int]:
+    dims = [int(d) for d in shape]
+    if len(dims) == 4:
+        return (dims[1], dims[2], dims[3]) if dims[0] == 1 else (dims[0] * dims[1], dims[2], dims[3])
+    if len(dims) == 3:
+        return (dims[1], 1, dims[2]) if dims[0] == 1 else (dims[0] * dims[1], 1, dims[2])
+    if len(dims) == 2:
+        return (dims[0], 1, dims[1])
+    if len(dims) == 1:
+        return (1, 1, dims[0])
+    return (1, 1, 1)
+
+
+def _resolve_t3_io_entries(
+    raw_entries: List[Dict[str, Any]],
+    fallback_single: Tuple[bool, int, int, int, int, int, int],
+) -> List[Dict[str, int]]:
+    """Resolve multi-input/output Tier-3 DRAM I/O descriptors with single-I/O fallback."""
+    if raw_entries:
+        out: List[Dict[str, int]] = []
+        for entry in raw_entries:
+            base = int(_get_field_any(entry, ("dram_base", "base", "dram_offset"), 0))
+            stride = int(_get_field_any(entry, ("row_stride", "dram_row_stride", "stripe_bytes", "stride"), 0))
+            rps = max(1, int(_get_field_any(entry, ("rows_per_stripe", "dram_rows_per_stripe", "rps"), 1)))
+            h = int(_get_field_any(entry, ("h", "h_rows", "height"), 0))
+            w = int(_get_field_any(entry, ("w", "width"), 0))
+            c = int(_get_field_any(entry, ("c", "channels", "cols"), 0))
+            shape = entry.get("shape")
+            if (h == 0 or w == 0 or c == 0) and shape:
+                sh_h, sh_w, sh_c = _shape_to_hwc(list(shape))
+                if h == 0:
+                    h = sh_h
+                if w == 0:
+                    w = sh_w
+                if c == 0:
+                    c = sh_c
+            if w == 0:
+                w = 1
+            elems = int(_get_field_any(entry, ("elems", "numel"), h * w * c))
+            if c == 0 and h * w > 0:
+                c = elems // (h * w)
+            assert h * w * c == elems, f"Tier-3 I/O shape ({h},{w},{c}) != elems {elems}"
+            assert stride >= 2048 and (stride % 64) == 0, f"Tier-3 I/O stride={stride} violates SYS-1419"
+            assert (base % 64) == 0, f"Tier-3 I/O base=0x{base:x} must be 64B aligned"
+            num_stripes = (h + rps - 1) // rps
+            out.append({
+                "dram_base": base,
+                "row_stride": stride,
+                "rows_per_stripe": rps,
+                "h": h,
+                "w": w,
+                "c": c,
+                "num_stripes": num_stripes,
+                "elems": elems,
+            })
+        return out
+    in_dram, base, stride, rps, h, w, c = fallback_single
+    if not in_dram:
+        return []
+    num_stripes = (h + rps - 1) // rps
+    return [{
+        "dram_base": base,
+        "row_stride": stride,
+        "rows_per_stripe": rps,
+        "h": h,
+        "w": w,
+        "c": c,
+        "num_stripes": num_stripes,
+        "elems": h * w * c,
+    }]
+
+
+def _build_layer_aux_dram_bytes(lyr: Any, params: Dict[str, np.ndarray] | None) -> bytes:
+    """Build exact unpadded aux_dram payload for a Tier-3 layer (RoPE cos/sin, Norm gamma/beta, Gather table)."""
+    if lyr.op_kind == "ROPE":
+        style_u = str(getattr(lyr, "rope_style", "THETA")).upper()
+        aux_p1 = getattr(lyr, "aux_param", None)
+        aux_p2 = getattr(lyr, "aux_param2", None)
+        if style_u == "THETA" or not aux_p1 or params is None or aux_p1 not in params:
+            return _precompute_rope_table(lyr.m_logical, lyr.head_dim, lyr.rope_theta)
+        cos_a = np.asarray(params[aux_p1], dtype=np.float32).reshape(lyr.m_logical, -1)
+        sin_a = np.asarray(params[aux_p2], dtype=np.float32).reshape(lyr.m_logical, -1)
+        assert cos_a.shape == sin_a.shape, f"step {lyr.step_idx}: RoPE cos {cos_a.shape} != sin {sin_a.shape}"
+        interleaved = np.ascontiguousarray(np.concatenate([cos_a, sin_a], axis=-1), dtype="<f4")
+        return interleaved.tobytes()
+
+    if params is None:
+        return b""
+
+    if lyr.op_kind in ("NORM", "ADARMS_NORM", "LINEAR_FUSED"):
+        parts: List[np.ndarray] = []
+        p1 = getattr(lyr, "aux_param", None)
+        if not p1 and lyr.op_kind in ("NORM", "ADARMS_NORM") and getattr(lyr, "weight_param", None):
+            p1 = lyr.weight_param
+        p2 = getattr(lyr, "aux_param2", None)
+        if not p2 and lyr.op_kind == "NORM" and getattr(lyr, "bias_param", None):
+            p2 = lyr.bias_param
+        if p1 and p1 in params:
+            parts.append(np.ascontiguousarray(params[p1], dtype="<f4").reshape(-1))
+        if p2 and p2 in params:
+            parts.append(np.ascontiguousarray(params[p2], dtype="<f4").reshape(-1))
+        return np.concatenate(parts, axis=0).tobytes() if parts else b""
+
+    if lyr.op_kind == "GATHER":
+        p1 = getattr(lyr, "aux_param", None) or getattr(lyr, "weight_param", None)
+        if p1 and p1 in params:
+            if str(getattr(lyr, "gated_mode", "")).upper() == "CONST_IDX":
+                return np.ascontiguousarray(np.asarray(params[p1], dtype=np.int32).reshape(-1), dtype="<i4").tobytes()
+            vocab = lyr.im2col_h_in if lyr.im2col_h_in > 0 else lyr.k_logical
+            if int(getattr(lyr, "aux_dram_bytes", 0)) == vocab * lyr.n_logical * 2:
+                return np.ascontiguousarray(_bh_pack_bf16_u16(params[p1]), dtype="<u2").tobytes()
+            return np.ascontiguousarray(params[p1], dtype="<f4").tobytes()
+    return b""
 
 
 def _resolve_io_dram_info(
@@ -354,155 +510,215 @@ def pack_weights_ttimg(
     spec: TargetSpec,
     out_path: Path,
 ) -> str:
-    """Pack folded weights, biases, and precomputed RoPE tables into binary `.ttimg` v2."""
-    payload = bytearray()
-    emitted_aux_addrs = set()
-    for lyr in schedule.layers:
-        b_bytes = b""
-        aux_bytes = b""
-        strips: List[bytes] = []
+    """Stream folded weights, biases, RoPE/aux tables, and Tier-3 DRAM init blobs into `.ttimg` v2."""
+    sha = hashlib.sha256()
+    emitted_aux_addrs: set[int] = set()
+    emitted_aux_dram_bases: set[int] = set()
+    dram_init_records: List[Tuple[int, int, int, int, int, int, bytes]] = []
 
-        if lyr.op_kind in ("LINEAR_FUSED", "CONV2D_STREAM"):
-            if lyr.extra_weight_params:
-                w_raw = np.concatenate(
-                    [np.asarray(params[p], dtype=np.float32) for p in [lyr.weight_param, *lyr.extra_weight_params]],
-                    axis=0,
-                )
-            else:
-                w_raw = np.asarray(params[lyr.weight_param], dtype=np.float32)
-                if w_raw.ndim == 4:
-                    if w_raw.shape[1] == 1 and lyr.k_logical == w_raw.shape[2] * w_raw.shape[3] * w_raw.shape[0]:
-                        # Expand DepthwiseConv2d kernel [C, 1, kH, kW] -> block-diagonal [C, kH * kW * C]
-                        # matching NHWC Im2Col column order (ky, kx, ci).
-                        c_dw, _, kh_dw, kw_dw = w_raw.shape
-                        w_exp = np.zeros((c_dw, kh_dw * kw_dw * c_dw), dtype=np.float32)
-                        for ky in range(kh_dw):
-                            for kx in range(kw_dw):
-                                base_col = (ky * kw_dw + kx) * c_dw
-                                for ci in range(c_dw):
-                                    w_exp[ci, base_col + ci] = w_raw[ci, 0, ky, kx]
-                        w_raw = w_exp
-                    else:
-                        w_raw = np.ascontiguousarray(
-                            w_raw.transpose(0, 2, 3, 1).reshape(w_raw.shape[0], -1), dtype=np.float32
-                        )
-            w_pad = np.zeros((lyr.n_padded, lyr.k_padded), dtype=np.float32)
-            w_pad[: lyr.n_logical, : lyr.k_logical] = w_raw
-            if lyr.bias_in_k and lyr.bias_param is not None:
-                assert lyr.k_logical < lyr.k_padded, (
-                    f"step {lyr.step_idx}: bias_in_k requires k_logical ({lyr.k_logical}) < k_padded ({lyr.k_padded})"
-                )
-                if lyr.extra_bias_params:
-                    b_raw = np.concatenate(
-                        [np.asarray(params[bp], dtype=np.float32) for bp in [lyr.bias_param, *lyr.extra_bias_params] if bp is not None],
+    with open(out_path, "wb") as f:
+        f.write(b"\x00" * 52)
+
+        def _emit(chunk: bytes) -> None:
+            if chunk:
+                sha.update(chunk)
+                f.write(chunk)
+
+        for lyr in schedule.layers:
+            b_bytes = b""
+            aux_bytes = b""
+            strips: List[bytes] = []
+
+            if lyr.op_kind in ("LINEAR_FUSED", "CONV2D_STREAM"):
+                if lyr.extra_weight_params:
+                    w_raw = np.concatenate(
+                        [np.asarray(params[p], dtype=np.float32) for p in [lyr.weight_param, *lyr.extra_weight_params]],
                         axis=0,
                     )
                 else:
+                    w_raw = np.asarray(params[lyr.weight_param], dtype=np.float32)
+                    if w_raw.ndim == 4:
+                        if w_raw.shape[1] == 1 and lyr.k_logical == w_raw.shape[2] * w_raw.shape[3] * w_raw.shape[0]:
+                            c_dw, _, kh_dw, kw_dw = w_raw.shape
+                            w_exp = np.zeros((c_dw, kh_dw * kw_dw * c_dw), dtype=np.float32)
+                            for ky in range(kh_dw):
+                                for kx in range(kw_dw):
+                                    base_col = (ky * kw_dw + kx) * c_dw
+                                    for ci in range(c_dw):
+                                        w_exp[ci, base_col + ci] = w_raw[ci, 0, ky, kx]
+                            w_raw = w_exp
+                        else:
+                            w_raw = np.ascontiguousarray(
+                                w_raw.transpose(0, 2, 3, 1).reshape(w_raw.shape[0], -1), dtype=np.float32
+                            )
+                w_pad = np.zeros((lyr.n_padded, lyr.k_padded), dtype=np.float32)
+                w_pad[: lyr.n_logical, : lyr.k_logical] = w_raw
+                if lyr.bias_in_k and lyr.bias_param is not None:
+                    assert lyr.k_logical < lyr.k_padded, (
+                        f"step {lyr.step_idx}: bias_in_k requires k_logical ({lyr.k_logical}) < k_padded ({lyr.k_padded})"
+                    )
+                    if lyr.extra_bias_params:
+                        b_raw = np.concatenate(
+                            [np.asarray(params[bp], dtype=np.float32) for bp in [lyr.bias_param, *lyr.extra_bias_params] if bp is not None],
+                            axis=0,
+                        )
+                    else:
+                        b_raw = np.asarray(params[lyr.bias_param], dtype=np.float32)
+                    w_pad[: lyr.n_logical, lyr.k_logical] = b_raw
+                elif lyr.bias_param is not None and lyr.bias_l1_bytes > 0:
                     b_raw = np.asarray(params[lyr.bias_param], dtype=np.float32)
-                w_pad[: lyr.n_logical, lyr.k_logical] = b_raw
-            elif lyr.bias_param is not None and lyr.bias_l1_bytes > 0:
-                b_raw = np.asarray(params[lyr.bias_param], dtype=np.float32)
-                b_pad = np.zeros((lyr.n_padded,), dtype=np.float32)
-                b_pad[: lyr.n_logical] = b_raw
-                b_bytes = np.ascontiguousarray(b_pad, dtype="<f4").tobytes()
-            n_strips = lyr.n_padded // spec.compute.tile_dim
-            if lyr.weight_param2 is not None:
-                w2_raw = np.asarray(params[lyr.weight_param2], dtype=np.float32)
-                w2_pad = np.zeros((lyr.n_padded, lyr.k_padded), dtype=np.float32)
-                w2_pad[: lyr.n_logical, : lyr.k_logical] = w2_raw
-                strips = [
-                    pack_strip_16(w_pad[s * 16 : (s + 1) * 16, :], lyr.k_padded, lyr.weight_format)
-                    + pack_strip_16(w2_pad[s * 16 : (s + 1) * 16, :], lyr.k_padded, lyr.weight_format)
-                    for s in range(n_strips)
-                ]
-            else:
-                strips = [
-                    pack_strip_16(w_pad[s * 16 : (s + 1) * 16, :], lyr.k_padded, lyr.weight_format)
-                    for s in range(n_strips)
-                ]
-        elif lyr.op_kind == "ROPE":
-            if lyr.aux_l1_addr not in emitted_aux_addrs:
-                aux_bytes = _precompute_rope_table(lyr.m_logical, lyr.head_dim, lyr.rope_theta)
-                emitted_aux_addrs.add(lyr.aux_l1_addr)
-        elif lyr.op_kind in ("GATHER", "ADARMS_NORM") and lyr.weight_param and lyr.aux_l1_addr != 0:
-            if lyr.aux_l1_addr not in emitted_aux_addrs:
-                aux_arr = np.ascontiguousarray(params[lyr.weight_param], dtype="<f4")
-                aux_bytes = aux_arr.tobytes()
-                emitted_aux_addrs.add(lyr.aux_l1_addr)
+                    b_pad = np.zeros((lyr.n_padded,), dtype=np.float32)
+                    b_pad[: lyr.n_logical] = b_raw
+                    b_bytes = np.ascontiguousarray(b_pad, dtype="<f4").tobytes()
+                n_strips = lyr.n_padded // spec.compute.tile_dim
+                if lyr.weight_param2 is not None:
+                    w2_raw = np.asarray(params[lyr.weight_param2], dtype=np.float32)
+                    w2_pad = np.zeros((lyr.n_padded, lyr.k_padded), dtype=np.float32)
+                    w2_pad[: lyr.n_logical, : lyr.k_logical] = w2_raw
+                    strips = [
+                        pack_strip_16(w_pad[s * 16 : (s + 1) * 16, :], lyr.k_padded, lyr.weight_format)
+                        + pack_strip_16(w2_pad[s * 16 : (s + 1) * 16, :], lyr.k_padded, lyr.weight_format)
+                        for s in range(n_strips)
+                    ]
+                    del w2_pad
+                else:
+                    strips = [
+                        pack_strip_16(w_pad[s * 16 : (s + 1) * 16, :], lyr.k_padded, lyr.weight_format)
+                        for s in range(n_strips)
+                    ]
+                del w_pad
+            elif lyr.op_kind == "ROPE" and lyr.aux_l1_addr != 0:
+                if lyr.aux_l1_addr not in emitted_aux_addrs:
+                    aux_bytes = _build_layer_aux_dram_bytes(lyr, params)
+                    emitted_aux_addrs.add(lyr.aux_l1_addr)
+            elif lyr.op_kind in ("GATHER", "ADARMS_NORM") and lyr.weight_param and lyr.aux_l1_addr != 0:
+                if lyr.aux_l1_addr not in emitted_aux_addrs:
+                    aux_arr = np.ascontiguousarray(params[lyr.weight_param], dtype="<f4")
+                    aux_bytes = aux_arr.tobytes()
+                    emitted_aux_addrs.add(lyr.aux_l1_addr)
 
-        if lyr.op_kind == "CONV2D_STREAM":
-            # Store one compact replicated blob covering all n_strips (tile_idx=0xFFFFFFFF -> broadcast to all tiles/DRAM).
-            pin_addr = next((s.pin_l1_addr for s in lyr.shards if s.strip_count > 0), 0) if lyr.l1_pinned else 0
-            blob = b"".join(strips)
-            rem4 = len(blob) & 3
-            if rem4:
-                blob += b"\x00" * (4 - rem4)
-            payload += struct.pack(
+            if bool(getattr(lyr, "aux_in_dram", False)) and int(getattr(lyr, "aux_dram_base", 0)) not in emitted_aux_dram_bases:
+                raw_aux = _build_layer_aux_dram_bytes(lyr, params)
+                if raw_aux:
+                    aux_base = int(lyr.aux_dram_base)
+                    assert (aux_base % 64) == 0, f"step {lyr.step_idx}: aux_dram_base=0x{aux_base:x} must be 64B aligned"
+                    pad_sz = _align_up(max(2048, len(raw_aux)), 64)
+                    dram_init_records.append((2, aux_base, pad_sz, 0, 0, 0, raw_aux))
+                    emitted_aux_dram_bases.add(aux_base)
+
+            if lyr.op_kind == "CONV2D_STREAM":
+                pin_addr = next((s.pin_l1_addr for s in lyr.shards if s.strip_count > 0), 0) if lyr.l1_pinned else 0
+                raw_len = sum(len(s) for s in strips)
+                pad4 = (4 - (raw_len & 3)) & 3
+                _emit(struct.pack(
+                    "<IIIIII",
+                    lyr.step_idx,
+                    lyr.bias_l1_addr,
+                    len(b_bytes),
+                    lyr.aux_l1_addr,
+                    len(aux_bytes),
+                    1,
+                ))
+                _emit(b_bytes)
+                _emit(aux_bytes)
+                _emit(struct.pack(
+                    "<IIIII",
+                    0xFFFFFFFF,
+                    0,
+                    len(strips),
+                    pin_addr,
+                    raw_len + pad4,
+                ))
+                for s_bytes in strips:
+                    _emit(s_bytes)
+                if pad4:
+                    _emit(b"\x00" * pad4)
+                continue
+
+            _emit(struct.pack(
                 "<IIIIII",
                 lyr.step_idx,
                 lyr.bias_l1_addr,
                 len(b_bytes),
                 lyr.aux_l1_addr,
                 len(aux_bytes),
-                1,
-            )
-            payload += b_bytes
-            payload += aux_bytes
-            payload += struct.pack(
-                "<IIIII",
-                0xFFFFFFFF,
-                0,
-                len(strips),
-                pin_addr,
-                len(blob),
-            )
-            payload += blob
-            continue
+                len(lyr.shards),
+            ))
+            _emit(b_bytes)
+            _emit(aux_bytes)
 
-        payload += struct.pack(
-            "<IIIIII",
-            lyr.step_idx,
-            lyr.bias_l1_addr,
-            len(b_bytes),
-            lyr.aux_l1_addr,
-            len(aux_bytes),
-            len(lyr.shards),
-        )
-        payload += b_bytes
-        payload += aux_bytes
+            for sh in lyr.shards:
+                slice_strips = strips[sh.strip_start : sh.strip_start + sh.strip_count] if sh.strip_count > 0 else []
+                raw_len = sum(len(s) for s in slice_strips)
+                pad4 = (4 - (raw_len & 3)) & 3
+                _emit(struct.pack(
+                    "<IIIII",
+                    sh.tile_idx,
+                    sh.strip_start,
+                    sh.strip_count,
+                    sh.pin_l1_addr,
+                    raw_len + pad4,
+                ))
+                for s_bytes in slice_strips:
+                    _emit(s_bytes)
+                if pad4:
+                    _emit(b"\x00" * pad4)
 
-        for sh in lyr.shards:
-            blob = b"".join(strips[sh.strip_start : sh.strip_start + sh.strip_count]) if sh.strip_count > 0 else b""
-            rem4 = len(blob) & 3
-            if rem4:
-                blob += b"\x00" * (4 - rem4)
-            payload += struct.pack(
-                "<IIIII",
-                sh.tile_idx,
-                sh.strip_start,
-                sh.strip_count,
-                sh.pin_l1_addr,
-                len(blob),
+        for slot in getattr(schedule, "const_param_slots", []) or []:
+            pname = None
+            for k in ("param_name", "param_key", "param", "tensor_name", "name"):
+                cand = slot.get(k)
+                if cand and cand in params:
+                    pname = cand
+                    break
+            if pname is None:
+                raise KeyError(f"const_param_slot missing param in params dict: {slot}")
+            arr = np.asarray(params[pname], dtype=np.float32)
+            base = int(_get_field_any(slot, ("dram_base", "base", "dram_offset"), 0))
+            stride = int(_get_field_any(slot, ("row_stride", "dram_row_stride", "stripe_bytes", "stride"), 0))
+            rps = max(1, int(_get_field_any(slot, ("rows_per_stripe", "dram_rows_per_stripe", "rps"), 1)))
+            h_rows = int(_get_field_any(slot, ("h_rows", "h", "rows", "m"), 0))
+            row_elems = int(_get_field_any(slot, ("row_elems", "cols"), 0))
+            shape = slot.get("shape")
+            if h_rows == 0 or row_elems == 0:
+                sh_use = list(shape) if shape else list(arr.shape)
+                sh_h, sh_w, sh_c = _shape_to_hwc(sh_use)
+                if h_rows == 0:
+                    h_rows = sh_h
+                if row_elems == 0:
+                    row_elems = sh_w * sh_c
+            assert h_rows * row_elems == arr.size, (
+                f"const_param_slot {pname}: h_rows({h_rows}) * row_elems({row_elems}) != size({arr.size})"
             )
-            payload += blob
+            assert stride >= 2048 and (stride % 64) == 0, f"const_param_slot {pname}: stride={stride} violates SYS-1419"
+            assert (base % 64) == 0, f"const_param_slot {pname}: base=0x{base:x} must be 64B aligned"
+            bf16_bytes = np.ascontiguousarray(_bh_pack_bf16_u16(arr).reshape(-1), dtype="<u2").tobytes()
+            dram_init_records.append((1, base, stride, rps, h_rows, row_elems, bf16_bytes))
 
-    sha = hashlib.sha256(payload).digest()
-    header = struct.pack(
-        "<8sIII32s",
-        b"TTATIMG2",
-        2,
-        len(schedule.layers),
-        schedule.active_tiles,
-        sha,
-    )
-    out_path.write_bytes(header + bytes(payload))
-    return sha.hex()
+        if dram_init_records:
+            _emit(struct.pack("<8sI", b"T3DRAM01", len(dram_init_records)))
+            for kind, base, stride, rps, h_rows, row_elems, raw_b in dram_init_records:
+                _emit(struct.pack("<IIIIIII", kind, base, stride, rps, h_rows, row_elems, len(raw_b)))
+                _emit(raw_b)
+
+        digest = sha.digest()
+        f.seek(0)
+        f.write(struct.pack(
+            "<8sIII32s",
+            b"TTATIMG2",
+            2,
+            len(schedule.layers),
+            schedule.active_tiles,
+            digest,
+        ))
+    return digest.hex()
 
 
 def generate_schedule_header(
     schedule: ATSchedule,
     spec: TargetSpec,
     custom_act_codes: Dict[int, int] | None = None,
+    params: Dict[str, np.ndarray] | None = None,
 ) -> str:
     """Generate `model_schedule_gen.h` shared by Persistent Megakernel firmware and host runner."""
     scratch_map = {r.name: r for r in schedule.l1_regions}
@@ -536,14 +752,18 @@ def generate_schedule_header(
         l_is_tier3 = (
             has_tier3_act
             and (
-                l.op_kind in ("CONV2D_STREAM", "FOCUS_S2D")
-                or any(_slot_dram_info(l, s, tmap)[0] for s in ("in", "out", "src1", "res"))
+                l.op_kind in ("CONV2D_STREAM", "FOCUS_S2D", "SLICE", "TRANSPOSE")
+                or bool(getattr(l, "aux_in_dram", False))
+                or any(_slot_dram_info(l, s, tmap)[0] for s in ("in", "out", "src1", "src2", "res"))
             )
         )
         if not l_is_tier3:
             l1_op_mask |= 1 << kcode
             if 8 <= kcode <= 14:
                 has_ext_ops = True
+
+    raw_t3_inputs = list(getattr(schedule, "tier3_inputs", []) or [])
+    raw_t3_outputs = list(getattr(schedule, "tier3_outputs", []) or [])
 
     in_elems = 1
     for d in schedule.input_logical_shape:
@@ -552,14 +772,34 @@ def generate_schedule_header(
     for d in schedule.output_logical_shape:
         out_elems *= d
 
-    in_in_dram, in_dram_base, in_dram_stride, in_dram_rps, in_h, in_w, in_c = _resolve_io_dram_info(
-        schedule, False, in_elems, tmap
-    )
-    out_in_dram, out_dram_base, out_dram_stride, out_dram_rps, out_h, out_w, out_c = _resolve_io_dram_info(
-        schedule, True, out_elems, tmap
-    )
-    in_num_stripes = (in_h + in_dram_rps - 1) // in_dram_rps if in_in_dram else 0
-    out_num_stripes = (out_h + out_dram_rps - 1) // out_dram_rps if out_in_dram else 0
+    single_in = _resolve_io_dram_info(schedule, False, in_elems, tmap)
+    single_out = _resolve_io_dram_info(schedule, True, out_elems, tmap)
+    t3_inputs = _resolve_t3_io_entries(raw_t3_inputs, single_in)
+    t3_outputs = _resolve_t3_io_entries(raw_t3_outputs, single_out)
+
+    if t3_inputs:
+        in_in_dram = True
+        in_dram_base = t3_inputs[0]["dram_base"]
+        in_dram_stride = t3_inputs[0]["row_stride"]
+        in_dram_rps = t3_inputs[0]["rows_per_stripe"]
+        in_h, in_w, in_c = t3_inputs[0]["h"], t3_inputs[0]["w"], t3_inputs[0]["c"]
+        in_num_stripes = t3_inputs[0]["num_stripes"]
+        in_elems = sum(io["elems"] for io in t3_inputs)
+    else:
+        in_in_dram, in_dram_base, in_dram_stride, in_dram_rps, in_h, in_w, in_c = single_in
+        in_num_stripes = (in_h + in_dram_rps - 1) // in_dram_rps if in_in_dram else 0
+
+    if t3_outputs:
+        out_in_dram = True
+        out_dram_base = t3_outputs[0]["dram_base"]
+        out_dram_stride = t3_outputs[0]["row_stride"]
+        out_dram_rps = t3_outputs[0]["rows_per_stripe"]
+        out_h, out_w, out_c = t3_outputs[0]["h"], t3_outputs[0]["w"], t3_outputs[0]["c"]
+        out_num_stripes = t3_outputs[0]["num_stripes"]
+        out_elems = sum(io["elems"] for io in t3_outputs)
+    else:
+        out_in_dram, out_dram_base, out_dram_stride, out_dram_rps, out_h, out_w, out_c = single_out
+        out_num_stripes = (out_h + out_dram_rps - 1) // out_dram_rps if out_in_dram else 0
 
     in_region = scratch_map.get(f"ssa_{schedule.input_tensor}")
     out_region = scratch_map.get(f"ssa_{schedule.output_tensor}")
@@ -657,6 +897,28 @@ def generate_schedule_header(
     extra_in_addrs_init = ", ".join(f"0x{r.addr:08x}u" for r in extra_in_regs) if extra_in_regs else "0u"
     extra_in_bytes_init = ", ".join(f"{r.size}u" for r in extra_in_regs) if extra_in_regs else "0u"
 
+    layers_in_dram = has_tier3_act and (len(schedule.layers) > 64)
+    layers_dram_base = 0
+    if layers_in_dram:
+        s_meta = schedule.summary or {}
+        max_dram_end = max(
+            int(s_meta.get("weight_dram_end", 0)),
+            int(s_meta.get("readonly_dram_end_offset", 0)),
+            int(s_meta.get("dram_act_start_offset", 0))
+            + int(s_meta.get("dram_act_per_channel_bytes", schedule.dram_act_total_bytes)),
+        )
+        for ta in s_meta.get("tier3_activations", []):
+            max_dram_end = max(max_dram_end, int(ta.get("dram_offset", 0)) + int(ta.get("dram_bytes", 0)))
+        for lyr in schedule.layers:
+            if not lyr.l1_pinned:
+                for sh in lyr.shards:
+                    if sh.dram_bytes > 0:
+                        max_dram_end = max(max_dram_end, int(sh.dram_offset) + int(sh.dram_bytes))
+            if lyr.aux_in_dram and lyr.aux_dram_bytes > 0:
+                aux_pad = ((max(2048, int(lyr.aux_dram_bytes)) + 63) // 64) * 64
+                max_dram_end = max(max_dram_end, int(lyr.aux_dram_base) + aux_pad)
+        layers_dram_base = ((max_dram_end + 65535) // 65536) * 65536
+
     lines: List[str] = [
         "// Auto-generated by tt-auturbo Stage 5 (AT-Emit) from AT-Verify-approved ATSchedule.",
         f"// Model: {schedule.model_name} | Target: {schedule.target_id} | Active tiles: {schedule.active_tiles}",
@@ -664,7 +926,7 @@ def generate_schedule_header(
         "#include <stdint.h>",
         '#include "auturbo_fw_abi.h"',
         "",
-        "struct AtLayerDesc {",
+        "struct alignas(64) AtLayerDesc {" if layers_in_dram else "struct AtLayerDesc {",
         "    uint32_t m_logical;",
         "    uint32_t m_padded;",
         "    uint32_t strip_bytes;",
@@ -692,19 +954,32 @@ def generate_schedule_header(
             "    uint32_t out_dram_base;",
             "    uint32_t src1_dram_base;",
             "    uint32_t res_dram_base;",
+            "    uint32_t src2_dram_base;",
+            "    uint32_t aux_dram_base;",
+            "    uint32_t aux_dram_bytes;",
+            "    float scalar_const;",
+            "    float scalar_const2;",
+            "    uint32_t slice_start;",
+            "    uint32_t slice_len;",
+            "    uint32_t slice_src_rows;",
+            "    uint32_t slice_src_cols;",
+            "    uint32_t src1_rows;",
+            "    uint32_t src1_cols;",
+            "    uint32_t batch_views;",
+            "    uint32_t transpose_in_shape[4];",
         ])
     lines.extend([
-        "    uint16_t k_logical;",
-        "    uint16_t k_padded;",
-        "    uint16_t n_logical;",
-        "    uint16_t n_padded;",
+        "    uint32_t k_logical;",
+        "    uint32_t k_padded;",
+        "    uint32_t n_logical;",
+        "    uint32_t n_padded;",
+        "    uint32_t im2col_c_in;",
+        "    uint32_t concat_c0;",
+        "    uint32_t concat_c1;",
+        "    uint32_t out_n_logical[4];",
         "    uint16_t num_q_heads;",
         "    uint16_t num_kv_heads;",
         "    uint16_t head_dim;",
-        "    uint16_t im2col_c_in;",
-        "    uint16_t concat_c0;",
-        "    uint16_t concat_c1;",
-        "    uint16_t out_n_logical[4];",
         "    uint16_t out_strip_end[4];",
         "    uint16_t step_idx;",
     ])
@@ -718,6 +993,8 @@ def generate_schedule_header(
             "    uint16_t out_rows_per_stripe;",
             "    uint16_t src1_rows_per_stripe;",
             "    uint16_t res_rows_per_stripe;",
+            "    uint16_t src2_row_stride_64b;",
+            "    uint16_t src2_rows_per_stripe;",
         ])
     lines.extend([
         "    uint8_t op_kind;",
@@ -761,12 +1038,29 @@ def generate_schedule_header(
             "    uint8_t im2col_dh;",
             "    uint8_t im2col_dw;",
             "    uint8_t dram_weight_replicated;",
+            "    uint8_t src2_in_dram;",
+            "    uint8_t aux_in_dram;",
+            "    uint8_t rope_style;",
+            "    uint8_t slice_dim;",
+            "    uint8_t transpose_perm[4];",
             "    inline uint32_t in_row_stride() const { return uint32_t(in_row_stride_64b) << 6; }",
             "    inline uint32_t out_row_stride() const { return uint32_t(out_row_stride_64b) << 6; }",
             "    inline uint32_t src1_row_stride() const { return uint32_t(src1_row_stride_64b) << 6; }",
             "    inline uint32_t res_row_stride() const { return uint32_t(res_row_stride_64b) << 6; }",
+            "    inline uint32_t src2_row_stride() const { return uint32_t(src2_row_stride_64b) << 6; }",
         ])
     lines.extend([
+        "};",
+        "",
+        "struct AtTier3IoDesc {",
+        "    uint32_t dram_base;",
+        "    uint32_t row_stride;",
+        "    uint32_t rows_per_stripe;",
+        "    uint32_t h;",
+        "    uint32_t w;",
+        "    uint32_t c;",
+        "    uint32_t num_stripes;",
+        "    uint32_t elems;",
         "};",
         "",
         "struct AtTileShard {",
@@ -813,6 +1107,34 @@ def generate_schedule_header(
         f"static constexpr uint32_t AT_MODEL_OUTPUT_W = {out_w}u;",
         f"static constexpr uint32_t AT_MODEL_OUTPUT_C = {out_c}u;",
         f"static constexpr uint32_t AT_MODEL_OUTPUT_NUM_STRIPES = {out_num_stripes}u;",
+        f"#define AT_MODEL_NUM_T3_INPUTS {len(t3_inputs)}u",
+        f"#define AT_MODEL_NUM_T3_OUTPUTS {len(t3_outputs)}u",
+        "[[maybe_unused]] static constexpr AtTier3IoDesc AT_MODEL_T3_INPUTS["
+        + f"{max(1, len(t3_inputs))}"
+        + "] = {"
+        + (
+            ", ".join(
+                f"{{{io['dram_base']:#010x}u, {io['row_stride']}u, {io['rows_per_stripe']}u, "
+                f"{io['h']}u, {io['w']}u, {io['c']}u, {io['num_stripes']}u, {io['elems']}u}}"
+                for io in t3_inputs
+            )
+            if t3_inputs
+            else "{0u, 0u, 1u, 0u, 0u, 0u, 0u, 0u}"
+        )
+        + "};",
+        "[[maybe_unused]] static constexpr AtTier3IoDesc AT_MODEL_T3_OUTPUTS["
+        + f"{max(1, len(t3_outputs))}"
+        + "] = {"
+        + (
+            ", ".join(
+                f"{{{io['dram_base']:#010x}u, {io['row_stride']}u, {io['rows_per_stripe']}u, "
+                f"{io['h']}u, {io['w']}u, {io['c']}u, {io['num_stripes']}u, {io['elems']}u}}"
+                for io in t3_outputs
+            )
+            if t3_outputs
+            else "{0u, 0u, 1u, 0u, 0u, 0u, 0u, 0u}"
+        )
+        + "};",
         f"static constexpr uint32_t AT_MODEL_DRAM_PING_A = 0x{dram_ping_a:08x}u;",
         f"static constexpr uint32_t AT_MODEL_DRAM_PING_B = 0x{dram_ping_b:08x}u;",
         f"static constexpr uint32_t AT_MODEL_DRAM_PING_BYTES = {dram_ping_bytes}u;",
@@ -884,6 +1206,9 @@ def generate_schedule_header(
         "    return {off, ((ch & 0xFu) << 28) | (lyr.dram_bytes & 0x0FFFFFFFu)};",
         "}",
         "",
+        f"#define AT_MODEL_LAYERS_IN_DRAM {1 if layers_in_dram else 0}u",
+        f"static constexpr uint32_t AT_MODEL_LAYERS_DRAM_BASE = 0x{layers_dram_base:08x}u;",
+        "#if !defined(__riscv) || (AT_MODEL_LAYERS_IN_DRAM == 0u)",
         "static constexpr AtLayerDesc AT_MODEL_LAYERS[AT_MODEL_NUM_LAYERS] = {",
     ])
 
@@ -970,19 +1295,60 @@ def generate_schedule_header(
             i_dr, i_base, i_st, i_rps = _slot_dram_info(lyr, "in", tmap)
             o_dr, o_base, o_st, o_rps = _slot_dram_info(lyr, "out", tmap)
             s1_dr, s1_base, s1_st, s1_rps = _slot_dram_info(lyr, "src1", tmap)
+            s2_dr, s2_base, s2_st, s2_rps = _slot_dram_info(lyr, "src2", tmap)
             r_dr, r_base, r_st, r_rps = _slot_dram_info(lyr, "res", tmap)
+            aux_dr = bool(getattr(lyr, "aux_in_dram", False))
+            aux_base = int(getattr(lyr, "aux_dram_base", 0)) if aux_dr else 0
+            aux_b = int(getattr(lyr, "aux_dram_bytes", 0)) if aux_dr else 0
+            if aux_dr and params is not None:
+                raw_aux_b = len(_build_layer_aux_dram_bytes(lyr, params))
+                if raw_aux_b > 0:
+                    aux_b = raw_aux_b
+            sc_c0 = float(getattr(lyr, "scalar_const", 0.0))
+            sc_c1 = float(getattr(lyr, "scalar_const2", 0.0))
+            sl_dim = int(getattr(lyr, "slice_dim", 0))
+            sl_start = int(getattr(lyr, "slice_start", 0))
+            sl_len = int(getattr(lyr, "slice_len", 0))
+            sl_rows = int(getattr(lyr, "slice_src_rows", 0))
+            sl_cols = int(getattr(lyr, "slice_src_cols", 0))
+            s1_rows = int(getattr(lyr, "src1_rows", 0))
+            s1_cols = int(getattr(lyr, "src1_cols", 0))
+            b_views = max(1, int(getattr(lyr, "batch_views", 1)))
+            r_style = _rope_style_code(getattr(lyr, "rope_style", "THETA"))
+
+            raw_tshape = [int(x) for x in (getattr(lyr, "transpose_in_shape", []) or [])]
+            raw_tperm = [int(x) for x in (getattr(lyr, "transpose_perm", []) or [])]
+            if raw_tshape and raw_tperm:
+                nd = min(len(raw_tshape), len(raw_tperm), 4)
+                pad_n = 4 - nd
+                tshape4 = ([1] * pad_n) + raw_tshape[:nd]
+                tperm4 = list(range(pad_n)) + [p + pad_n for p in raw_tperm[:nd]]
+            else:
+                tshape4 = [1, 1, 1, 1]
+                tperm4 = [0, 1, 2, 3]
+
             dh_v = max(1, int(_get_field_any(lyr, ("conv_dh", "im2col_dh", "dilation_h"), 1)))
             dw_v = max(1, int(_get_field_any(lyr, ("conv_dw", "im2col_dw", "dilation_w"), 1)))
-            for label, st_v in (("in", i_st), ("out", o_st), ("src1", s1_st), ("res", r_st)):
+            for label, st_v in (("in", i_st), ("out", o_st), ("src1", s1_st), ("src2", s2_st), ("res", r_st)):
                 assert (st_v >> 6) <= 0xFFFF, f"step {lyr.step_idx} {label}_row_stride {st_v} exceeds uint16_t*64"
-            t3_u32 = f"0x{i_base:08x}u, 0x{o_base:08x}u, 0x{s1_base:08x}u, 0x{r_base:08x}u, "
+            t3_u32 = (
+                f"0x{i_base:08x}u, 0x{o_base:08x}u, 0x{s1_base:08x}u, 0x{r_base:08x}u, "
+                f"0x{s2_base:08x}u, 0x{aux_base:08x}u, {aux_b}u, "
+                f"{sc_c0:.8e}f, {sc_c1:.8e}f, "
+                f"{sl_start}u, {sl_len}u, {sl_rows}u, {sl_cols}u, "
+                f"{s1_rows}u, {s1_cols}u, {b_views}u, "
+                f"{{{tshape4[0]}u, {tshape4[1]}u, {tshape4[2]}u, {tshape4[3]}u}}, "
+            )
             t3_u16 = (
                 f"{i_st >> 6}u, {o_st >> 6}u, {s1_st >> 6}u, {r_st >> 6}u, "
                 f"{i_rps}u, {o_rps}u, {s1_rps}u, {r_rps}u, "
+                f"{s2_st >> 6}u, {s2_rps}u, "
             )
             t3_u8 = (
                 f", {1 if i_dr else 0}u, {1 if o_dr else 0}u, {1 if s1_dr else 0}u, {1 if r_dr else 0}u, "
-                f"{dh_v}u, {dw_v}u, {dram_w_rep}u"
+                f"{dh_v}u, {dw_v}u, {dram_w_rep}u, "
+                f"{1 if s2_dr else 0}u, {1 if aux_dr else 0}u, {r_style}u, {sl_dim}u, "
+                f"{{{tperm4[0]}u, {tperm4[1]}u, {tperm4[2]}u, {tperm4[3]}u}}"
             )
         c0_emit = lyr.concat_c0
         c1_emit = lyr.concat_c1
@@ -1006,8 +1372,8 @@ def generate_schedule_header(
                     if ph_o > 0 and pw_o > 0 and ph_o * pw_o == m_b_val:
                         hb_val, wb_val = ph_o, pw_o
                         break
-            c0_emit = min(65535, hb_val)
-            c1_emit = min(65535, wb_val)
+            c0_emit = max(0, int(hb_val))
+            c1_emit = max(0, int(wb_val))
         lines.append(
             f"    {{{lyr.m_logical}u, {lyr.m_padded}u, {sb}u, {lyr.norm_eps:.8e}f, "
             f"0x{lyr.input_l1_addr:08x}u, 0x{lyr.output_l1_addr:08x}u, "
@@ -1020,9 +1386,9 @@ def generate_schedule_header(
             f"0x{dram_base:08x}u, {dram_bytes}u, "
             f"{t3_u32}"
             f"{lyr.k_logical}u, {lyr.k_padded}u, {lyr.n_logical}u, {lyr.n_padded}u, "
-            f"{lyr.num_q_heads}u, {lyr.num_kv_heads}u, {lyr.head_dim}u, "
             f"{lyr.im2col_c_in}u, {c0_emit}u, {c1_emit}u, "
             f"{{{out_ns[0]}u, {out_ns[1]}u, {out_ns[2]}u, {out_ns[3]}u}}, "
+            f"{lyr.num_q_heads}u, {lyr.num_kv_heads}u, {lyr.head_dim}u, "
             f"{{{strip_ends[0]}u, {strip_ends[1]}u, {strip_ends[2]}u, {strip_ends[3]}u}}, "
             f"{lyr.step_idx}u, "
             f"{t3_u16}"
@@ -1045,11 +1411,14 @@ def generate_schedule_header(
             f"{1 if getattr(lyr, 'post_res_act', False) else 0}u{t3_u8}}},"
         )
     lines.append("};")
+    lines.append("#endif")
     lines.append("")
-    if has_tier3_act:
-        lines.append('static_assert(sizeof(AtLayerDesc) <= 200u, "AtLayerDesc exceeds 200 B");')
+    if layers_in_dram:
+        lines.append('static_assert(sizeof(AtLayerDesc) <= 320u && (sizeof(AtLayerDesc) & 63u) == 0u, "AtLayerDesc 64B stride for DRAM streaming");')
+    elif has_tier3_act:
+        lines.append('static_assert(sizeof(AtLayerDesc) <= 300u, "AtLayerDesc exceeds 300 B");')
     else:
-        lines.append('static_assert(sizeof(AtLayerDesc) <= 164u, "AtLayerDesc exceeds 164 B");')
+        lines.append('static_assert(sizeof(AtLayerDesc) <= 184u, "AtLayerDesc exceeds 184 B");')
     lines.append('static_assert(AT_MODEL_NUM_LAYERS > 0u, "model must have at least one step");')
     lines.append(f'static_assert(AT_MODEL_ACTIVE_TILES <= {spec.grid.usable_tiles}u, "active tiles exceed target");')
     lines.append('static_assert(AT_MODEL_X_TILED_ADDR >= AT_SCRATCH_ADDR, "x_tiled inside scratch");')
@@ -1124,7 +1493,22 @@ struct LayerWeights {
     std::vector<ShardBlob> shards;
 };
 
-std::vector<LayerWeights> load_ttimg(const std::string &path) {
+struct DramInitBlob {
+    uint32_t kind = 0; // 1 = row-striped BF16, 2 = replicated 8-ch raw (aux_dram)
+    uint32_t dram_base = 0;
+    uint32_t row_stride = 0;
+    uint32_t rows_per_stripe = 0;
+    uint32_t h_rows = 0;
+    uint32_t row_elems = 0;
+    std::vector<uint8_t> bytes;
+};
+
+struct TtimgData {
+    std::vector<LayerWeights> layers;
+    std::vector<DramInitBlob> dram_inits;
+};
+
+TtimgData load_ttimg(const std::string &path) {
     std::ifstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("cannot open ttimg: " + path);
     char magic[8] = {};
@@ -1139,7 +1523,8 @@ std::vector<LayerWeights> load_ttimg(const std::string &path) {
         nlayers != AT_MODEL_NUM_LAYERS || active != AT_MODEL_ACTIVE_TILES) {
         throw std::runtime_error("ttimg v2 header mismatch with compiled schedule");
     }
-    std::vector<LayerWeights> out(nlayers);
+    TtimgData img;
+    img.layers.resize(nlayers);
     for (uint32_t l = 0u; l < nlayers; ++l) {
         uint32_t step = 0, b_addr = 0, b_bytes = 0, a_addr = 0, a_bytes = 0, nshards = 0;
         f.read(reinterpret_cast<char *>(&step), 4);
@@ -1148,19 +1533,19 @@ std::vector<LayerWeights> load_ttimg(const std::string &path) {
         f.read(reinterpret_cast<char *>(&a_addr), 4);
         f.read(reinterpret_cast<char *>(&a_bytes), 4);
         f.read(reinterpret_cast<char *>(&nshards), 4);
-        out[l].bias_l1_addr = b_addr;
+        img.layers[l].bias_l1_addr = b_addr;
         if (b_bytes > 0u) {
-            out[l].bias.resize(b_bytes / 4u);
-            f.read(reinterpret_cast<char *>(out[l].bias.data()), std::streamsize(b_bytes));
+            img.layers[l].bias.resize(b_bytes / 4u);
+            f.read(reinterpret_cast<char *>(img.layers[l].bias.data()), std::streamsize(b_bytes));
         }
-        out[l].aux_l1_addr = a_addr;
+        img.layers[l].aux_l1_addr = a_addr;
         if (a_bytes > 0u) {
-            out[l].aux.resize(a_bytes / 4u);
-            f.read(reinterpret_cast<char *>(out[l].aux.data()), std::streamsize(a_bytes));
+            img.layers[l].aux.resize(a_bytes / 4u);
+            f.read(reinterpret_cast<char *>(img.layers[l].aux.data()), std::streamsize(a_bytes));
         }
-        out[l].shards.resize(nshards);
+        img.layers[l].shards.resize(nshards);
         for (uint32_t s = 0u; s < nshards; ++s) {
-            ShardBlob &sb = out[l].shards[s];
+            ShardBlob &sb = img.layers[l].shards[s];
             uint32_t nbytes = 0;
             f.read(reinterpret_cast<char *>(&sb.tile_idx), 4);
             f.read(reinterpret_cast<char *>(&sb.strip_start), 4);
@@ -1173,7 +1558,32 @@ std::vector<LayerWeights> load_ttimg(const std::string &path) {
             }
         }
     }
-    return out;
+    if (f.peek() != std::char_traits<char>::eof()) {
+        char t3_magic[8] = {};
+        uint32_t n_inits = 0u;
+        f.read(t3_magic, 8);
+        f.read(reinterpret_cast<char *>(&n_inits), 4);
+        if (std::memcmp(t3_magic, "T3DRAM01", 8) != 0) {
+            throw std::runtime_error("unexpected trailing ttimg block magic");
+        }
+        img.dram_inits.resize(n_inits);
+        for (uint32_t i = 0u; i < n_inits; ++i) {
+            DramInitBlob &di = img.dram_inits[i];
+            uint32_t nbytes = 0u;
+            f.read(reinterpret_cast<char *>(&di.kind), 4);
+            f.read(reinterpret_cast<char *>(&di.dram_base), 4);
+            f.read(reinterpret_cast<char *>(&di.row_stride), 4);
+            f.read(reinterpret_cast<char *>(&di.rows_per_stripe), 4);
+            f.read(reinterpret_cast<char *>(&di.h_rows), 4);
+            f.read(reinterpret_cast<char *>(&di.row_elems), 4);
+            f.read(reinterpret_cast<char *>(&nbytes), 4);
+            di.bytes.resize(nbytes);
+            if (nbytes > 0u) {
+                f.read(reinterpret_cast<char *>(di.bytes.data()), std::streamsize(nbytes));
+            }
+        }
+    }
+    return img;
 }
 
 void unpack_strip_face_srca(const uint8_t *strip, size_t kt, size_t k, uint32_t fmt, uint32_t a[16][16]) {
@@ -1234,10 +1644,11 @@ void unpack_strip_face_srca(const uint8_t *strip, size_t kt, size_t k, uint32_t 
     }
 }
 
-// Flat 1.5 MiB L1-mirrored Bit-Exact Host Device Proxy covering all 5 orthogonal opcodes.
+// Flat 1.5 MiB L1-mirrored Bit-Exact Host Device Proxy covering all orthogonal opcodes.
 std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
-                                       const std::vector<LayerWeights> &weights,
+                                       const TtimgData &ttimg,
                                        uint32_t loops = 1u) {
+    const auto &weights = ttimg.layers;
     std::vector<uint8_t> l1(AT_L1_END, 0u);
     auto l1_f32 = [&](uint32_t addr) -> float * {
         return reinterpret_cast<float *>(l1.data() + addr);
@@ -1245,15 +1656,32 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
 
 #if AT_MODEL_HAS_TIER3_ACT
     std::unordered_map<uint32_t, std::vector<uint16_t>> dram_act_store;
+    std::unordered_map<uint32_t, std::vector<uint8_t>> dram_aux_store;
+    for (const auto &di : ttimg.dram_inits) {
+        if (di.kind == 1u) {
+            std::vector<uint16_t> buf(di.bytes.size() / 2u, 0u);
+            if (!di.bytes.empty()) {
+                std::memcpy(buf.data(), di.bytes.data(), di.bytes.size());
+            }
+            dram_act_store[di.dram_base] = std::move(buf);
+        } else if (di.kind == 2u) {
+            dram_aux_store[di.dram_base] = di.bytes;
+        }
+    }
 #endif
     if constexpr (AT_MODEL_INPUT_IN_DRAM == 1u) {
 #if AT_MODEL_HAS_TIER3_ACT
-        std::vector<uint16_t> in_bf16(AT_MODEL_INPUT_ELEMS, 0u);
-#pragma omp parallel for schedule(static) if (AT_MODEL_INPUT_ELEMS >= 1024u)
-        for (size_t i = 0; i < AT_MODEL_INPUT_ELEMS; ++i) {
-            in_bf16[i] = at_bh_pack_bf16(input[i]);
+        size_t in_off = 0;
+        for (uint32_t io_i = 0u; io_i < AT_MODEL_NUM_T3_INPUTS; ++io_i) {
+            const AtTier3IoDesc &io = AT_MODEL_T3_INPUTS[io_i];
+            std::vector<uint16_t> in_bf16(io.elems, 0u);
+#pragma omp parallel for schedule(static) if (io.elems >= 1024u)
+            for (size_t i = 0; i < io.elems; ++i) {
+                in_bf16[i] = at_bh_pack_bf16(input[in_off + i]);
+            }
+            dram_act_store[io.dram_base] = std::move(in_bf16);
+            in_off += io.elems;
         }
-        dram_act_store[AT_MODEL_INPUT_DRAM_BASE] = std::move(in_bf16);
 #endif
     } else {
         std::memcpy(l1.data() + AT_MODEL_INPUT_L1_ADDR, input.data(), AT_MODEL_INPUT_BYTES);
@@ -1297,10 +1725,765 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
         const bool is_tier3_step =
             (lyr.op_kind == AT_KOP_CONV2D_STREAM) ||
             (lyr.op_kind == AT_KOP_FOCUS_S2D) ||
+            (lyr.op_kind == AT_KOP_SLICE) ||
+            (lyr.op_kind == AT_KOP_TRANSPOSE) ||
             (lyr.in_in_dram != 0u) || (lyr.out_in_dram != 0u) ||
-            (lyr.src1_in_dram != 0u) || (lyr.res_in_dram != 0u);
+            (lyr.src1_in_dram != 0u) || (lyr.src2_in_dram != 0u) ||
+            (lyr.res_in_dram != 0u) || (lyr.aux_in_dram != 0u);
         if (is_tier3_step) {
-            if (lyr.op_kind == AT_KOP_CONV2D_STREAM) {
+            if (lyr.op_kind == AT_KOP_LINEAR_FUSED) {
+                const uint32_t m_log = lyr.m_logical;
+                const uint32_t k_log = lyr.k_logical;
+                const uint32_t k_pad = lyr.k_padded;
+                const uint32_t n_log = lyr.n_logical;
+                const uint32_t kt = k_pad / 16u;
+                const uint32_t n_strips = lyr.n_padded / 16u;
+                const bool in_dram = (lyr.in_in_dram != 0u);
+                const bool out_dram = (lyr.out_in_dram != 0u);
+                const bool res_dram = (lyr.res_in_dram != 0u);
+                const bool has_res = res_dram || (lyr.residual_l1_addr != 0u);
+                const bool is_gu = (lyr.activation == AT_ACT_SWIGLU_GU || lyr.activation == AT_ACT_GEGLU_GU ||
+                                    lyr.activation >= AT_ACT_CUSTOM_DUAL_BASE);
+                const bool split_k = (kt > 256u) && (kt * 8u * 32u > AT_MODEL_X_TILED_BYTES);
+                const bool hw_sfpu_act = (!split_k) && (lyr.bias_l1_addr == 0u) && (lyr.post_res_act == 0u) &&
+                                         (lyr.activation != AT_ACT_NONE);
+                const uint16_t *in_bf16 = in_dram ? dram_act_store.at(lyr.in_dram_base).data() : nullptr;
+                const float *in_f32 = (!in_dram) ? l1_f32(lyr.input_l1_addr) : nullptr;
+                const uint16_t *res_bf16 = res_dram ? dram_act_store.at(lyr.res_dram_base).data() : nullptr;
+                const float *res_f32 = (!res_dram && lyr.residual_l1_addr != 0u) ? l1_f32(lyr.residual_l1_addr) : nullptr;
+                const float *norm_gamma = nullptr;
+                const float *norm_beta = nullptr;
+                if (lyr.aux_in_dram != 0u && lyr.aux_dram_bytes > 0u) {
+                    const auto &ab = dram_aux_store.at(lyr.aux_dram_base);
+                    if (lyr.aux_dram_bytes >= k_log * 4u && ab.size() >= k_log * 4u) {
+                        norm_gamma = reinterpret_cast<const float *>(ab.data());
+                    }
+                    if (lyr.aux_dram_bytes >= 2u * k_log * 4u && ab.size() >= 2u * k_log * 4u) {
+                        norm_beta = reinterpret_cast<const float *>(ab.data()) + k_log;
+                    }
+                } else if (lyr.aux_l1_addr != 0u) {
+                    norm_gamma = l1_f32(lyr.aux_l1_addr);
+                }
+
+                std::vector<uint16_t> x_bf16(size_t(m_log) * k_pad, 0u);
+#pragma omp parallel for schedule(static) if (m_log >= 8u)
+                for (uint32_t r = 0u; r < m_log; ++r) {
+                    uint16_t *dst_b = x_bf16.data() + size_t(r) * k_pad;
+                    if (in_dram) {
+                        const uint16_t *src_b = in_bf16 + size_t(r) * k_log;
+                        if (lyr.pre_norm != AT_NORM_NONE) {
+                            at_norm_bf16_row(src_b, dst_b, k_log, lyr.pre_norm, lyr.norm_eps, norm_gamma, norm_beta);
+                        } else {
+                            std::memcpy(dst_b, src_b, size_t(k_log) * 2u);
+                        }
+                    } else {
+                        const float *src_f = in_f32 + size_t(r) * k_log;
+                        if (lyr.pre_norm == AT_NORM_LAYERNORM) {
+                            at_layernorm_pack_bf16(src_f, dst_b, k_log, lyr.norm_eps);
+                        } else if (lyr.pre_norm == AT_NORM_RMSNORM) {
+                            at_rmsnorm_pack_bf16(src_f, dst_b, k_log, lyr.norm_eps);
+                        } else {
+                            for (uint32_t k = 0u; k < k_log; ++k) dst_b[k] = at_pack_bf16(src_f[k]);
+                        }
+                    }
+                    if (lyr.bias_in_k != 0u) dst_b[k_log] = 0x3F80u;
+                }
+
+                const size_t slot_stride = is_gu ? (2u * size_t(lyr.strip_bytes)) : size_t(lyr.strip_bytes);
+                std::vector<const uint8_t *> strip_g(n_strips, nullptr);
+                std::vector<const uint8_t *> strip_u(n_strips, nullptr);
+                for (const auto &sh_b : lw.shards) {
+                    if (sh_b.strip_count == 0u) continue;
+                    for (uint32_t s = 0u; s < sh_b.strip_count; ++s) {
+                        const uint32_t g_s = sh_b.strip_start + s;
+                        if (g_s < n_strips && strip_g[g_s] == nullptr) {
+                            strip_g[g_s] = sh_b.bytes.data() + size_t(s) * slot_stride;
+                            if (is_gu) strip_u[g_s] = strip_g[g_s] + lyr.strip_bytes;
+                        }
+                    }
+                }
+
+                std::vector<uint16_t> out_bf16(out_dram ? (size_t(m_log) * n_log) : 0u, 0u);
+                float *out_f32 = (!out_dram) ? l1_f32(lyr.output_l1_addr) : nullptr;
+                const size_t n_rchunks = (size_t(m_log) + 15u) / 16u;
+                const size_t n_tasks = size_t(n_strips) * n_rchunks;
+#pragma omp parallel for schedule(static) if (n_tasks >= 2u)
+                for (size_t task = 0; task < n_tasks; ++task) {
+                    const uint32_t g_s = uint32_t(task / n_rchunks);
+                    const uint32_t r0 = uint32_t((task - size_t(g_s) * n_rchunks) * 16u);
+                    const uint32_t rb = (m_log - r0 < 16u) ? (m_log - r0) : 16u;
+                    uint32_t a_face[16][16];
+                    uint32_t b_row[16];
+                    float acc_g[16][16] = {};
+                    float acc_u[16][16] = {};
+                    if (!split_k) {
+                        uint32_t dst_g[16][16] = {};
+                        uint32_t dst_u[16][16] = {};
+                        for (uint32_t k = 0u; k < kt; ++k) {
+                            unpack_strip_face_srca(strip_g[g_s], kt, k, lyr.weight_format, a_face);
+                            for (uint32_t lr = 0u; lr < rb; ++lr) {
+                                const uint16_t *xr = x_bf16.data() + size_t(r0 + lr) * k_pad + size_t(k) * 16u;
+                                for (uint32_t i = 0u; i < 16u; ++i) b_row[i] = uint32_t(xr[i]) << 3;
+                                for (uint32_t ph = 0u; ph < lyr.fidelity; ++ph) {
+                                    tt_mvmul_row_phase(a_face, b_row, ph, dst_g[lr]);
+                                }
+                            }
+                        }
+                        if (is_gu) {
+                            for (uint32_t k = 0u; k < kt; ++k) {
+                                unpack_strip_face_srca(strip_u[g_s], kt, k, lyr.weight_format, a_face);
+                                for (uint32_t lr = 0u; lr < rb; ++lr) {
+                                    const uint16_t *xr = x_bf16.data() + size_t(r0 + lr) * k_pad + size_t(k) * 16u;
+                                    for (uint32_t i = 0u; i < 16u; ++i) b_row[i] = uint32_t(xr[i]) << 3;
+                                    for (uint32_t ph = 0u; ph < lyr.fidelity; ++ph) {
+                                        tt_mvmul_row_phase(a_face, b_row, ph, dst_u[lr]);
+                                    }
+                                }
+                            }
+                        }
+                        for (uint32_t lr = 0u; lr < rb; ++lr) {
+                            for (uint32_t i = 0u; i < 16u; ++i) {
+                                acc_g[lr][i] = q4_float(dst_g[lr][i]);
+                                acc_u[lr][i] = q4_float(dst_u[lr][i]);
+                            }
+                        }
+                    } else {
+                        for (uint32_t kb = 0u; kb < kt; kb += 256u) {
+                            const uint32_t kc = (kt - kb < 256u) ? (kt - kb) : 256u;
+                            uint32_t dst_g[16][16] = {};
+                            for (uint32_t kl = 0u; kl < kc; ++kl) {
+                                unpack_strip_face_srca(strip_g[g_s], kt, kb + kl, lyr.weight_format, a_face);
+                                for (uint32_t lr = 0u; lr < rb; ++lr) {
+                                    const uint16_t *xr = x_bf16.data() + size_t(r0 + lr) * k_pad + size_t(kb + kl) * 16u;
+                                    for (uint32_t i = 0u; i < 16u; ++i) b_row[i] = uint32_t(xr[i]) << 3;
+                                    for (uint32_t ph = 0u; ph < lyr.fidelity; ++ph) {
+                                        tt_mvmul_row_phase(a_face, b_row, ph, dst_g[lr]);
+                                    }
+                                }
+                            }
+                            for (uint32_t lr = 0u; lr < rb; ++lr) {
+                                for (uint32_t i = 0u; i < 16u; ++i) {
+                                    const float p = q4_float(dst_g[lr][i]);
+                                    acc_g[lr][i] = (kb == 0u) ? p : q4_add(acc_g[lr][i], p);
+                                }
+                            }
+                            if (is_gu) {
+                                uint32_t dst_u[16][16] = {};
+                                for (uint32_t kl = 0u; kl < kc; ++kl) {
+                                    unpack_strip_face_srca(strip_u[g_s], kt, kb + kl, lyr.weight_format, a_face);
+                                    for (uint32_t lr = 0u; lr < rb; ++lr) {
+                                        const uint16_t *xr = x_bf16.data() + size_t(r0 + lr) * k_pad + size_t(kb + kl) * 16u;
+                                        for (uint32_t i = 0u; i < 16u; ++i) b_row[i] = uint32_t(xr[i]) << 3;
+                                        for (uint32_t ph = 0u; ph < lyr.fidelity; ++ph) {
+                                            tt_mvmul_row_phase(a_face, b_row, ph, dst_u[lr]);
+                                        }
+                                    }
+                                }
+                                for (uint32_t lr = 0u; lr < rb; ++lr) {
+                                    for (uint32_t i = 0u; i < 16u; ++i) {
+                                        const float p = q4_float(dst_u[lr][i]);
+                                        acc_u[lr][i] = (kb == 0u) ? p : q4_add(acc_u[lr][i], p);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for (uint32_t lr = 0u; lr < rb; ++lr) {
+                        const uint32_t r = r0 + lr;
+                        for (uint32_t i = 0u; i < 16u; ++i) {
+                            const uint32_t c_idx = g_s * 16u + i;
+                            if (c_idx >= n_log) continue;
+                            float v = acc_g[lr][i];
+                            if (!split_k && is_gu) {
+                                const float vu = acc_u[lr][i];
+                                if (lyr.activation == AT_ACT_SWIGLU_GU) v = at_sfpu_swiglu_host_exact(v, vu);
+                                else if (lyr.activation == AT_ACT_GEGLU_GU) v = at_sfpu_geglu_host_exact(v, vu);
+                                else v = at_sfpu_custom_host_dual(lyr.activation, v, vu);
+                            } else if (hw_sfpu_act) {
+                                if (lyr.activation == AT_ACT_GELU) v = at_sfpu_gelu_tanh_host_exact(v);
+                                else if (lyr.activation == AT_ACT_SILU) v = at_sfpu_silu_host_exact(v);
+                                else if (lyr.activation == AT_ACT_RELU) v = at_sfpu_relu_host_exact(v);
+                                else if (lyr.activation >= AT_ACT_CUSTOM_UNARY_BASE) v = at_sfpu_custom_host_unary(lyr.activation, v);
+                            } else if (split_k && is_gu) {
+                                const uint32_t gm = (lyr.activation == AT_ACT_SWIGLU_GU) ? 1u : 2u;
+                                v = at_gated_eval_f32(v, acc_u[lr][i], gm);
+                            } else {
+                                if (!lw.bias.empty()) v = q4_add(v, lw.bias[c_idx]);
+                                if (lyr.post_res_act == 0u) v = at_apply_activation(v, lyr.activation);
+                            }
+                            const size_t off = size_t(r) * n_log + c_idx;
+                            if (out_dram) {
+                                uint16_t y16 = at_bh_pack_bf16(v);
+                                if (has_res) {
+                                    const float rv = res_dram ? at_bf16_to_f32(res_bf16[off]) : res_f32[off];
+                                    float v2 = q4_add(at_bf16_to_f32(y16), rv);
+                                    if (lyr.post_res_act != 0u) v2 = at_apply_activation(v2, lyr.activation);
+                                    y16 = at_bh_pack_bf16(v2);
+                                }
+                                out_bf16[off] = y16;
+                            } else {
+                                if (has_res) {
+                                    const float rv = res_dram ? at_bf16_to_f32(res_bf16[off]) : res_f32[off];
+                                    v = q4_add(v, rv);
+                                }
+                                if (lyr.post_res_act != 0u) v = at_apply_activation(v, lyr.activation);
+                                out_f32[off] = v;
+                            }
+                        }
+                    }
+                }
+                if (out_dram) dram_act_store[lyr.out_dram_base] = std::move(out_bf16);
+            } else if (lyr.op_kind == AT_KOP_FLASH_ATTN) {
+                const uint32_t seq_q = lyr.m_logical;
+                const uint32_t seq_kv = (lyr.src1_rows > 0u)
+                                            ? lyr.src1_rows
+                                            : ((lyr.k_logical > 0u) ? lyr.k_logical
+                                                                    : ((lyr.im2col_h_in > 0u) ? lyr.im2col_h_in : lyr.m_logical));
+                const uint32_t hq = lyr.num_q_heads ? lyr.num_q_heads : 1u;
+                const uint32_t hkv = lyr.num_kv_heads ? lyr.num_kv_heads : hq;
+                const uint32_t dh = lyr.head_dim ? lyr.head_dim : (lyr.n_logical / hq);
+                const uint32_t q_row_elems = hq * dh;
+                const uint32_t kv_row_elems = hkv * dh;
+                const bool causal = (lyr.causal != 0u);
+                const float scale = lyr.attn_scale;
+                const bool q_dram = (lyr.in_in_dram != 0u);
+                const bool k_dram = (lyr.src1_in_dram != 0u);
+                const bool v_dram = (lyr.src2_in_dram != 0u);
+                const bool out_dram = (lyr.out_in_dram != 0u);
+                const uint16_t *q16 = q_dram ? dram_act_store.at(lyr.in_dram_base).data() : nullptr;
+                const float *q32 = (!q_dram) ? l1_f32(lyr.input_l1_addr) : nullptr;
+                const uint16_t *k16 = k_dram ? dram_act_store.at(lyr.src1_dram_base).data() : nullptr;
+                const float *k32 = (!k_dram) ? l1_f32(lyr.src1_l1_addr) : nullptr;
+                const uint16_t *v16 = v_dram ? dram_act_store.at(lyr.src2_dram_base).data() : nullptr;
+                const float *v32 = (!v_dram) ? l1_f32(lyr.src2_l1_addr) : nullptr;
+                std::vector<uint16_t> out_bf16(out_dram ? (size_t(seq_q) * q_row_elems) : 0u, 0u);
+                float *out_f32 = (!out_dram) ? l1_f32(lyr.output_l1_addr) : nullptr;
+
+                const uint32_t dh_kt = ((dh + 63u) / 64u) * 4u;
+                const uint32_t d_strips = (dh + 15u) >> 4;
+                const uint32_t d_pad = d_strips << 4;
+                const bool fpu_ok = (dh > 0u) && (dh <= 256u) && (seq_kv >= 16u) &&
+                                    (AT_MODEL_X_TILED_BYTES >= dh_kt * 8u * 32u) &&
+                                    (AT_MODEL_STRIP_OUT_BYTES >= 4u * 8u * 64u);
+                const bool use_hw_sfpu = fpu_ok && (lyr.attn_fpu != 0u) && (AT_MODEL_STRIP_OUT_BYTES >= 6u * 8u * 64u);
+                const uint32_t scale_bits = q4_bits(scale);
+
+                if (fpu_ok) {
+#pragma omp parallel for schedule(static) if (hq * seq_q >= 16u)
+                    for (uint32_t task = 0u; task < hq * seq_q; ++task) {
+                        const uint32_t qh = task / seq_q;
+                        const uint32_t qi = task - qh * seq_q;
+                        const uint32_t kvh = (qh * hkv) / hq;
+                        std::vector<uint16_t> q_row(dh_kt * 16u, 0u);
+                        for (uint32_t d = 0u; d < dh; ++d) {
+                            const size_t qo = size_t(qi) * q_row_elems + qh * dh + d;
+                            q_row[d] = q_dram ? q16[qo] : at_pack_bf16(q32[qo]);
+                        }
+                        std::vector<float> o_acc(d_pad, 0.0f);
+                        float m_acc = -1.0e30f;
+                        float l_acc = 0.0f;
+                        const uint32_t lim = causal ? ((qi + 1u < seq_kv) ? (qi + 1u) : seq_kv) : seq_kv;
+                        uint32_t a_face[16][16];
+                        uint32_t b_row[16];
+                        for (uint32_t kb = 0u; kb < lim; kb += 64u) {
+                            const uint32_t vk = (lim - kb < 64u) ? (lim - kb) : 64u;
+                            const uint32_t k_strips = (vk + 15u) >> 4;
+                            const bool full_unmasked =
+                                use_hw_sfpu && (vk == 64u || (!causal && (vk & 15u) == 0u)) &&
+                                (!causal || (kb + 64u <= qi));
+                            std::vector<uint16_t> kw(size_t(k_strips) * dh_kt * 256u, 0u);
+                            for (uint32_t n = 0u; n < vk; ++n) {
+                                const uint32_t ks = n >> 4;
+                                const uint32_t n_loc = n & 15u;
+                                const size_t ko_base = size_t(kb + n) * kv_row_elems + kvh * dh;
+                                for (uint32_t d = 0u; d < dh; ++d) {
+                                    kw[((ks * dh_kt + (d >> 4)) << 8) + ((d & 15u) << 4) + n_loc] =
+                                        k_dram ? k16[ko_base + d] : at_pack_bf16(k32[ko_base + d]);
+                                }
+                            }
+                            float mb = -1.0e30f;
+                            float lb = 0.0f;
+                            uint16_t p_row[64] = {};
+                            if (full_unmasked) {
+                                uint32_t s_bits[64] = {};
+                                for (uint32_t ks = 0u; ks < k_strips; ++ks) {
+                                    const uint8_t *strip = reinterpret_cast<const uint8_t *>(kw.data() + size_t(ks) * dh_kt * 256u);
+                                    uint32_t dst[16] = {};
+                                    for (uint32_t k = 0u; k < dh_kt; ++k) {
+                                        unpack_strip_face_srca(strip, dh_kt, k, AT_FMT_BF16, a_face);
+                                        for (uint32_t i = 0u; i < 16u; ++i) b_row[i] = uint32_t(q_row[k * 16u + i]) << 3;
+                                        for (uint32_t ph = 0u; ph < 2u; ++ph) tt_mvmul_row_phase(a_face, b_row, ph, dst);
+                                    }
+                                    for (uint32_t i = 0u; i < 16u; ++i) {
+                                        s_bits[ks * 16u + i] = q4_sfpu_mul(dst[i], scale_bits);
+                                    }
+                                }
+                                uint32_t mb_b = at_sfpu_reduce_max_16_host_exact(&s_bits[0]);
+                                for (uint32_t ks = 1u; ks < k_strips; ++ks) {
+                                    const uint32_t mk = at_sfpu_reduce_max_16_host_exact(&s_bits[ks * 16u]);
+                                    mb_b = at_sfpu_max_bits(mk, mb_b);
+                                }
+                                mb = q4_float(mb_b);
+                                uint32_t lb_b = 0u;
+                                for (uint32_t ks = 0u; ks < k_strips; ++ks) {
+                                    uint32_t pe[16];
+                                    for (uint32_t i = 0u; i < 16u; ++i) {
+                                        const uint32_t diff = q4_sfpu_mad(s_bits[ks * 16u + i], 0x3F800000u, mb_b ^ 0x80000000u);
+                                        pe[i] = at_sfpu_exp_neg_bits_host_exact(diff);
+                                        p_row[ks * 16u + i] = at_pack_bf16(q4_float(pe[i]));
+                                    }
+                                    const uint32_t lk = at_sfpu_reduce_sum_16_host_exact(pe);
+                                    lb_b = (ks == 0u) ? lk : q4_sfpu_mad(lk, 0x3F800000u, lb_b);
+                                }
+                                lb = q4_float(lb_b);
+                            } else {
+                                float s_row[64] = {};
+                                for (uint32_t ks = 0u; ks < k_strips; ++ks) {
+                                    const uint8_t *strip = reinterpret_cast<const uint8_t *>(kw.data() + size_t(ks) * dh_kt * 256u);
+                                    uint32_t dst[16] = {};
+                                    for (uint32_t k = 0u; k < dh_kt; ++k) {
+                                        unpack_strip_face_srca(strip, dh_kt, k, AT_FMT_BF16, a_face);
+                                        for (uint32_t i = 0u; i < 16u; ++i) b_row[i] = uint32_t(q_row[k * 16u + i]) << 3;
+                                        for (uint32_t ph = 0u; ph < 2u; ++ph) tt_mvmul_row_phase(a_face, b_row, ph, dst);
+                                    }
+                                    for (uint32_t i = 0u; i < 16u; ++i) {
+                                        const uint32_t ci = ks * 16u + i;
+                                        if (ci < vk) {
+                                            const float sc = q4_mul(q4_float(dst[i]), scale);
+                                            s_row[ci] = sc;
+                                            if (sc > mb) mb = sc;
+                                        }
+                                    }
+                                }
+                                for (uint32_t ci = 0u; ci < vk; ++ci) {
+                                    const float pv = q4_exp(q4_sub(s_row[ci], mb));
+                                    lb = q4_add(lb, pv);
+                                    p_row[ci] = at_pack_bf16(pv);
+                                }
+                            }
+                            std::vector<uint16_t> vw(size_t(d_strips) * 4u * 256u, 0u);
+                            for (uint32_t k = 0u; k < vk; ++k) {
+                                const uint32_t kt_v = k >> 4;
+                                const uint32_t k_loc = k & 15u;
+                                const size_t vo_base = size_t(kb + k) * kv_row_elems + kvh * dh;
+                                for (uint32_t d = 0u; d < dh; ++d) {
+                                    vw[(((d >> 4) * 4u + kt_v) << 8) + (k_loc << 4) + (d & 15u)] =
+                                        v_dram ? v16[vo_base + d] : at_pack_bf16(v32[vo_base + d]);
+                                }
+                            }
+                            float alpha = 0.0f, beta = 1.0f;
+                            if (kb == 0u) {
+                                m_acc = mb;
+                                l_acc = lb;
+                            } else {
+                                const float m_old = m_acc;
+                                const float m_new = (mb > m_old) ? mb : m_old;
+                                alpha = q4_exp(q4_sub(m_old, m_new));
+                                beta = q4_exp(q4_sub(mb, m_new));
+                                l_acc = q4_fma(l_acc, alpha, q4_mul(lb, beta));
+                                m_acc = m_new;
+                            }
+                            for (uint32_t ds = 0u; ds < d_strips; ++ds) {
+                                const uint8_t *strip = reinterpret_cast<const uint8_t *>(vw.data() + size_t(ds) * 4u * 256u);
+                                uint32_t dst[16] = {};
+                                for (uint32_t k = 0u; k < 4u; ++k) {
+                                    unpack_strip_face_srca(strip, 4u, k, AT_FMT_BF16, a_face);
+                                    for (uint32_t i = 0u; i < 16u; ++i) b_row[i] = uint32_t(p_row[k * 16u + i]) << 3;
+                                    for (uint32_t ph = 0u; ph < 2u; ++ph) tt_mvmul_row_phase(a_face, b_row, ph, dst);
+                                }
+                                for (uint32_t i = 0u; i < 16u; ++i) {
+                                    const float ov = q4_float(dst[i]);
+                                    const uint32_t d = ds * 16u + i;
+                                    o_acc[d] = (kb == 0u) ? ov : q4_fma(o_acc[d], alpha, q4_mul(ov, beta));
+                                }
+                            }
+                        }
+                        const float inv_l = (l_acc > 0.0f) ? q4_recip(l_acc) : 0.0f;
+                        const size_t o_base = size_t(qi) * q_row_elems + qh * dh;
+                        for (uint32_t d = 0u; d < dh; ++d) {
+                            const float y = q4_mul(o_acc[d], inv_l);
+                            if (out_dram) out_bf16[o_base + d] = at_bh_pack_bf16(y);
+                            else out_f32[o_base + d] = y;
+                        }
+                    }
+                } else {
+#pragma omp parallel for schedule(static) if (hq * seq_q >= 16u)
+                    for (uint32_t task = 0u; task < hq * seq_q; ++task) {
+                        const uint32_t qh = task / seq_q;
+                        const uint32_t qi = task - qh * seq_q;
+                        const uint32_t kvh = (qh * hkv) / hq;
+                        const uint32_t k_end = causal ? ((qi + 1u < seq_kv) ? (qi + 1u) : seq_kv) : seq_kv;
+                        std::vector<float> q_loc(dh, 0.0f);
+                        std::vector<float> o_acc(dh, 0.0f);
+                        for (uint32_t d = 0u; d < dh; ++d) {
+                            const size_t qo = size_t(qi) * q_row_elems + qh * dh + d;
+                            q_loc[d] = q_dram ? at_bf16_to_f32(q16[qo]) : q32[qo];
+                        }
+                        float m = -1.0e30f;
+                        float l = 0.0f;
+                        for (uint32_t ki = 0u; ki < k_end; ++ki) {
+                            float dot = 0.0f;
+                            const size_t ko_base = size_t(ki) * kv_row_elems + kvh * dh;
+                            for (uint32_t d = 0u; d < dh; ++d) {
+                                const float kv = k_dram ? at_bf16_to_f32(k16[ko_base + d]) : k32[ko_base + d];
+                                dot = q4_fma(q_loc[d], kv, dot);
+                            }
+                            const float score = q4_mul(dot, scale);
+                            const float m_new = (score > m) ? score : m;
+                            const float alpha = (ki == 0u) ? 0.0f : q4_exp(q4_sub(m, m_new));
+                            const float pv = q4_exp(q4_sub(score, m_new));
+                            l = q4_fma(l, alpha, pv);
+                            for (uint32_t d = 0u; d < dh; ++d) {
+                                const float vv = v_dram ? at_bf16_to_f32(v16[ko_base + d]) : v32[ko_base + d];
+                                o_acc[d] = q4_fma(o_acc[d], alpha, q4_mul(pv, vv));
+                            }
+                            m = m_new;
+                        }
+                        const float inv_l = (l > 0.0f) ? q4_recip(l) : 0.0f;
+                        const size_t o_base = size_t(qi) * q_row_elems + qh * dh;
+                        for (uint32_t d = 0u; d < dh; ++d) {
+                            const float y = q4_mul(o_acc[d], inv_l);
+                            if (out_dram) out_bf16[o_base + d] = at_bh_pack_bf16(y);
+                            else out_f32[o_base + d] = y;
+                        }
+                    }
+                }
+                if (out_dram) dram_act_store[lyr.out_dram_base] = std::move(out_bf16);
+            } else if (lyr.op_kind == AT_KOP_NORM) {
+                const uint32_t c_dim = lyr.k_logical;
+                const uint32_t w_out = lyr.im2col_w_out ? lyr.im2col_w_out : 1u;
+                const uint32_t h_out = lyr.im2col_h_out ? lyr.im2col_h_out : (lyr.m_logical / w_out);
+                const bool is_qknorm = (lyr.head_dim > 0u) && (lyr.head_dim < c_dim);
+                const uint32_t norm_dim = is_qknorm ? lyr.head_dim : c_dim;
+                const uint32_t n_heads = is_qknorm ? (c_dim / norm_dim) : 1u;
+                const bool in_dram = (lyr.in_in_dram != 0u);
+                const bool out_dram = (lyr.out_in_dram != 0u);
+                const uint16_t *in_bf16 = in_dram ? dram_act_store.at(lyr.in_dram_base).data() : nullptr;
+                const float *in_f32 = (!in_dram) ? l1_f32(lyr.input_l1_addr) : nullptr;
+                const float *gamma = nullptr;
+                const float *beta = nullptr;
+                if (lyr.aux_in_dram != 0u && lyr.aux_dram_bytes > 0u) {
+                    const auto &ab = dram_aux_store.at(lyr.aux_dram_base);
+                    if (lyr.aux_dram_bytes >= norm_dim * 4u && ab.size() >= norm_dim * 4u) {
+                        gamma = reinterpret_cast<const float *>(ab.data());
+                    }
+                    if (lyr.aux_dram_bytes >= 2u * norm_dim * 4u && ab.size() >= 2u * norm_dim * 4u) {
+                        beta = reinterpret_cast<const float *>(ab.data()) + norm_dim;
+                    }
+                } else if (lyr.aux_l1_addr != 0u) {
+                    gamma = l1_f32(lyr.aux_l1_addr);
+                }
+                const size_t total_vecs = size_t(h_out) * w_out;
+                std::vector<uint16_t> out_bf16(out_dram ? (total_vecs * c_dim) : 0u, 0u);
+                float *out_f32 = (!out_dram) ? l1_f32(lyr.output_l1_addr) : nullptr;
+#pragma omp parallel for schedule(static) if (total_vecs >= 8u)
+                for (size_t r = 0; r < total_vecs; ++r) {
+                    std::vector<uint16_t> tmp_in(in_dram ? 0u : norm_dim);
+                    std::vector<uint16_t> tmp_out(out_dram ? 0u : norm_dim);
+                    for (uint32_t h = 0u; h < n_heads; ++h) {
+                        const size_t off = r * c_dim + h * norm_dim;
+                        const uint16_t *src_b = in_dram ? (in_bf16 + off) : tmp_in.data();
+                        if (!in_dram) {
+                            for (uint32_t i = 0u; i < norm_dim; ++i) tmp_in[i] = at_bh_pack_bf16(in_f32[off + i]);
+                        }
+                        if (out_dram) {
+                            at_norm_bf16_row(src_b, out_bf16.data() + off, norm_dim, lyr.pre_norm, lyr.norm_eps, gamma, beta);
+                        } else {
+                            at_norm_bf16_row(src_b, tmp_out.data(), norm_dim, lyr.pre_norm, lyr.norm_eps, gamma, beta);
+                            for (uint32_t i = 0u; i < norm_dim; ++i) out_f32[off + i] = at_bf16_to_f32(tmp_out[i]);
+                        }
+                    }
+                }
+                if (out_dram) dram_act_store[lyr.out_dram_base] = std::move(out_bf16);
+            } else if (lyr.op_kind == AT_KOP_ADARMS_NORM) {
+                const uint32_t c_dim = lyr.k_logical;
+                const uint32_t m_rows = lyr.m_logical;
+                const bool per_row = (lyr.gated_mode != 0u);
+                const bool in_dram = (lyr.in_in_dram != 0u);
+                const bool sc_dram = (lyr.src1_in_dram != 0u);
+                const bool sh_dram = (lyr.src2_in_dram != 0u);
+                const bool out_dram = (lyr.out_in_dram != 0u);
+                const uint16_t *x16_all = in_dram ? dram_act_store.at(lyr.in_dram_base).data() : nullptr;
+                const float *x32_all = (!in_dram) ? l1_f32(lyr.input_l1_addr) : nullptr;
+                const uint16_t *sc16_all = sc_dram ? dram_act_store.at(lyr.src1_dram_base).data() : nullptr;
+                const float *sc32_all = (!sc_dram && lyr.src1_l1_addr != 0u) ? l1_f32(lyr.src1_l1_addr) : nullptr;
+                const uint16_t *sh16_all = sh_dram ? dram_act_store.at(lyr.src2_dram_base).data() : nullptr;
+                const float *sh32_all = (!sh_dram && lyr.src2_l1_addr != 0u) ? l1_f32(lyr.src2_l1_addr) : nullptr;
+                const float *gm = nullptr;
+                if (lyr.aux_in_dram != 0u && lyr.aux_dram_bytes >= c_dim * 4u) {
+                    gm = reinterpret_cast<const float *>(dram_aux_store.at(lyr.aux_dram_base).data());
+                } else if (lyr.aux_l1_addr != 0u) {
+                    gm = l1_f32(lyr.aux_l1_addr);
+                }
+                std::vector<uint16_t> out_bf16(out_dram ? (size_t(m_rows) * c_dim) : 0u, 0u);
+                float *out_f32 = (!out_dram) ? l1_f32(lyr.output_l1_addr) : nullptr;
+                const float inv_c = (c_dim > 0u) ? q4_recip(float(c_dim)) : 0.0f;
+#pragma omp parallel for schedule(static) if (m_rows >= 8u)
+                for (uint32_t r = 0u; r < m_rows; ++r) {
+                    const size_t x_off = size_t(r) * c_dim;
+                    const size_t c_off = per_row ? x_off : 0u;
+                    float sq_sum = 0.0f;
+                    for (uint32_t i = 0u; i < c_dim; ++i) {
+                        const float v = in_dram ? at_bf16_to_f32(x16_all[x_off + i]) : x32_all[x_off + i];
+                        sq_sum = q4_fma(v, v, sq_sum);
+                    }
+                    const float rstd = q4_rsqrt(q4_add(q4_mul(sq_sum, inv_c), lyr.norm_eps));
+                    for (uint32_t i = 0u; i < c_dim; ++i) {
+                        float nx = q4_mul(in_dram ? at_bf16_to_f32(x16_all[x_off + i]) : x32_all[x_off + i], rstd);
+                        if (gm) nx = q4_mul(nx, gm[i]);
+                        const float sc_v = sc16_all ? q4_add(1.0f, at_bf16_to_f32(sc16_all[c_off + i]))
+                                                    : (sc32_all ? q4_add(1.0f, sc32_all[c_off + i]) : 1.0f);
+                        const float sh_v = sh16_all ? at_bf16_to_f32(sh16_all[c_off + i])
+                                                    : (sh32_all ? sh32_all[c_off + i] : 0.0f);
+                        const float y = q4_fma(sc_v, nx, sh_v);
+                        if (out_dram) out_bf16[x_off + i] = at_bh_pack_bf16(y);
+                        else out_f32[x_off + i] = y;
+                    }
+                }
+                if (out_dram) dram_act_store[lyr.out_dram_base] = std::move(out_bf16);
+            } else if (lyr.op_kind == AT_KOP_ROPE) {
+                const uint32_t seq = lyr.m_logical;
+                const uint32_t n_heads = lyr.num_q_heads ? lyr.num_q_heads : 1u;
+                const uint32_t dh = lyr.head_dim;
+                const uint32_t row_elems = n_heads * dh;
+                const uint32_t style = lyr.rope_style;
+                const bool in_dram = (lyr.in_in_dram != 0u);
+                const bool out_dram = (lyr.out_in_dram != 0u);
+                const bool aux_dram = (lyr.aux_in_dram != 0u);
+                const uint32_t row_floats = (aux_dram && seq > 0u && lyr.aux_dram_bytes > 0u)
+                                                ? ((lyr.aux_dram_bytes >> 2) / seq)
+                                                : dh;
+                const uint32_t tbl_dim = (row_floats >= 2u) ? (row_floats >> 1) : (dh >> 1);
+                const float *tbl = aux_dram
+                                       ? reinterpret_cast<const float *>(dram_aux_store.at(lyr.aux_dram_base).data())
+                                       : l1_f32(lyr.aux_l1_addr);
+                const uint16_t *in_bf16 = in_dram ? dram_act_store.at(lyr.in_dram_base).data() : nullptr;
+                const float *in_f32 = (!in_dram) ? l1_f32(lyr.input_l1_addr) : nullptr;
+                std::vector<uint16_t> out_bf16(out_dram ? (size_t(seq) * row_elems) : 0u, 0u);
+                float *out_f32 = (!out_dram) ? l1_f32(lyr.output_l1_addr) : nullptr;
+#pragma omp parallel for schedule(static) if (seq >= 8u)
+                for (uint32_t r = 0u; r < seq; ++r) {
+                    const float *cos_row = tbl + size_t(r) * (2u * tbl_dim);
+                    const float *sin_row = cos_row + tbl_dim;
+                    std::vector<uint16_t> tmp_in(in_dram ? 0u : row_elems);
+                    std::vector<uint16_t> tmp_out(out_dram ? 0u : row_elems);
+                    const uint16_t *src_b = in_dram ? (in_bf16 + size_t(r) * row_elems) : tmp_in.data();
+                    if (!in_dram) {
+                        for (uint32_t i = 0u; i < row_elems; ++i) tmp_in[i] = at_bh_pack_bf16(in_f32[size_t(r) * row_elems + i]);
+                    }
+                    if (out_dram) {
+                        at_apply_rope_table_row(src_b, out_bf16.data() + size_t(r) * row_elems,
+                                                n_heads, dh, cos_row, sin_row, tbl_dim, style);
+                    } else {
+                        at_apply_rope_table_row(src_b, tmp_out.data(), n_heads, dh, cos_row, sin_row, tbl_dim, style);
+                        for (uint32_t i = 0u; i < row_elems; ++i) {
+                            out_f32[size_t(r) * row_elems + i] = at_bf16_to_f32(tmp_out[i]);
+                        }
+                    }
+                }
+                if (out_dram) dram_act_store[lyr.out_dram_base] = std::move(out_bf16);
+            } else if (lyr.op_kind == AT_KOP_SLICE) {
+                const uint32_t s_dim = lyr.slice_dim;
+                const uint32_t s_start = lyr.slice_start;
+                const uint32_t src_cols = lyr.slice_src_cols ? lyr.slice_src_cols : lyr.k_logical;
+                const uint32_t out_cols = lyr.n_logical;
+                const uint32_t m_out = lyr.m_logical;
+                const bool in_dram = (lyr.in_in_dram != 0u);
+                const bool out_dram = (lyr.out_in_dram != 0u);
+                const uint16_t *in_bf16 = in_dram ? dram_act_store.at(lyr.in_dram_base).data() : nullptr;
+                const float *in_f32 = (!in_dram) ? l1_f32(lyr.input_l1_addr) : nullptr;
+                std::vector<uint16_t> out_bf16(out_dram ? (size_t(m_out) * out_cols) : 0u, 0u);
+                float *out_f32 = (!out_dram) ? l1_f32(lyr.output_l1_addr) : nullptr;
+#pragma omp parallel for schedule(static) if (m_out >= 16u)
+                for (uint32_t r = 0u; r < m_out; ++r) {
+                    const size_t r_src = (s_dim == 0u) ? (size_t(r) + s_start) : size_t(r);
+                    const size_t c_off = (s_dim == 1u) ? size_t(s_start) : 0u;
+                    const size_t s_base = r_src * src_cols + c_off;
+                    const size_t d_base = size_t(r) * out_cols;
+                    for (uint32_t i = 0u; i < out_cols; ++i) {
+                        if (out_dram) out_bf16[d_base + i] = in_dram ? in_bf16[s_base + i] : at_bh_pack_bf16(in_f32[s_base + i]);
+                        else out_f32[d_base + i] = in_dram ? at_bf16_to_f32(in_bf16[s_base + i]) : in_f32[s_base + i];
+                    }
+                }
+                if (out_dram) dram_act_store[lyr.out_dram_base] = std::move(out_bf16);
+            } else if (lyr.op_kind == AT_KOP_TRANSPOSE) {
+                uint32_t in_sh[4], perm[4], out_sh[4];
+                for (uint32_t a = 0u; a < 4u; ++a) {
+                    in_sh[a] = lyr.transpose_in_shape[a] ? lyr.transpose_in_shape[a] : 1u;
+                    perm[a] = lyr.transpose_perm[a] & 3u;
+                }
+                for (uint32_t a = 0u; a < 4u; ++a) out_sh[a] = in_sh[perm[a]];
+                const size_t total = size_t(out_sh[0]) * out_sh[1] * out_sh[2] * out_sh[3];
+                const size_t in_s2 = in_sh[3];
+                const size_t in_s1 = size_t(in_sh[2]) * in_s2;
+                const size_t in_s0 = size_t(in_sh[1]) * in_s1;
+                const bool in_dram = (lyr.in_in_dram != 0u);
+                const bool out_dram = (lyr.out_in_dram != 0u);
+                const uint16_t *in_bf16 = in_dram ? dram_act_store.at(lyr.in_dram_base).data() : nullptr;
+                const float *in_f32 = (!in_dram) ? l1_f32(lyr.input_l1_addr) : nullptr;
+                std::vector<uint16_t> out_bf16(out_dram ? total : 0u, 0u);
+                float *out_f32 = (!out_dram) ? l1_f32(lyr.output_l1_addr) : nullptr;
+#pragma omp parallel for schedule(static) if (total >= 1024u)
+                for (size_t out_f = 0; out_f < total; ++out_f) {
+                    size_t tmp = out_f;
+                    const size_t o3 = tmp % out_sh[3]; tmp /= out_sh[3];
+                    const size_t o2 = tmp % out_sh[2]; tmp /= out_sh[2];
+                    const size_t o1 = tmp % out_sh[1]; tmp /= out_sh[1];
+                    const size_t o0 = tmp;
+                    size_t ic[4];
+                    ic[perm[0]] = o0; ic[perm[1]] = o1; ic[perm[2]] = o2; ic[perm[3]] = o3;
+                    const size_t in_f = ic[0] * in_s0 + ic[1] * in_s1 + ic[2] * in_s2 + ic[3];
+                    if (out_dram) out_bf16[out_f] = in_dram ? in_bf16[in_f] : at_bh_pack_bf16(in_f32[in_f]);
+                    else out_f32[out_f] = in_dram ? at_bf16_to_f32(in_bf16[in_f]) : in_f32[in_f];
+                }
+                if (out_dram) dram_act_store[lyr.out_dram_base] = std::move(out_bf16);
+            } else if (lyr.op_kind == AT_KOP_BMM) {
+                const uint32_t m_tot = lyr.m_logical;
+                const bool row_batched = (lyr.batch_views > 1u);
+                const uint32_t bv = row_batched ? lyr.batch_views : 1u;
+                const uint32_t m_per_v = (row_batched && bv > 0u) ? (m_tot / bv) : m_tot;
+                const uint32_t ha = row_batched ? 1u : (lyr.num_q_heads ? lyr.num_q_heads : 1u);
+                const uint32_t hb = row_batched ? 1u : (lyr.num_kv_heads ? lyr.num_kv_heads : ha);
+                const uint32_t kh = lyr.head_dim;
+                const uint32_t nh = lyr.n_logical / ha;
+                const bool tb = (lyr.bmm_transpose_b != 0u);
+                const uint32_t b_rows_per_v = row_batched ? (tb ? nh : kh) : 0u;
+                const bool has_scale = (lyr.attn_scale != 0.0f && lyr.attn_scale != 1.0f);
+                const bool a_dram = (lyr.in_in_dram != 0u);
+                const bool b_dram = (lyr.src1_in_dram != 0u);
+                const bool out_dram = (lyr.out_in_dram != 0u);
+                const uint16_t *a16 = a_dram ? dram_act_store.at(lyr.in_dram_base).data() : nullptr;
+                const float *a32 = (!a_dram) ? l1_f32(lyr.input_l1_addr) : nullptr;
+                const uint16_t *b16 = b_dram ? dram_act_store.at(lyr.src1_dram_base).data() : nullptr;
+                const float *b32 = (!b_dram) ? l1_f32(lyr.src1_l1_addr) : nullptr;
+                std::vector<uint16_t> out_bf16(out_dram ? (size_t(m_tot) * lyr.n_logical) : 0u, 0u);
+                float *out_f32 = (!out_dram) ? l1_f32(lyr.output_l1_addr) : nullptr;
+                const size_t b_row_elems = tb ? size_t(hb * kh) : size_t(hb * nh);
+#pragma omp parallel for schedule(static) if (m_tot * ha >= 8u)
+                for (uint32_t task = 0u; task < m_tot * ha; ++task) {
+                    const uint32_t r = task / ha;
+                    const uint32_t h = task - r * ha;
+                    const uint32_t bh = (h * hb) / ha;
+                    const uint32_t b_row_base = (row_batched && m_per_v > 0u) ? ((r / m_per_v) * b_rows_per_v) : 0u;
+                    const size_t a_off = size_t(r) * (ha * kh) + h * kh;
+                    const size_t o_off = size_t(r) * lyr.n_logical + h * nh;
+                    if (tb) {
+                        for (uint32_t n = 0u; n < nh; ++n) {
+                            const size_t b_off = size_t(b_row_base + n) * b_row_elems + bh * kh;
+                            float dot = 0.0f;
+                            for (uint32_t k = 0u; k < kh; ++k) {
+                                const float va = a_dram ? at_bf16_to_f32(a16[a_off + k]) : a32[a_off + k];
+                                const float vb = b_dram ? at_bf16_to_f32(b16[b_off + k]) : b32[b_off + k];
+                                dot = q4_fma(va, vb, dot);
+                            }
+                            if (has_scale) dot = q4_mul(dot, lyr.attn_scale);
+                            if (out_dram) out_bf16[o_off + n] = at_bh_pack_bf16(dot);
+                            else out_f32[o_off + n] = dot;
+                        }
+                    } else {
+                        std::vector<float> acc(nh, 0.0f);
+                        for (uint32_t k = 0u; k < kh; ++k) {
+                            const float va = a_dram ? at_bf16_to_f32(a16[a_off + k]) : a32[a_off + k];
+                            const size_t b_off = size_t(b_row_base + k) * b_row_elems + bh * nh;
+                            for (uint32_t n = 0u; n < nh; ++n) {
+                                const float vb = b_dram ? at_bf16_to_f32(b16[b_off + n]) : b32[b_off + n];
+                                acc[n] = q4_fma(va, vb, acc[n]);
+                            }
+                        }
+                        for (uint32_t n = 0u; n < nh; ++n) {
+                            float v = has_scale ? q4_mul(acc[n], lyr.attn_scale) : acc[n];
+                            if (out_dram) out_bf16[o_off + n] = at_bh_pack_bf16(v);
+                            else out_f32[o_off + n] = v;
+                        }
+                    }
+                }
+                if (out_dram) dram_act_store[lyr.out_dram_base] = std::move(out_bf16);
+            } else if (lyr.op_kind == AT_KOP_GATHER) {
+                const uint32_t m_rows = lyr.m_logical;
+                const uint32_t c_dim = lyr.n_logical;
+                const uint32_t vocab = lyr.im2col_h_in ? lyr.im2col_h_in : lyr.k_logical;
+                const uint32_t idx_mode = lyr.gated_mode;
+                const bool out_dram = (lyr.out_in_dram != 0u);
+                std::vector<uint16_t> out_bf16(out_dram ? (size_t(m_rows) * c_dim) : 0u, 0u);
+                float *out_f32 = (!out_dram) ? l1_f32(lyr.output_l1_addr) : nullptr;
+                if (idx_mode == 2u) {
+                    const uint32_t src_dim = lyr.im2col_h_in ? lyr.im2col_h_in : 1u;
+                    const uint32_t dst_dim = lyr.im2col_h_out ? lyr.im2col_h_out : 1u;
+                    const uint32_t outer = lyr.batch_views ? lyr.batch_views : 1u;
+                    const uint32_t inner = lyr.im2col_c_in ? lyr.im2col_c_in : 1u;
+                    const bool last_axis = (inner == 1u) && (m_rows == outer) && (c_dim == dst_dim);
+                    const uint32_t sub_rows = (!last_axis && c_dim > 0u && inner >= c_dim) ? (inner / c_dim) : 1u;
+                    const int32_t *cidx = (lyr.aux_in_dram != 0u)
+                                              ? reinterpret_cast<const int32_t *>(dram_aux_store.at(lyr.aux_dram_base).data())
+                                              : reinterpret_cast<const int32_t *>(l1.data() + lyr.aux_l1_addr);
+                    const bool tbl_dram = (lyr.in_in_dram != 0u);
+                    const uint16_t *tbl16 = tbl_dram ? dram_act_store.at(lyr.in_dram_base).data() : nullptr;
+                    const float *tbl32 = (!tbl_dram) ? l1_f32(lyr.input_l1_addr) : nullptr;
+#pragma omp parallel for schedule(static) if (m_rows >= 16u)
+                    for (uint32_t r = 0u; r < m_rows; ++r) {
+                        const size_t d_off = size_t(r) * c_dim;
+                        if (last_axis) {
+                            const size_t s_row = size_t(r) * src_dim;
+                            for (uint32_t d = 0u; d < dst_dim; ++d) {
+                                int32_t idx = cidx[d];
+                                if (idx < 0) idx = 0;
+                                if (uint32_t(idx) >= src_dim) idx = int32_t(src_dim - 1u);
+                                if (out_dram) out_bf16[d_off + d] = tbl16 ? tbl16[s_row + idx] : at_bh_pack_bf16(tbl32[s_row + idx]);
+                                else out_f32[d_off + d] = tbl16 ? at_bf16_to_f32(tbl16[s_row + idx]) : tbl32[s_row + idx];
+                            }
+                        } else {
+                            const uint32_t sr = (sub_rows > 1u) ? (r % sub_rows) : 0u;
+                            const uint32_t tmp = (sub_rows > 1u) ? (r / sub_rows) : r;
+                            const uint32_t o = tmp / dst_dim;
+                            const uint32_t d = tmp - o * dst_dim;
+                            int32_t idx = cidx[d];
+                            if (idx < 0) idx = 0;
+                            if (uint32_t(idx) >= src_dim) idx = int32_t(src_dim - 1u);
+                            const size_t s_off = size_t((o * src_dim + uint32_t(idx)) * sub_rows + sr) * c_dim;
+                            for (uint32_t i = 0u; i < c_dim; ++i) {
+                                if (out_dram) out_bf16[d_off + i] = tbl16 ? tbl16[s_off + i] : at_bh_pack_bf16(tbl32[s_off + i]);
+                                else out_f32[d_off + i] = tbl16 ? at_bf16_to_f32(tbl16[s_off + i]) : tbl32[s_off + i];
+                            }
+                        }
+                    }
+                } else {
+                    const bool tbl_in_aux_dram = (lyr.aux_in_dram != 0u);
+                    const bool tbl_in_aux_l1 = (!tbl_in_aux_dram) && (lyr.aux_l1_addr != 0u);
+                    const bool tbl_from_aux = tbl_in_aux_dram || tbl_in_aux_l1;
+                    const bool tbl_in_dram = (!tbl_from_aux) && (lyr.in_in_dram != 0u);
+                    const bool idx_in_dram = tbl_from_aux ? (lyr.in_in_dram != 0u) : (lyr.src1_in_dram != 0u);
+                    const bool aux_tbl_bf16 = tbl_in_aux_dram && (lyr.aux_dram_bytes == vocab * c_dim * 2u);
+                    const uint16_t *idx16 = idx_in_dram ? dram_act_store.at(tbl_from_aux ? lyr.in_dram_base : lyr.src1_dram_base).data() : nullptr;
+                    const uint32_t *idx32 = (!idx_in_dram) ? reinterpret_cast<const uint32_t *>(l1.data() + (tbl_from_aux ? lyr.input_l1_addr : lyr.src1_l1_addr)) : nullptr;
+                    const uint16_t *tbl16 = tbl_in_aux_dram
+                                                ? (aux_tbl_bf16 ? reinterpret_cast<const uint16_t *>(dram_aux_store.at(lyr.aux_dram_base).data()) : nullptr)
+                                                : (tbl_in_dram ? dram_act_store.at(lyr.in_dram_base).data() : nullptr);
+                    const float *tbl32 = tbl_in_aux_dram
+                                             ? ((!aux_tbl_bf16) ? reinterpret_cast<const float *>(dram_aux_store.at(lyr.aux_dram_base).data()) : nullptr)
+                                             : (tbl_in_aux_l1 ? l1_f32(lyr.aux_l1_addr)
+                                                              : ((!tbl_in_dram) ? l1_f32(lyr.input_l1_addr) : nullptr));
+#pragma omp parallel for schedule(static) if (m_rows >= 16u)
+                    for (uint32_t r = 0u; r < m_rows; ++r) {
+                        int32_t idx = 0;
+                        if (idx_in_dram) {
+                            const uint16_t raw = idx16[r];
+                            idx = (idx_mode == 1u) ? int32_t(raw) : at_f32_floor_to_i32(at_bf16_to_f32(raw));
+                        } else {
+                            const uint32_t raw = idx32[r];
+                            idx = (idx_mode == 1u) ? int32_t(raw) : at_f32_floor_to_i32(q4_float(raw));
+                        }
+                        if (idx < 0) idx = 0;
+                        if (vocab > 0u && uint32_t(idx) >= vocab) idx = int32_t(vocab - 1u);
+                        const size_t s_off = size_t(idx) * c_dim;
+                        const size_t d_off = size_t(r) * c_dim;
+                        for (uint32_t i = 0u; i < c_dim; ++i) {
+                            if (out_dram) out_bf16[d_off + i] = tbl16 ? tbl16[s_off + i] : at_bh_pack_bf16(tbl32[s_off + i]);
+                            else out_f32[d_off + i] = tbl16 ? at_bf16_to_f32(tbl16[s_off + i]) : tbl32[s_off + i];
+                        }
+                    }
+                }
+                if (out_dram) dram_act_store[lyr.out_dram_base] = std::move(out_bf16);
+            } else if (lyr.op_kind == AT_KOP_CONV2D_STREAM) {
                 const uint32_t h_in = lyr.im2col_h_in, w_in = lyr.im2col_w_in, c_in = lyr.im2col_c_in;
                 const uint32_t h_out = lyr.im2col_h_out, w_out = lyr.im2col_w_out, c_out = lyr.n_logical;
                 const uint32_t kh = lyr.im2col_kh, kw = lyr.im2col_kw;
@@ -1598,7 +2781,8 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
                 const size_t row_elems = size_t(w_out) * c_out;
                 const uint32_t mode = lyr.gated_mode;
                 const bool is_concat_m = (mode == AT_GATED_CONCAT_M);
-                const bool is_binary = (mode >= 1u && mode <= 4u) || is_concat_m;
+                const bool is_binary =
+                    (mode >= 1u && mode <= 4u) || is_concat_m || (mode == AT_GATED_DIV) || (mode == AT_GATED_SUB);
                 const bool a_dram = (lyr.in_in_dram != 0u);
                 const bool b_dram = is_binary && (lyr.src1_in_dram != 0u);
                 const bool out_dram = (lyr.out_in_dram != 0u);
@@ -1609,7 +2793,12 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
                 std::vector<uint16_t> out_bf16(out_dram ? (size_t(h_out) * row_elems) : 0u, 0u);
                 float *out_f32 = (!out_dram) ? l1_f32(lyr.output_l1_addr) : nullptr;
                 if (is_concat_m) {
-                    const size_t m_a = size_t(lyr.im2col_h_in) * size_t(lyr.im2col_w_in ? lyr.im2col_w_in : 1u);
+                    const size_t w_a = size_t(lyr.im2col_w_in ? lyr.im2col_w_in : 1u);
+                    const size_t m_a = (lyr.im2col_h_in > 0u)
+                                           ? (size_t(lyr.im2col_h_in) * w_a)
+                                           : ((lyr.src1_rows > 0u && lyr.m_logical >= lyr.src1_rows)
+                                                  ? size_t(lyr.m_logical - lyr.src1_rows)
+                                                  : 0u);
                     const size_t m_tot = size_t(h_out) * w_out;
 #pragma omp parallel for schedule(static) if (m_tot >= 16u)
                     for (size_t idx = 0; idx < m_tot; ++idx) {
@@ -1654,23 +2843,65 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
                         }
                     }
                 } else {
+                    const bool has_nd_bcast = is_binary && (lyr.slice_start == 1u);
+                    const bool has_bcast = is_binary && (lyr.src1_rows > 0u) && (lyr.src1_cols > 0u) &&
+                                           (has_nd_bcast || (lyr.src1_rows != lyr.m_logical) || (lyr.src1_cols != c_out));
+                    const uint32_t b_rps_p = (b_dram && lyr.src1_rows_per_stripe > 0u) ? lyr.src1_rows_per_stripe : 1u;
+                    const uint32_t b_stride_p = b_dram ? lyr.src1_row_stride() : 0u;
+                    const uint32_t b_w = (has_bcast && !has_nd_bcast && h_out > 1u && w_out > 1u && lyr.src1_rows == lyr.m_logical &&
+                                          (!b_dram || b_rps_p * w_out * lyr.src1_cols * 2u <= b_stride_p))
+                                             ? w_out
+                                             : 1u;
+                    const size_t b_row_elems_bc = size_t(b_w) * lyr.src1_cols;
+                    const bool bcast_2d_h = (!has_nd_bcast) && (b_w == 1u) && (h_out > 1u) && (w_out > 1u) &&
+                                            (lyr.src1_rows == h_out) && (lyr.src1_rows != w_out) &&
+                                            (lyr.src1_cols <= c_out);
+                    const bool bcast_2d_wflat = (!has_nd_bcast) && (b_w == 1u) && (h_out > 1u) && (w_out > 1u) &&
+                                                (lyr.src1_rows == 1u) && (lyr.src1_cols == w_out * c_out);
 #pragma omp parallel for schedule(static) if (h_out >= 4u)
                     for (uint32_t ho = 0u; ho < h_out; ++ho) {
                         const size_t base = size_t(ho) * row_elems;
-                        for (size_t i = 0; i < row_elems; ++i) {
-                            const float va = a_dram ? at_bf16_to_f32(a16[base + i]) : a32[base + i];
-                            const float vb = is_binary ? (b_dram ? at_bf16_to_f32(b16[base + i]) : b32[base + i]) : 0.0f;
-                            float y = va;
-                            if (mode == 1u) y = q4_mul(q4_silu(va), vb);
-                            else if (mode == 2u) y = q4_mul(at_gelu_tanh(va), vb);
-                            else if (mode == 3u) y = q4_mul(va, vb);
-                            else if (mode == 4u) y = q4_add(va, vb);
-                            else if (mode == 5u) y = (va > 0.0f) ? va : 0.0f;
-                            else if (mode == 6u) y = q4_silu(va);
-                            else if (mode == 7u) y = at_gelu_tanh(va);
-                            else if (mode == AT_GATED_SIGMOID) y = q4_sigmoid(va);
-                            if (out_dram) out_bf16[base + i] = at_bh_pack_bf16(y);
-                            else out_f32[base + i] = y;
+                        if (has_bcast) {
+                            for (uint32_t wo = 0u; wo < w_out; ++wo) {
+                                const uint32_t r_out = ho * w_out + wo;
+                                uint32_t r_b = 0u;
+                                if (has_nd_bcast) {
+                                    uint32_t tmp = r_out, rb = 0u, bmul = 1u;
+                                    for (int k = 3; k >= 0; --k) {
+                                        const uint32_t dk = lyr.transpose_in_shape[k];
+                                        const uint32_t coord = (dk > 1u) ? (tmp % dk) : 0u;
+                                        if (dk > 1u) tmp /= dk;
+                                        if (lyr.transpose_perm[k] == 0u) {
+                                            rb += coord * bmul;
+                                            bmul *= dk;
+                                        }
+                                    }
+                                    r_b = rb;
+                                } else if (b_w > 1u || bcast_2d_h) r_b = ho;
+                                else if (bcast_2d_wflat) r_b = 0u;
+                                else r_b = r_out % lyr.src1_rows;
+                                const size_t b_row_base = size_t(r_b) * b_row_elems_bc;
+                                for (uint32_t ci = 0u; ci < c_out; ++ci) {
+                                    uint32_t c_b = 0u;
+                                    if (b_w > 1u) c_b = wo * lyr.src1_cols + (ci % lyr.src1_cols);
+                                    else if (bcast_2d_wflat) c_b = wo * c_out + ci;
+                                    else c_b = ci % lyr.src1_cols;
+                                    const size_t idx = base + size_t(wo) * c_out + ci;
+                                    const float va = a_dram ? at_bf16_to_f32(a16[idx]) : a32[idx];
+                                    const float vb = b_dram ? at_bf16_to_f32(b16[b_row_base + c_b]) : b32[b_row_base + c_b];
+                                    const float y = at_gated_eval_ext_f32(va, vb, mode, lyr.scalar_const, lyr.scalar_const2);
+                                    if (out_dram) out_bf16[idx] = at_bh_pack_bf16(y);
+                                    else out_f32[idx] = y;
+                                }
+                            }
+                        } else {
+                            for (size_t i = 0; i < row_elems; ++i) {
+                                const float va = a_dram ? at_bf16_to_f32(a16[base + i]) : a32[base + i];
+                                const float vb = is_binary ? (b_dram ? at_bf16_to_f32(b16[base + i]) : b32[base + i]) : 0.0f;
+                                const float y = at_gated_eval_ext_f32(va, vb, mode, lyr.scalar_const, lyr.scalar_const2);
+                                if (out_dram) out_bf16[base + i] = at_bh_pack_bf16(y);
+                                else out_f32[base + i] = y;
+                            }
                         }
                     }
                 }
@@ -1678,9 +2909,11 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
             } else if (lyr.op_kind == AT_KOP_GRID_SAMPLE) {
                 const uint32_t h_in = lyr.im2col_h_in, w_in = lyr.im2col_w_in, c_in = lyr.im2col_c_in;
                 const uint32_t h_out = lyr.im2col_h_out, w_out = lyr.im2col_w_out;
+                const uint32_t bviews = (lyr.batch_views > 1u) ? lyr.batch_views : 1u;
                 const uint32_t mode = lyr.gated_mode;
                 const bool border_pad = (mode & 1u) != 0u;
                 const bool align_corners = (mode & 2u) != 0u;
+                const bool nchw_layout = (mode & 4u) != 0u;
                 const bool in_dram = (lyr.in_in_dram != 0u);
                 const bool grid_dram = (lyr.src1_in_dram != 0u);
                 const bool out_dram = (lyr.out_in_dram != 0u);
@@ -1688,11 +2921,81 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
                 const float *in_f32 = (!in_dram) ? l1_f32(lyr.input_l1_addr) : nullptr;
                 const uint16_t *g_bf16 = grid_dram ? dram_act_store.at(lyr.src1_dram_base).data() : nullptr;
                 const float *g_f32 = (!grid_dram) ? l1_f32(lyr.src1_l1_addr) : nullptr;
+                if (nchw_layout) {
+                    const uint32_t c_ch = c_in;
+                    const uint32_t h_out_n = w_out;
+                    const uint32_t w_out_n = lyr.n_logical;
+                    const uint32_t m_rows = lyr.m_logical;
+                    std::vector<uint16_t> out_bf16(out_dram ? (size_t(m_rows) * w_out_n) : 0u, 0u);
+                    float *out_f32 = (!out_dram) ? l1_f32(lyr.output_l1_addr) : nullptr;
+                    const float max_x = float(w_in - 1u), max_y = float(h_in - 1u);
+#pragma omp parallel for schedule(static) if (m_rows >= 16u)
+                    for (uint32_t r = 0u; r < m_rows; ++r) {
+                        const uint32_t ho = r % h_out_n;
+                        const uint32_t nc = r / h_out_n;
+                        const uint32_t ni = nc / c_ch;
+                        const size_t in_plane_row0 = size_t(nc) * h_in;
+                        const size_t g_base_row = (size_t(ni) * h_out_n + ho) * w_out_n;
+                        const size_t out_base = size_t(r) * w_out_n;
+                        for (uint32_t wo = 0u; wo < w_out_n; ++wo) {
+                            const size_t gp = (g_base_row + wo) * 2u;
+                            const float gx = grid_dram ? at_bf16_to_f32(g_bf16[gp + 0u]) : g_f32[gp + 0u];
+                            const float gy = grid_dram ? at_bf16_to_f32(g_bf16[gp + 1u]) : g_f32[gp + 1u];
+                            float ix = align_corners ? q4_mul(q4_mul(q4_add(gx, 1.0f), 0.5f), max_x)
+                                                     : q4_sub(q4_mul(q4_mul(q4_add(gx, 1.0f), float(w_in)), 0.5f), 0.5f);
+                            float iy = align_corners ? q4_mul(q4_mul(q4_add(gy, 1.0f), 0.5f), max_y)
+                                                     : q4_sub(q4_mul(q4_mul(q4_add(gy, 1.0f), float(h_in)), 0.5f), 0.5f);
+                            if (border_pad) {
+                                if (ix < 0.0f) ix = 0.0f;
+                                if (ix > max_x) ix = max_x;
+                                if (iy < 0.0f) iy = 0.0f;
+                                if (iy > max_y) iy = max_y;
+                            }
+                            int32_t x0 = at_f32_floor_to_i32(ix), y0 = at_f32_floor_to_i32(iy);
+                            int32_t x1 = x0 + 1, y1 = y0 + 1;
+                            const float wx = q4_sub(ix, float(x0)), wy = q4_sub(iy, float(y0));
+                            const float ox_w = q4_sub(1.0f, wx), oy_w = q4_sub(1.0f, wy);
+                            const float w00 = q4_mul(oy_w, ox_w), w01 = q4_mul(oy_w, wx);
+                            const float w10 = q4_mul(wy, ox_w), w11 = q4_mul(wy, wx);
+                            if (border_pad) {
+                                if (x0 < 0) x0 = 0;
+                                if (x0 >= int32_t(w_in)) x0 = int32_t(w_in) - 1;
+                                if (x1 < 0) x1 = 0;
+                                if (x1 >= int32_t(w_in)) x1 = int32_t(w_in) - 1;
+                                if (y0 < 0) y0 = 0;
+                                if (y0 >= int32_t(h_in)) y0 = int32_t(h_in) - 1;
+                                if (y1 < 0) y1 = 0;
+                                if (y1 >= int32_t(h_in)) y1 = int32_t(h_in) - 1;
+                            }
+                            const bool y0_ok = (y0 >= 0 && y0 < int32_t(h_in));
+                            const bool y1_ok = (y1 >= 0 && y1 < int32_t(h_in));
+                            const bool x0_ok = (x0 >= 0 && x0 < int32_t(w_in));
+                            const bool x1_ok = (x1 >= 0 && x1 < int32_t(w_in));
+                            auto rd_in = [&](int32_t yy, int32_t xx, bool ok) -> float {
+                                if (!ok) return 0.0f;
+                                const size_t idx = (in_plane_row0 + size_t(yy)) * w_in + size_t(xx);
+                                return in_dram ? at_bf16_to_f32(in_bf16[idx]) : in_f32[idx];
+                            };
+                            float acc = 0.0f;
+                            if (y0_ok && x0_ok) acc = q4_fma(w00, rd_in(y0, x0, true), acc);
+                            if (y0_ok && x1_ok) acc = q4_fma(w01, rd_in(y0, x1, true), acc);
+                            if (y1_ok && x0_ok) acc = q4_fma(w10, rd_in(y1, x0, true), acc);
+                            if (y1_ok && x1_ok) acc = q4_fma(w11, rd_in(y1, x1, true), acc);
+                            if (out_dram) out_bf16[out_base + wo] = at_bh_pack_bf16(acc);
+                            else out_f32[out_base + wo] = acc;
+                        }
+                    }
+                    if (out_dram) dram_act_store[lyr.out_dram_base] = std::move(out_bf16);
+                } else {
+                const uint32_t h_in_view = (bviews > 1u) ? (h_in / bviews) : h_in;
+                const uint32_t h_out_view = (bviews > 1u) ? (h_out / bviews) : h_out;
                 std::vector<uint16_t> out_bf16(out_dram ? (size_t(h_out) * w_out * c_in) : 0u, 0u);
                 float *out_f32 = (!out_dram) ? l1_f32(lyr.output_l1_addr) : nullptr;
-                const float max_x = float(w_in - 1u), max_y = float(h_in - 1u);
+                const float max_x = float(w_in - 1u), max_y = float(h_in_view - 1u);
 #pragma omp parallel for schedule(static) if (h_out >= 4u)
                 for (uint32_t ho = 0u; ho < h_out; ++ho) {
+                    const uint32_t v_idx = (bviews > 1u) ? (ho / h_out_view) : 0u;
+                    const uint32_t v_in_base = v_idx * h_in_view;
                     for (uint32_t wo = 0u; wo < w_out; ++wo) {
                         const size_t gp = (size_t(ho) * w_out + wo) * 2u;
                         const float gx = grid_dram ? at_bf16_to_f32(g_bf16[gp + 0u]) : g_f32[gp + 0u];
@@ -1700,7 +3003,7 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
                         float ix = align_corners ? q4_mul(q4_mul(q4_add(gx, 1.0f), 0.5f), max_x)
                                                  : q4_sub(q4_mul(q4_mul(q4_add(gx, 1.0f), float(w_in)), 0.5f), 0.5f);
                         float iy = align_corners ? q4_mul(q4_mul(q4_add(gy, 1.0f), 0.5f), max_y)
-                                                 : q4_sub(q4_mul(q4_mul(q4_add(gy, 1.0f), float(h_in)), 0.5f), 0.5f);
+                                                 : q4_sub(q4_mul(q4_mul(q4_add(gy, 1.0f), float(h_in_view)), 0.5f), 0.5f);
                         if (border_pad) {
                             if (ix < 0.0f) ix = 0.0f;
                             if (ix > max_x) ix = max_x;
@@ -1719,27 +3022,28 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
                             if (x1 < 0) x1 = 0;
                             if (x1 >= int32_t(w_in)) x1 = int32_t(w_in) - 1;
                             if (y0 < 0) y0 = 0;
-                            if (y0 >= int32_t(h_in)) y0 = int32_t(h_in) - 1;
+                            if (y0 >= int32_t(h_in_view)) y0 = int32_t(h_in_view) - 1;
                             if (y1 < 0) y1 = 0;
-                            if (y1 >= int32_t(h_in)) y1 = int32_t(h_in) - 1;
+                            if (y1 >= int32_t(h_in_view)) y1 = int32_t(h_in_view) - 1;
                         }
-                        const bool y0_ok = (y0 >= 0 && y0 < int32_t(h_in));
-                        const bool y1_ok = (y1 >= 0 && y1 < int32_t(h_in));
+                        const bool y0_ok = (y0 >= 0 && y0 < int32_t(h_in_view));
+                        const bool y1_ok = (y1 >= 0 && y1 < int32_t(h_in_view));
                         const bool x0_ok = (x0 >= 0 && x0 < int32_t(w_in));
                         const bool x1_ok = (x1 >= 0 && x1 < int32_t(w_in));
                         const size_t d_off = (size_t(ho) * w_out + wo) * c_in;
                         for (uint32_t ci = 0u; ci < c_in; ++ci) {
                             float acc = 0.0f;
-                            if (y0_ok && x0_ok) { const size_t o = (size_t(y0) * w_in + size_t(x0)) * c_in + ci; acc = q4_fma(w00, in_dram ? at_bf16_to_f32(in_bf16[o]) : in_f32[o], acc); }
-                            if (y0_ok && x1_ok) { const size_t o = (size_t(y0) * w_in + size_t(x1)) * c_in + ci; acc = q4_fma(w01, in_dram ? at_bf16_to_f32(in_bf16[o]) : in_f32[o], acc); }
-                            if (y1_ok && x0_ok) { const size_t o = (size_t(y1) * w_in + size_t(x0)) * c_in + ci; acc = q4_fma(w10, in_dram ? at_bf16_to_f32(in_bf16[o]) : in_f32[o], acc); }
-                            if (y1_ok && x1_ok) { const size_t o = (size_t(y1) * w_in + size_t(x1)) * c_in + ci; acc = q4_fma(w11, in_dram ? at_bf16_to_f32(in_bf16[o]) : in_f32[o], acc); }
+                            if (y0_ok && x0_ok) { const size_t o = (size_t(v_in_base + uint32_t(y0)) * w_in + size_t(x0)) * c_in + ci; acc = q4_fma(w00, in_dram ? at_bf16_to_f32(in_bf16[o]) : in_f32[o], acc); }
+                            if (y0_ok && x1_ok) { const size_t o = (size_t(v_in_base + uint32_t(y0)) * w_in + size_t(x1)) * c_in + ci; acc = q4_fma(w01, in_dram ? at_bf16_to_f32(in_bf16[o]) : in_f32[o], acc); }
+                            if (y1_ok && x0_ok) { const size_t o = (size_t(v_in_base + uint32_t(y1)) * w_in + size_t(x0)) * c_in + ci; acc = q4_fma(w10, in_dram ? at_bf16_to_f32(in_bf16[o]) : in_f32[o], acc); }
+                            if (y1_ok && x1_ok) { const size_t o = (size_t(v_in_base + uint32_t(y1)) * w_in + size_t(x1)) * c_in + ci; acc = q4_fma(w11, in_dram ? at_bf16_to_f32(in_bf16[o]) : in_f32[o], acc); }
                             if (out_dram) out_bf16[d_off + ci] = at_bh_pack_bf16(acc);
                             else out_f32[d_off + ci] = acc;
                         }
                     }
                 }
                 if (out_dram) dram_act_store[lyr.out_dram_base] = std::move(out_bf16);
+                }
             }
             continue;
         }
@@ -2285,10 +3589,15 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
     std::vector<float> res(AT_MODEL_OUTPUT_ELEMS, 0.0f);
     if constexpr (AT_MODEL_OUTPUT_IN_DRAM == 1u) {
 #if AT_MODEL_HAS_TIER3_ACT
-        const auto &out_bf16 = dram_act_store.at(AT_MODEL_OUTPUT_DRAM_BASE);
-#pragma omp parallel for schedule(static) if (AT_MODEL_OUTPUT_ELEMS >= 1024u)
-        for (size_t i = 0; i < AT_MODEL_OUTPUT_ELEMS; ++i) {
-            res[i] = at_bf16_to_f32(out_bf16[i]);
+        size_t out_off = 0;
+        for (uint32_t io_i = 0u; io_i < AT_MODEL_NUM_T3_OUTPUTS; ++io_i) {
+            const AtTier3IoDesc &io = AT_MODEL_T3_OUTPUTS[io_i];
+            const auto &out_bf16 = dram_act_store.at(io.dram_base);
+#pragma omp parallel for schedule(static) if (io.elems >= 1024u)
+            for (size_t i = 0; i < io.elems; ++i) {
+                res[out_off + i] = at_bf16_to_f32(out_bf16[i]);
+            }
+            out_off += io.elems;
         }
 #endif
     } else {
@@ -2364,7 +3673,8 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    const auto weights = load_ttimg(ttimg_path);
+    const auto ttimg = load_ttimg(ttimg_path);
+    const auto &weights = ttimg.layers;
     std::vector<float> input(AT_MODEL_INPUT_ELEMS, 0.0f);
     if (!input_path.empty()) {
         input = load_f32_bin(input_path, AT_MODEL_INPUT_ELEMS);
@@ -2374,18 +3684,22 @@ int main(int argc, char **argv) {
         }
     }
 
-    const auto proxy_out = run_bit_exact_proxy(input, weights, loop_count);
-    if (!golden_path.empty()) {
-        const auto golden = load_f32_bin(golden_path, AT_MODEL_OUTPUT_ELEMS);
-        double max_abs = 0.0;
-        for (size_t i = 0; i < golden.size(); ++i) {
-            max_abs = std::max(max_abs, std::fabs(double(proxy_out[i]) - double(golden[i])));
-        }
-        const double pcc = compute_pcc(proxy_out, golden);
-        std::printf("[Gate 1: Proxy vs FP32 Golden] PCC=%.6f max_abs_diff=%.6e\n", pcc, max_abs);
-        if (pcc < pcc_min) {
-            std::fprintf(stderr, "FAIL: Proxy PCC %.6f < %.6f\n", pcc, pcc_min);
-            return 1;
+    const bool need_proxy = do_check || proxy_only || (!use_device && sim_path.empty());
+    std::vector<float> proxy_out;
+    if (need_proxy) {
+        proxy_out = run_bit_exact_proxy(input, ttimg, loop_count);
+        if (!golden_path.empty()) {
+            const auto golden = load_f32_bin(golden_path, AT_MODEL_OUTPUT_ELEMS);
+            double max_abs = 0.0;
+            for (size_t i = 0; i < golden.size(); ++i) {
+                max_abs = std::max(max_abs, std::fabs(double(proxy_out[i]) - double(golden[i])));
+            }
+            const double pcc = compute_pcc(proxy_out, golden);
+            std::printf("[Gate 1: Proxy vs FP32 Golden] PCC=%.6f max_abs_diff=%.6e\n", pcc, max_abs);
+            if (pcc < pcc_min) {
+                std::fprintf(stderr, "FAIL: Proxy PCC %.6f < %.6f\n", pcc, pcc_min);
+                return 1;
+            }
         }
     }
 
@@ -2466,6 +3780,54 @@ int main(int argc, char **argv) {
         }
     }
 
+    // Upload Tier-3 read-only DRAM init blobs (const_param_slots row-striped BF16 + aux_dram 8-ch replicated).
+    for (const auto &di : ttimg.dram_inits) {
+        if (di.kind == 1u) {
+            const uint32_t rps = std::max(1u, di.rows_per_stripe);
+            const uint32_t n_stripes = (di.h_rows + rps - 1u) / rps;
+            const size_t row_bytes = size_t(di.row_elems) * 2u;
+            std::vector<uint8_t> ch_buf[AT_DRAM_CHANNELS];
+            for (uint32_t ch = 0u; ch < AT_DRAM_CHANNELS; ++ch) {
+                const uint32_t per_ch = (n_stripes > ch) ? ((n_stripes - 1u - ch) / AT_DRAM_CHANNELS + 1u) : 0u;
+                ch_buf[ch].assign(size_t(per_ch) * di.row_stride, 0u);
+            }
+            for (uint32_t s = 0u; s < n_stripes; ++s) {
+                const uint32_t ch = s & 7u;
+                uint8_t *sp = ch_buf[ch].data() + size_t(s >> 3u) * di.row_stride;
+                for (uint32_t lr = 0u; lr < rps; ++lr) {
+                    const uint32_t h = s * rps + lr;
+                    if (h >= di.h_rows) break;
+                    std::memcpy(sp + size_t(lr) * row_bytes, di.bytes.data() + size_t(h) * row_bytes, row_bytes);
+                }
+            }
+            for (uint32_t ch = 0u; ch < AT_DRAM_CHANNELS; ++ch) {
+                if (!ch_buf[ch].empty()) {
+                    dev.write_dram(ch, di.dram_base, ch_buf[ch].data(), ch_buf[ch].size());
+                }
+            }
+        } else if (di.kind == 2u) {
+            std::vector<uint8_t> padded(di.row_stride, 0u);
+            if (!di.bytes.empty()) {
+                std::memcpy(padded.data(), di.bytes.data(), std::min(di.bytes.size(), padded.size()));
+            }
+            for (uint32_t ch = 0u; ch < AT_DRAM_CHANNELS; ++ch) {
+                dev.write_dram(ch, di.dram_base, padded.data(), padded.size());
+            }
+        }
+    }
+
+#if AT_MODEL_LAYERS_IN_DRAM
+    {
+        const size_t raw_b = sizeof(AT_MODEL_LAYERS);
+        const size_t pad_b = ((raw_b + 2048u) + 63u) & ~size_t(63u);
+        std::vector<uint8_t> lbuf(pad_b, 0u);
+        std::memcpy(lbuf.data(), AT_MODEL_LAYERS, raw_b);
+        for (uint32_t ch = 0u; ch < AT_DRAM_CHANNELS; ++ch) {
+            dev.write_dram(ch, AT_MODEL_LAYERS_DRAM_BASE, lbuf.data(), pad_b);
+        }
+    }
+#endif
+
     if constexpr (AT_MODEL_EXTRA_INPUT_COUNT > 0u) {
         for (uint32_t ei = 0u; ei < AT_MODEL_EXTRA_INPUT_COUNT; ++ei) {
             const std::vector<uint8_t> zeros(AT_MODEL_EXTRA_INPUT_BYTES[ei], 0u);
@@ -2485,68 +3847,84 @@ int main(int argc, char **argv) {
 
     std::vector<float> dev_out(AT_MODEL_OUTPUT_ELEMS, 0.0f);
 #if AT_MODEL_INPUT_IN_DRAM
-    std::vector<uint8_t> in_ch_buf[AT_DRAM_CHANNELS];
-    for (uint32_t ch = 0u; ch < AT_DRAM_CHANNELS; ++ch) {
-        const uint32_t per_ch_stripes = (AT_MODEL_INPUT_NUM_STRIPES > ch)
-                                            ? ((AT_MODEL_INPUT_NUM_STRIPES - 1u - ch) / AT_DRAM_CHANNELS + 1u)
-                                            : 0u;
-        in_ch_buf[ch].assign(size_t(per_ch_stripes) * AT_MODEL_INPUT_DRAM_STRIDE, 0u);
+    std::vector<std::vector<uint8_t>> in_ch_bufs(size_t(AT_MODEL_NUM_T3_INPUTS) * AT_DRAM_CHANNELS);
+    for (uint32_t io_i = 0u; io_i < AT_MODEL_NUM_T3_INPUTS; ++io_i) {
+        const AtTier3IoDesc &io = AT_MODEL_T3_INPUTS[io_i];
+        for (uint32_t ch = 0u; ch < AT_DRAM_CHANNELS; ++ch) {
+            const uint32_t per_ch_stripes = (io.num_stripes > ch)
+                                                ? ((io.num_stripes - 1u - ch) / AT_DRAM_CHANNELS + 1u)
+                                                : 0u;
+            in_ch_bufs[size_t(io_i) * AT_DRAM_CHANNELS + ch].assign(size_t(per_ch_stripes) * io.row_stride, 0u);
+        }
     }
     const auto upload_dram_input = [&]() {
-        const size_t row_elems = size_t(AT_MODEL_INPUT_W) * AT_MODEL_INPUT_C;
-        const size_t row_bytes = row_elems * 2u;
-#pragma omp parallel for schedule(static) if (AT_MODEL_INPUT_NUM_STRIPES >= 2u && AT_MODEL_INPUT_ELEMS >= 4096u)
-        for (uint32_t s = 0u; s < AT_MODEL_INPUT_NUM_STRIPES; ++s) {
-            const uint32_t ch = s & 7u;
-            uint8_t *sp = in_ch_buf[ch].data() + size_t(s >> 3u) * AT_MODEL_INPUT_DRAM_STRIDE;
-            for (uint32_t lr = 0u; lr < AT_MODEL_INPUT_DRAM_RPS; ++lr) {
-                const uint32_t h = s * AT_MODEL_INPUT_DRAM_RPS + lr;
-                if (h >= AT_MODEL_INPUT_H) break;
-                auto *dst16 = reinterpret_cast<uint16_t *>(sp + size_t(lr) * row_bytes);
-                const float *srcf = input.data() + size_t(h) * row_elems;
-                for (size_t i = 0; i < row_elems; ++i) {
-                    dst16[i] = at_bh_pack_bf16(srcf[i]);
+        size_t in_off = 0;
+        for (uint32_t io_i = 0u; io_i < AT_MODEL_NUM_T3_INPUTS; ++io_i) {
+            const AtTier3IoDesc &io = AT_MODEL_T3_INPUTS[io_i];
+            const size_t row_elems = size_t(io.w) * io.c;
+            const size_t row_bytes = row_elems * 2u;
+#pragma omp parallel for schedule(static) if (io.num_stripes >= 2u && io.elems >= 4096u)
+            for (uint32_t s = 0u; s < io.num_stripes; ++s) {
+                const uint32_t ch = s & 7u;
+                uint8_t *sp = in_ch_bufs[size_t(io_i) * AT_DRAM_CHANNELS + ch].data() + size_t(s >> 3u) * io.row_stride;
+                for (uint32_t lr = 0u; lr < io.rows_per_stripe; ++lr) {
+                    const uint32_t h = s * io.rows_per_stripe + lr;
+                    if (h >= io.h) break;
+                    auto *dst16 = reinterpret_cast<uint16_t *>(sp + size_t(lr) * row_bytes);
+                    const float *srcf = input.data() + in_off + size_t(h) * row_elems;
+                    for (size_t i = 0; i < row_elems; ++i) {
+                        dst16[i] = at_bh_pack_bf16(srcf[i]);
+                    }
                 }
             }
-        }
-        for (uint32_t ch = 0u; ch < AT_DRAM_CHANNELS; ++ch) {
-            const size_t ch_bytes = in_ch_buf[ch].size();
-            if (ch_bytes > 0u) {
-                dev.write_dram(ch, AT_MODEL_INPUT_DRAM_BASE, in_ch_buf[ch].data(), ch_bytes);
+            for (uint32_t ch = 0u; ch < AT_DRAM_CHANNELS; ++ch) {
+                auto &cb = in_ch_bufs[size_t(io_i) * AT_DRAM_CHANNELS + ch];
+                if (!cb.empty()) {
+                    dev.write_dram(ch, io.dram_base, cb.data(), cb.size());
+                }
             }
+            in_off += io.elems;
         }
     };
 #endif
 #if AT_MODEL_OUTPUT_IN_DRAM
-    std::vector<uint8_t> out_ch_buf[AT_DRAM_CHANNELS];
-    for (uint32_t ch = 0u; ch < AT_DRAM_CHANNELS; ++ch) {
-        const uint32_t per_ch_stripes = (AT_MODEL_OUTPUT_NUM_STRIPES > ch)
-                                            ? ((AT_MODEL_OUTPUT_NUM_STRIPES - 1u - ch) / AT_DRAM_CHANNELS + 1u)
-                                            : 0u;
-        out_ch_buf[ch].assign(size_t(per_ch_stripes) * AT_MODEL_OUTPUT_DRAM_STRIDE, 0u);
+    std::vector<std::vector<uint8_t>> out_ch_bufs(size_t(AT_MODEL_NUM_T3_OUTPUTS) * AT_DRAM_CHANNELS);
+    for (uint32_t io_i = 0u; io_i < AT_MODEL_NUM_T3_OUTPUTS; ++io_i) {
+        const AtTier3IoDesc &io = AT_MODEL_T3_OUTPUTS[io_i];
+        for (uint32_t ch = 0u; ch < AT_DRAM_CHANNELS; ++ch) {
+            const uint32_t per_ch_stripes = (io.num_stripes > ch)
+                                                ? ((io.num_stripes - 1u - ch) / AT_DRAM_CHANNELS + 1u)
+                                                : 0u;
+            out_ch_bufs[size_t(io_i) * AT_DRAM_CHANNELS + ch].assign(size_t(per_ch_stripes) * io.row_stride, 0u);
+        }
     }
     const auto download_dram_output = [&]() {
-        for (uint32_t ch = 0u; ch < AT_DRAM_CHANNELS; ++ch) {
-            const size_t ch_bytes = out_ch_buf[ch].size();
-            if (ch_bytes > 0u) {
-                dev.read_dram(ch, AT_MODEL_OUTPUT_DRAM_BASE, out_ch_buf[ch].data(), ch_bytes);
-            }
-        }
-        const size_t row_elems = size_t(AT_MODEL_OUTPUT_W) * AT_MODEL_OUTPUT_C;
-        const size_t row_bytes = row_elems * 2u;
-#pragma omp parallel for schedule(static) if (AT_MODEL_OUTPUT_NUM_STRIPES >= 2u && AT_MODEL_OUTPUT_ELEMS >= 4096u)
-        for (uint32_t s = 0u; s < AT_MODEL_OUTPUT_NUM_STRIPES; ++s) {
-            const uint32_t ch = s & 7u;
-            const uint8_t *sp = out_ch_buf[ch].data() + size_t(s >> 3u) * AT_MODEL_OUTPUT_DRAM_STRIDE;
-            for (uint32_t lr = 0u; lr < AT_MODEL_OUTPUT_DRAM_RPS; ++lr) {
-                const uint32_t h = s * AT_MODEL_OUTPUT_DRAM_RPS + lr;
-                if (h >= AT_MODEL_OUTPUT_H) break;
-                const auto *src16 = reinterpret_cast<const uint16_t *>(sp + size_t(lr) * row_bytes);
-                float *dstf = dev_out.data() + size_t(h) * row_elems;
-                for (size_t i = 0; i < row_elems; ++i) {
-                    dstf[i] = at_bf16_to_f32(src16[i]);
+        size_t out_off = 0;
+        for (uint32_t io_i = 0u; io_i < AT_MODEL_NUM_T3_OUTPUTS; ++io_i) {
+            const AtTier3IoDesc &io = AT_MODEL_T3_OUTPUTS[io_i];
+            for (uint32_t ch = 0u; ch < AT_DRAM_CHANNELS; ++ch) {
+                auto &cb = out_ch_bufs[size_t(io_i) * AT_DRAM_CHANNELS + ch];
+                if (!cb.empty()) {
+                    dev.read_dram(ch, io.dram_base, cb.data(), cb.size());
                 }
             }
+            const size_t row_elems = size_t(io.w) * io.c;
+            const size_t row_bytes = row_elems * 2u;
+#pragma omp parallel for schedule(static) if (io.num_stripes >= 2u && io.elems >= 4096u)
+            for (uint32_t s = 0u; s < io.num_stripes; ++s) {
+                const uint32_t ch = s & 7u;
+                const uint8_t *sp = out_ch_bufs[size_t(io_i) * AT_DRAM_CHANNELS + ch].data() + size_t(s >> 3u) * io.row_stride;
+                for (uint32_t lr = 0u; lr < io.rows_per_stripe; ++lr) {
+                    const uint32_t h = s * io.rows_per_stripe + lr;
+                    if (h >= io.h) break;
+                    const auto *src16 = reinterpret_cast<const uint16_t *>(sp + size_t(lr) * row_bytes);
+                    float *dstf = dev_out.data() + out_off + size_t(h) * row_elems;
+                    for (size_t i = 0; i < row_elems; ++i) {
+                        dstf[i] = at_bf16_to_f32(src16[i]);
+                    }
+                }
+            }
+            out_off += io.elems;
         }
     };
 #endif
@@ -2573,32 +3951,34 @@ int main(int argc, char **argv) {
 
     const AuturboStatus st = run_once(60.0);
 
-    const double us_at_135 = double(st.total_cycles) / 1350.0;
-    std::printf("[Run] mode=%s loops=%u layers=%u total_cycles=%u est_us@1.35GHz=%.2f us\n",
+    const uint64_t total_cyc64 = uint64_t(st.total_cycles) | (uint64_t(st.total_cycles_hi) << 32);
+    const double us_at_135 = double(total_cyc64) / 1350.0;
+    std::printf("[Run] mode=%s loops=%u layers=%u total_cycles=%llu est_us@1.35GHz=%.2f us\n",
                 dev.simulated() ? "ttsim-race" : "p150-silicon",
-                loop_count, st.layers_executed, st.total_cycles, us_at_135);
+                loop_count, st.layers_executed,
+                static_cast<unsigned long long>(total_cyc64), us_at_135);
 
     if (do_profile) {
         const uint32_t nprof = (AT_MODEL_NUM_LAYERS < AT_MAX_PROFILE_LAYERS) ? AT_MODEL_NUM_LAYERS : AT_MAX_PROFILE_LAYERS;
         std::vector<uint32_t> lcyc(nprof, 0u);
         dev.read_l1(0, AT_LAYER_CYCLES_ADDR, lcyc.data(), nprof * 4u);
-        static constexpr const char *kop_names[17] = {
+        static constexpr const char *kop_names[19] = {
             "LINEAR_FUSED", "NORM", "ROPE", "FLASH_ATTN", "GATED_ACT", "IM2COL", "CONCAT_C", "BMM",
             "POOL2D", "RESIZE", "GRID_SAMPLE", "GATHER", "ADARMS_NORM", "DRAM_SPILL", "DRAM_LOAD",
-            "CONV2D_STREAM", "FOCUS_S2D"
+            "CONV2D_STREAM", "FOCUS_S2D", "SLICE", "TRANSPOSE"
         };
-        uint64_t by_kind[17] = {};
-        uint32_t cnt_kind[17] = {};
+        uint64_t by_kind[19] = {};
+        uint32_t cnt_kind[19] = {};
         for (uint32_t l = 0u; l < nprof; ++l) {
             const uint32_t k = AT_MODEL_LAYERS[l].op_kind;
-            if (k < 17u) { by_kind[k] += lcyc[l]; cnt_kind[k] += 1u; }
+            if (k < 19u) { by_kind[k] += lcyc[l]; cnt_kind[k] += 1u; }
             if (nprof <= 32u) {
                 std::printf("  step %2u [%-13s]: %8u cycles (%6.2f us @ 1.35 GHz)\n",
-                            l, k < 17u ? kop_names[k] : "?", lcyc[l], double(lcyc[l]) / 1350.0);
+                            l, k < 19u ? kop_names[k] : "?", lcyc[l], double(lcyc[l]) / 1350.0);
             }
         }
         if (nprof > 20u) {
-            for (uint32_t k = 0u; k < 17u; ++k) {
+            for (uint32_t k = 0u; k < 19u; ++k) {
                 if (cnt_kind[k] > 0u) {
                     std::printf("  kind %-13s (%2u steps): %9llu cycles (%7.2f us @ 1.35 GHz)\n",
                                 kop_names[k], cnt_kind[k],
@@ -2650,17 +4030,18 @@ int main(int argc, char **argv) {
         }
         const auto wt0 = std::chrono::steady_clock::now();
         uint64_t sum_cyc = 0u;
-        uint32_t min_cyc = 0xFFFFFFFFu;
-        uint32_t max_cyc = 0u;
+        uint64_t min_cyc = ~uint64_t(0u);
+        uint64_t max_cyc = 0u;
         std::vector<double> iter_us(bench_iters, 0.0);
         for (uint32_t it = 0u; it < bench_iters; ++it) {
             const auto it0 = std::chrono::steady_clock::now();
             const AuturboStatus bst = run_once(30.0);
             const auto it1 = std::chrono::steady_clock::now();
             iter_us[it] = std::chrono::duration<double, std::micro>(it1 - it0).count();
-            sum_cyc += bst.total_cycles;
-            if (bst.total_cycles < min_cyc) min_cyc = bst.total_cycles;
-            if (bst.total_cycles > max_cyc) max_cyc = bst.total_cycles;
+            const uint64_t bcyc = uint64_t(bst.total_cycles) | (uint64_t(bst.total_cycles_hi) << 32);
+            sum_cyc += bcyc;
+            if (bcyc < min_cyc) min_cyc = bcyc;
+            if (bcyc > max_cyc) max_cyc = bcyc;
         }
         const auto wt1 = std::chrono::steady_clock::now();
         const double total_ms = std::chrono::duration<double, std::milli>(wt1 - wt0).count();
@@ -2670,9 +4051,10 @@ int main(int argc, char **argv) {
                                   ? iter_us[bench_iters / 2u]
                                   : (0.5 * (iter_us[bench_iters / 2u - 1u] + iter_us[bench_iters / 2u]));
         const double mean_cyc = double(sum_cyc) / double(bench_iters);
-        std::printf("[Bench %u iters] device_cycles: mean=%.1f (%.2f us @ 1.35GHz) min=%u max=%u | "
+        std::printf("[Bench %u iters] device_cycles: mean=%.1f (%.2f us @ 1.35GHz) min=%llu max=%llu | "
                     "e2e_wall=%.2f us/infer (%.1f Hz) | e2e_median=%.2f us/infer (%.1f Hz)\n",
-                    bench_iters, mean_cyc, mean_cyc / 1350.0, min_cyc, max_cyc,
+                    bench_iters, mean_cyc, mean_cyc / 1350.0,
+                    static_cast<unsigned long long>(min_cyc), static_cast<unsigned long long>(max_cyc),
                     wall_us, 1e6 / wall_us, med_us, 1e6 / med_us);
     }
 
@@ -2719,7 +4101,7 @@ def emit_and_build_p150(
     (out_dir / "sfpu_custom_dispatch_gen.h").write_text(sfpu_dispatch_h_str, encoding="utf-8")
 
     sched_h = out_dir / "model_schedule_gen.h"
-    sched_h.write_text(generate_schedule_header(schedule, spec, custom_act_codes), encoding="utf-8")
+    sched_h.write_text(generate_schedule_header(schedule, spec, custom_act_codes, params=params), encoding="utf-8")
 
     ttimg_path = out_dir / f"{schedule.model_name}.ttimg"
     sha_hex = pack_weights_ttimg(schedule, params, spec, ttimg_path)
@@ -2840,6 +4222,23 @@ def emit_and_build_p150(
     )
     (out_dir / "dual_noc.readcheck").write_text(dual_readcheck_out, encoding="utf-8")
 
+    has_tier3 = _schedule_has_tier3_act(schedule)
+    tmap_tr = _tier3_tensor_map(schedule)
+    trisc_op_mask = 0
+    trisc_l1_op_mask = 0
+    for l in schedule.layers:
+        kcode = KOP_CODE[l.op_kind]
+        trisc_op_mask |= 1 << kcode
+        l_is_t3 = (
+            has_tier3
+            and (
+                l.op_kind in ("CONV2D_STREAM", "FOCUS_S2D", "SLICE", "TRANSPOSE")
+                or bool(getattr(l, "aux_in_dram", False))
+                or any(_slot_dram_info(l, s, tmap_tr)[0] for s in ("in", "out", "src1", "src2", "res"))
+            )
+        )
+        if not l_is_t3:
+            trisc_l1_op_mask |= 1 << kcode
     trisc_specs = [
         (0, lay["trisc0_base"], lay["trisc0_bytes"]),
         (1, lay["trisc1_base"], lay["trisc1_bytes"]),
@@ -2851,6 +4250,9 @@ def emit_and_build_p150(
         _run(
             [
                 sfpi_gxx, *sfpi_opts, "-Os", f"-DTT_TRISC_INDEX={idx}u",
+                f"-DAT_MODEL_HAS_TIER3_ACT={1 if has_tier3 else 0}u",
+                f"-DAT_TRISC_OP_MASK=0x{trisc_op_mask:x}u",
+                f"-DAT_TRISC_L1_OP_MASK=0x{trisc_l1_op_mask:x}u",
                 "-nostdlib", f"-Wl,-T,{rt_dir / 'trisc.ld'}",
                 f"-Wl,--defsym=trisc_base=0x{base:x}",
                 f"-Wl,--defsym=trisc_bytes=0x{nbytes:x}",
@@ -2887,7 +4289,6 @@ def emit_and_build_p150(
 
     has_dram = any(l.op_kind in ("LINEAR_FUSED", "CONV2D_STREAM") and not l.l1_pinned for l in schedule.layers)
     has_dram_ext = any(l.op_kind in ("DRAM_SPILL", "DRAM_LOAD") for l in schedule.layers)
-    has_tier3 = _schedule_has_tier3_act(schedule)
     noc_mode = "noc0-fifo16" if (not has_dram and not has_dram_ext and not has_tier3) else "dual-noc"
     print(
         f"[AT-Emit + Gate 0 PASS] target={spec.target_id} model={schedule.model_name} noc={noc_mode}\n"

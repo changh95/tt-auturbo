@@ -68,7 +68,22 @@ M3_PRIMITIVE_OPS = frozenset({
     "Embedding",
 })
 
-SUPPORTED_OPS = V1_SUPPORTED_OPS | M3_PRIMITIVE_OPS
+CANONICAL_MATH_OPS = frozenset({
+    "Rcp",
+    "Rsqrt",
+    "Exp",
+    "Log",
+    "Pow",
+    "Tanh",
+    "Sin",
+    "Cos",
+    "Erf",
+    "Div",
+    "Broadcast",
+    "ReduceMean",
+})
+
+SUPPORTED_OPS = V1_SUPPORTED_OPS | M3_PRIMITIVE_OPS | CANONICAL_MATH_OPS
 
 
 @dataclass

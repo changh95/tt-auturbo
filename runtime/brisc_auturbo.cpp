@@ -845,10 +845,11 @@ static void ncrisc_wait(uint32_t seq) {
 }
 
 [[gnu::noinline]] static void calibrate_waits() {
-    // Use generous Section D wait shifts (all families >= 2^25 polls) calibrated at boot.
-    const uint32_t shift = 5u; // 2^31 >> 5 = 67M polls (~2+ seconds on silicon, safe on ttsim)
+    // Use generous Section D wait shifts calibrated at boot; allow AT_FAM_CROSS extra headroom
+    // for very large Tier-3 spatial/deformable layers while staying strictly bounded.
     uint32_t waits = 0u;
     for (uint32_t f = 0u; f < AT_FAMS; ++f) {
+        const uint32_t shift = (f == AT_FAM_CROSS) ? 2u : 5u;
         waits |= shift << (5u * f);
     }
     at_waits = waits;
@@ -1882,10 +1883,17 @@ static inline uint32_t at_align64(uint32_t v) {
 [[gnu::noinline, maybe_unused]] static void at_issue_dram_prefetch(
     uint32_t tile, const volatile AuturboConfig *c, uint32_t tgt_l, uint32_t dst_slot,
     uint32_t &prefetched_dram_layer, uint32_t &prefetched_dram_buf, uint32_t &prefetched_nseq) {
+#if AT_MODEL_LAYERS_IN_DRAM == 0u
     if constexpr (AT_MODEL_HAS_DRAM_LAYERS > 0u) {
         if (tgt_l < AT_MODEL_NUM_LAYERS && prefetched_dram_layer == 0xFFFFFFFFu) {
             const AtLayerDesc &nl = AT_MODEL_LAYERS[tgt_l];
-            if (nl.op_kind == AT_KOP_LINEAR_FUSED && nl.dram_base_offset != 0xFFFFFFFFu) {
+            bool nl_t3 = false;
+#if AT_MODEL_HAS_TIER3_ACT
+            nl_t3 = (nl.in_in_dram != 0u) || (nl.out_in_dram != 0u) ||
+                    (nl.src1_in_dram != 0u) || (nl.src2_in_dram != 0u) ||
+                    (nl.res_in_dram != 0u) || (nl.aux_in_dram != 0u);
+#endif
+            if (!nl_t3 && nl.op_kind == AT_KOP_LINEAR_FUSED && nl.dram_base_offset != 0xFFFFFFFFu) {
                 const AtTileShard nsh = at_tile_shard(nl, tile);
                 const bool is_2d = (nl.m_groups > 1u);
                 const bool has_m = !is_2d || ((tile / nl.n_groups) < nl.m_groups);
@@ -1910,6 +1918,7 @@ static inline uint32_t at_align64(uint32_t v) {
             }
         }
     }
+#endif
 }
 
 [[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static void run_linear_dram_pipelined(uint32_t tile, uint32_t active,
@@ -2989,6 +2998,15 @@ static inline void tier3_partition_buf(uint32_t out_stride, uint32_t aux_stride,
     ncrisc_wait(seq);
 }
 
+[[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static void tier3_read_stripe_win(
+    const volatile AuturboConfig *c, uint32_t base, uint32_t row_stride,
+    uint32_t stripe_idx, uint32_t win_off, uint32_t win_bytes, uint32_t dst_l1) {
+    const uint32_t ch = stripe_idx & 7u;
+    const uint32_t off = base + (stripe_idx >> 3) * row_stride + win_off;
+    const uint32_t seq = ncrisc_issue4(AT_NCRISC_CMD_DRAM_READ, c->dram_noc0[ch], off, dst_l1, win_bytes);
+    ncrisc_wait(seq);
+}
+
 [[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static void tier3_write_stripe(
     const volatile AuturboConfig *c, uint32_t base, uint32_t row_stride,
     uint32_t stripe_idx, uint32_t src_l1) {
@@ -2998,7 +3016,20 @@ static inline void tier3_partition_buf(uint32_t out_stride, uint32_t aux_stride,
     noc1_dram_write_sync(c->dram_noc1[ch], off, src_l1, row_stride);
 }
 
+// SYS-1419-safe replicated 8-channel aux DRAM read (FP32 gamma/beta, RoPE cos/sin, or Gather table).
+[[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static void tier3_read_aux(
+    const volatile AuturboConfig *c, uint32_t tile, uint32_t aux_base,
+    uint32_t off, uint32_t bytes, uint32_t dst_l1) {
+    const uint32_t ch = tile & 7u;
+    const uint32_t read_b = at_align64((bytes >= 2048u) ? bytes : 2048u);
+    const uint32_t seq = ncrisc_issue4(AT_NCRISC_CMD_DRAM_READ, c->dram_noc0[ch],
+                                       aux_base + off, dst_l1, read_b);
+    ncrisc_wait(seq);
+}
+
 struct Tier3StripeCache {
+    uint32_t last_tag;
+    uint32_t last_addr;
     uint32_t tags[16];
     uint32_t lru[16];
     uint32_t n_slots;
@@ -3014,6 +3045,8 @@ struct Tier3StripeCache {
     uint32_t n = (row_stride > 0u) ? (l1_bytes / row_stride) : 1u;
     if (n == 0u) n = 1u;
     if (n > 16u) n = 16u;
+    sc.last_tag = 0xFFFFFFFFu;
+    sc.last_addr = l1_base;
     sc.n_slots = n;
     sc.tick = 0u;
     sc.l1_base = l1_base;
@@ -3025,12 +3058,15 @@ struct Tier3StripeCache {
     }
 }
 
-[[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static uint32_t tier3_cache_get(
+[[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static uint32_t tier3_cache_get_slow(
     const volatile AuturboConfig *c, Tier3StripeCache &sc, uint32_t stripe_idx) {
     for (uint32_t i = 0u; i < sc.n_slots; ++i) {
         if (sc.tags[i] == stripe_idx) {
             sc.lru[i] = ++sc.tick;
-            return sc.l1_base + i * sc.row_stride;
+            const uint32_t addr = sc.l1_base + i * sc.row_stride;
+            sc.last_tag = stripe_idx;
+            sc.last_addr = addr;
+            return addr;
         }
     }
     uint32_t best = 0u;
@@ -3045,7 +3081,17 @@ struct Tier3StripeCache {
     tier3_read_stripe(c, sc.dram_base, sc.row_stride, stripe_idx, dst_l1);
     sc.tags[best] = stripe_idx;
     sc.lru[best] = ++sc.tick;
+    sc.last_tag = stripe_idx;
+    sc.last_addr = dst_l1;
     return dst_l1;
+}
+
+static inline uint32_t tier3_cache_get(
+    const volatile AuturboConfig *c, Tier3StripeCache &sc, uint32_t stripe_idx) {
+    if (stripe_idx == sc.last_tag) [[likely]] {
+        return sc.last_addr;
+    }
+    return tier3_cache_get_slow(c, sc, stripe_idx);
 }
 
 [[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static void tier3_zero_tail(
@@ -3068,7 +3114,22 @@ struct Tier3StripeCache {
 #define AT_TRISC_CMD_T3_SCATTER    9u
 #define AT_TRISC_CMD_T3_POOL_MAX   10u
 #define AT_TRISC_CMD_T3_ELTWISE    11u
+#define AT_TRISC_CMD_T3_FA_WORK    12u
 #endif
+
+struct AtT3FaDesc {
+    uint32_t src_addr;
+    uint32_t dst_addr;
+    uint32_t aux_addr;
+    uint32_t mode;
+    uint32_t p0;
+    uint32_t p1;
+    uint32_t p2;
+    uint32_t p3;
+    uint32_t p4;
+    uint32_t p5;
+    uint32_t p6;
+};
 
 struct AtT3PackDesc {
     uint32_t x_addr;
@@ -3161,7 +3222,7 @@ static inline uint32_t at_align16_unit(uint32_t elem_bytes) {
 }
 
 [[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static float at_t3_eval_gated(
-    float va, float vb, uint32_t mode) {
+    float va, float vb, uint32_t mode, float c0 = 0.0f, float c1 = 0.0f) {
     if (mode == 1u) return q4_mul(at_t3_q4_silu(va), vb);
     if (mode == 2u) return q4_mul(at_t3_gelu_tanh(va), vb);
     if (mode == 3u) return q4_mul(va, vb);
@@ -3170,6 +3231,7 @@ static inline uint32_t at_align16_unit(uint32_t elem_bytes) {
     if (mode == 6u) return at_t3_q4_silu(va);
     if (mode == 7u) return at_t3_gelu_tanh(va);
     if (mode == AT_GATED_SIGMOID) return at_t3_q4_sigmoid(va);
+    if (mode >= AT_GATED_DIV) return at_gated_eval_ext_f32(va, vb, mode, c0, c1);
     return va;
 }
 
@@ -3803,7 +3865,7 @@ static inline float at_t3_apply_act(float x, uint32_t act) {
     }
 
     const uint32_t mode = (d.flags >> 8) & 0xFFu;
-    const bool is_binary = (mode >= 1u && mode <= 4u);
+    const bool is_binary = (mode >= 1u && mode <= 4u) || (mode == AT_GATED_SUB);
     const uint32_t n_pairs = d.count >> 1;
     const uint32_t j1 = n_pairs / n_cpus;
     const auto *a32 = (const uint32_t *)d.a_addr;
@@ -3823,11 +3885,34 @@ static inline float at_t3_apply_act(float x, uint32_t act) {
             const float y1 = q4_add(at_bf16_to_f32(uint16_t(wa >> 16)), at_bf16_to_f32(uint16_t(wb >> 16)));
             o32[j] = uint32_t(at_bh_pack_bf16(y0)) | (uint32_t(at_bh_pack_bf16(y1)) << 16);
         }
+    } else if (mode == AT_GATED_SUB) {
+        for (uint32_t j = 0u; j < j1; ++j) {
+            const uint32_t wa = a32[j], wb = b32[j];
+            const float y0 = q4_sub(at_bf16_to_f32(uint16_t(wa)), at_bf16_to_f32(uint16_t(wb)));
+            const float y1 = q4_sub(at_bf16_to_f32(uint16_t(wa >> 16)), at_bf16_to_f32(uint16_t(wb >> 16)));
+            o32[j] = uint32_t(at_bh_pack_bf16(y0)) | (uint32_t(at_bh_pack_bf16(y1)) << 16);
+        }
     } else if (mode == AT_GATED_MUL) {
         for (uint32_t j = 0u; j < j1; ++j) {
             const uint32_t wa = a32[j], wb = b32[j];
             const float y0 = q4_mul(at_bf16_to_f32(uint16_t(wa)), at_bf16_to_f32(uint16_t(wb)));
             const float y1 = q4_mul(at_bf16_to_f32(uint16_t(wa >> 16)), at_bf16_to_f32(uint16_t(wb >> 16)));
+            o32[j] = uint32_t(at_bh_pack_bf16(y0)) | (uint32_t(at_bh_pack_bf16(y1)) << 16);
+        }
+    } else if (mode == AT_GATED_SCALE) {
+        const float sc = q4_float(d.c0);
+        for (uint32_t j = 0u; j < j1; ++j) {
+            const uint32_t wa = a32[j];
+            const float y0 = q4_mul(at_bf16_to_f32(uint16_t(wa)), sc);
+            const float y1 = q4_mul(at_bf16_to_f32(uint16_t(wa >> 16)), sc);
+            o32[j] = uint32_t(at_bh_pack_bf16(y0)) | (uint32_t(at_bh_pack_bf16(y1)) << 16);
+        }
+    } else if (mode == AT_GATED_ADD_CONST) {
+        const float sc = q4_float(d.c0);
+        for (uint32_t j = 0u; j < j1; ++j) {
+            const uint32_t wa = a32[j];
+            const float y0 = q4_add(at_bf16_to_f32(uint16_t(wa)), sc);
+            const float y1 = q4_add(at_bf16_to_f32(uint16_t(wa >> 16)), sc);
             o32[j] = uint32_t(at_bh_pack_bf16(y0)) | (uint32_t(at_bh_pack_bf16(y1)) << 16);
         }
     } else if (mode == AT_GATED_SILU) {
@@ -3890,6 +3975,141 @@ static inline float at_t3_apply_act(float x, uint32_t act) {
         at_t3_scatter_brisc(d, 1u);
         FENCE_L1();
     }
+}
+
+[[gnu::noinline, gnu::optimize("O2"), maybe_unused]] static void t3_gs_nchw_row_fast_o2(
+    const uint16_t *p0_base, const uint16_t *p1_base, uint32_t s_p0_row0, uint32_t split_row,
+    uint32_t in_plane_row0, uint32_t h_in, uint32_t w_in,
+    const uint32_t *g32_base, uint32_t w_out_n, uint16_t *o16,
+    bool border_pad, bool align_corners);
+
+[[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static void at_t3_fa_work_brisc(
+    const AtT3FaDesc &d) {
+    if (d.mode == 0u) {
+        const uint32_t k_valid = d.p0, k_strips = d.p1, kv_row_elems = d.p2;
+        const uint32_t head_off = d.p3, dh = d.p4, dh_kt = d.p5;
+        if (0u >= k_strips) return;
+        auto *kw32 = (uint32_t *)d.dst_addr;
+        const uint32_t kz = dh_kt * 128u;
+        for (uint32_t w = 0u; w < kz; ++w) kw32[w] = 0u;
+        const uint32_t n1 = (16u < k_valid) ? 16u : k_valid;
+        uint32_t n = 0u;
+        const bool align32 = ((dh & 1u) == 0u) && (((d.src_addr + head_off * 2u) & 3u) == 0u) && ((kv_row_elems & 1u) == 0u);
+        for (; n + 1u < n1; n += 2u) {
+            const uint32_t pair = n >> 1;
+            const auto *r0 = (const uint16_t *)(d.src_addr + (n * kv_row_elems + head_off) * 2u);
+            const auto *r1 = (const uint16_t *)(d.src_addr + ((n + 1u) * kv_row_elems + head_off) * 2u);
+            if (align32) {
+                const auto *r0_32 = reinterpret_cast<const uint32_t *>(r0);
+                const auto *r1_32 = reinterpret_cast<const uint32_t *>(r1);
+                for (uint32_t dd = 0u; dd < dh; dd += 2u) {
+                    const uint32_t w0 = r0_32[dd >> 1];
+                    const uint32_t w1 = r1_32[dd >> 1];
+                    const uint32_t base_w = ((dd >> 4) << 7) + ((dd & 15u) << 3) + pair;
+                    kw32[base_w] = (w0 & 0xFFFFu) | ((w1 & 0xFFFFu) << 16);
+                    kw32[base_w + 8u] = (w0 >> 16) | (w1 & 0xFFFF0000u);
+                }
+            } else {
+                for (uint32_t dd = 0u; dd < dh; ++dd) {
+                    kw32[((dd >> 4) << 7) + ((dd & 15u) << 3) + pair] = uint32_t(r0[dd]) | (uint32_t(r1[dd]) << 16);
+                }
+            }
+        }
+        if (n < n1) {
+            auto *kw16 = (uint16_t *)d.dst_addr;
+            const auto *r0 = (const uint16_t *)(d.src_addr + (n * kv_row_elems + head_off) * 2u);
+            for (uint32_t dd = 0u; dd < dh; ++dd) {
+                kw16[((dd >> 4) << 8) + ((dd & 15u) << 4) + n] = r0[dd];
+            }
+        }
+        return;
+    }
+    if (d.mode == 1u) {
+        const uint32_t k_valid = d.p0, d_strips = d.p1, kv_row_elems = d.p2;
+        const uint32_t head_off = d.p3, dh = d.p4;
+        auto *vw32 = (uint32_t *)d.dst_addr;
+        auto *vw16 = (uint16_t *)d.dst_addr;
+        for (uint32_t ds = 0u; ds < d_strips; ++ds) {
+            uint32_t *z = vw32 + ((ds * 4u) << 7);
+            for (uint32_t w = 0u; w < 128u; ++w) z[w] = 0u;
+        }
+        const uint32_t k1 = (16u < k_valid) ? 16u : k_valid;
+        const uint32_t d_full_t = dh >> 4;
+        for (uint32_t k = 0u; k < k1; ++k) {
+            const auto *vr16 = (const uint16_t *)(d.src_addr + (k * kv_row_elems + head_off) * 2u);
+            const auto *vr32 = reinterpret_cast<const uint32_t *>(vr16);
+            for (uint32_t dt = 0u; dt < d_full_t; ++dt) {
+                const uint32_t *sf = vr32 + dt * 8u;
+                uint32_t *df = vw32 + (((dt * 4u) << 7) + (k << 3));
+                for (uint32_t w = 0u; w < 8u; ++w) df[w] = sf[w];
+            }
+            for (uint32_t dd = d_full_t << 4; dd < dh; ++dd) {
+                vw16[(((dd >> 4) * 4u) << 8) + (k << 4) + (dd & 15u)] = vr16[dd];
+            }
+        }
+        return;
+    }
+    if (d.mode == 2u) {
+        const uint32_t bq = d.p0, bq_step = d.p1, nt = d.p2, d_pad = d.p3;
+        const uint32_t dh = d.p4, ds0 = d.p5, ds_cnt = d.p6;
+        const uint32_t r1 = bq >> 2;
+        const auto *pv_f32 = (const float *)d.src_addr;
+        auto *oa = (float *)d.dst_addr;
+        const auto *ml = (const float *)d.aux_addr;
+        for (uint32_t r = 0u; r < r1; ++r) {
+            const float ar = ml[2u * bq_step + r];
+            const float br = ml[3u * bq_step + r];
+            for (uint32_t ds = 0u; ds < ds_cnt; ++ds) {
+                const uint32_t d_base = (ds0 + ds) * 16u;
+                const uint32_t dv = (d_base + 16u <= dh) ? 16u : (dh - d_base);
+                const float *pvr = pv_f32 + (ds * nt + r) * 16u;
+                float *oar = oa + r * d_pad + d_base;
+                for (uint32_t i = 0u; i < dv; ++i) oar[i] = q4_fma(oar[i], ar, q4_mul(pvr[i], br));
+            }
+        }
+        return;
+    }
+    if (d.mode == 3u) {
+        const uint32_t n_f = d.p0, is_first = d.p1;
+        const uint32_t i1 = n_f >> 2;
+        const auto *pf = (const float *)d.src_addr;
+        auto *acc = (float *)d.dst_addr;
+        if (is_first) {
+            for (uint32_t i = 0u; i < i1; ++i) acc[i] = pf[i];
+        } else {
+            for (uint32_t i = 0u; i < i1; ++i) acc[i] = q4_add(acc[i], pf[i]);
+        }
+        return;
+    }
+    if constexpr (at_has_op(AT_KOP_GRID_SAMPLE)) {
+        if (d.mode == 4u) {
+            const auto *p0 = (const uint16_t *)d.src_addr;
+            const auto *p1 = (const uint16_t *)d.p0;
+            const uint32_t rel0 = d.p1, in_rps = d.p2, h_in = d.p3, w_in = d.p4, g_run = d.p5;
+            const uint32_t w_out_n = d.p6 & 0xFFFFu;
+            const bool border_pad = ((d.p6 >> 16) & 1u) != 0u;
+            const bool align_corners = ((d.p6 >> 17) & 1u) != 0u;
+            const uint32_t r1 = g_run >> 2;
+            for (uint32_t r = 0u; r < r1; ++r) {
+                t3_gs_nchw_row_fast_o2(p0, p1, 0u, in_rps, rel0, h_in, w_in,
+                                       ((const uint32_t *)d.aux_addr) + r * w_out_n, w_out_n,
+                                       ((uint16_t *)d.dst_addr) + r * w_out_n, border_pad, align_corners);
+            }
+        }
+    }
+}
+
+[[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static void at_t3_run_fa_work(
+    const AtT3FaDesc &d) {
+    at_t3_write_desc(&d, sizeof(AtT3FaDesc) / 4u);
+    const uint32_t s0 = trisc_issue(0u, AT_TRISC_CMD_T3_FA_WORK);
+    const uint32_t s1 = trisc_issue(1u, AT_TRISC_CMD_T3_FA_WORK);
+    const uint32_t s2 = trisc_issue(2u, AT_TRISC_CMD_T3_FA_WORK);
+    at_t3_fa_work_brisc(d);
+    FENCE_L1();
+    trisc_wait(0u, s0);
+    trisc_wait(1u, s1);
+    trisc_wait(2u, s2);
 }
 
 [[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static void at_t3_run_pool_max(
@@ -4240,6 +4460,119 @@ struct Tier3SubSplit {
         const uint32_t w_base_fixed = w_single_loaded
                                           ? AT_MODEL_DRAM_PING_A
                                           : (lyr.pin_l1_addr + my_ns0 * lyr.strip_bytes);
+
+        // Fast multi-row batched 1x1 height-sharded path (w_in==w_out==1, kh==kw==1):
+        // packs up to 64 contiguous rows into x_tiled and runs 1 FPU strip matmul per batch.
+        const bool fast_1x1_flat =
+            in_dram && out_dram && (conv_split_mode == 0u) && (n_batches == 1u) &&
+            (kh == 1u) && (kw == 1u) && (w_in == 1u) && (w_out == 1u) &&
+            (sh == 1u) && (sw == 1u) && (ph == 0u) && (pw == 0u) &&
+            cin_aligned16 && (lyr.bias_l1_addr == 0u) &&
+            (!has_res || (res_dram && res_rps == out_rps));
+        if (fast_1x1_flat && my_n_strips > 0u) {
+            const uint32_t so_mb_cap = (AT_MODEL_STRIP_OUT_BYTES / (my_n_strips * so_row_b)) & ~7u;
+            uint32_t flat_mb_cap = (so_mb_cap < max_mb) ? so_mb_cap : max_mb;
+            if (flat_mb_cap >= 8u && out_rps <= flat_mb_cap) {
+                const uint32_t batch_s_cap = flat_mb_cap / out_rps;
+                const uint32_t c_tiles = c_in >> 4;
+                for (uint32_t os = s0; os < s1; ) {
+                    const uint32_t os_cnt = (s1 - os < batch_s_cap) ? (s1 - os) : batch_s_cap;
+                    const uint32_t ho0 = os * out_rps;
+                    const uint32_t ho1 = ((os + os_cnt) * out_rps < h_out) ? ((os + os_cnt) * out_rps) : h_out;
+                    const uint32_t mb = ho1 - ho0;
+                    const uint32_t nt = (mb + 7u) & ~7u;
+                    auto *xt32 = (uint32_t *)AT_MODEL_X_TILED_ADDR;
+                    for (uint32_t r = 0u; r < mb; ++r) {
+                        const uint32_t hi = ho0 + r;
+                        const uint32_t si = hi / in_rps;
+                        const uint32_t lri = hi - si * in_rps;
+                        const auto *s32 = (const uint32_t *)(tier3_cache_get(c, in_cache, si) + lri * in_row_bytes);
+                        for (uint32_t ct = 0u; ct < c_tiles; ++ct) {
+                            const uint32_t *sf = s32 + ct * 8u;
+                            uint32_t *df = xt32 + (ct * nt + r) * 8u;
+                            df[0] = sf[0]; df[1] = sf[1]; df[2] = sf[2]; df[3] = sf[3];
+                            df[4] = sf[4]; df[5] = sf[5]; df[6] = sf[6]; df[7] = sf[7];
+                        }
+                    }
+                    if (mb < nt) {
+                        for (uint32_t ct = 0u; ct < c_tiles; ++ct) {
+                            for (uint32_t r = mb; r < nt; ++r) {
+                                uint32_t *df = xt32 + (ct * nt + r) * 8u;
+                                for (uint32_t w = 0u; w < 8u; ++w) df[w] = 0u;
+                            }
+                        }
+                    }
+                    for (uint32_t kt = c_tiles; kt < k_tiles; ++kt) {
+                        uint32_t *df = xt32 + (kt * nt) * 8u;
+                        const uint32_t nz = nt * 8u;
+                        for (uint32_t w = 0u; w < nz; ++w) df[w] = 0u;
+                    }
+                    if (lyr.bias_in_k != 0u) {
+                        stamp_bias_one_xt(AT_MODEL_X_TILED_ADDR, mb, nt, c_in, k_tiles * 16u, 1u);
+                    }
+                    FENCE_L1();
+                    AuturboStripDesc sd{};
+                    sd.x_addr = AT_MODEL_X_TILED_ADDR;
+                    sd.w_base = w_base_fixed;
+                    sd.out_addr = AT_MODEL_STRIP_OUT_ADDR;
+                    sd.w_strip_bytes = lyr.strip_bytes;
+                    sd.n_strips = my_n_strips;
+                    sd.k_tiles = k_tiles;
+                    sd.nt = nt;
+                    sd.phases = lyr.fidelity;
+                    sd.w_format = lyr.weight_format;
+                    sd.sfpu_act = hw_sfpu_act ? lyr.activation : AT_ACT_NONE;
+                    sd.out_format = use_hw_bf16 ? AT_FMT_BF16 : AT_FMT_FP32;
+                    run_strip_local(sd);
+
+                    const auto *so16 = (const uint16_t *)AT_MODEL_STRIP_OUT_ADDR;
+                    const auto *so32 = (const float *)AT_MODEL_STRIP_OUT_ADDR;
+                    for (uint32_t oi = 0u; oi < os_cnt; ++oi) {
+                        const uint32_t os_cur = os + oi;
+                        const uint32_t s_r0 = oi * out_rps;
+                        const uint32_t s_r1 = (s_r0 + out_rps < mb) ? (s_r0 + out_rps) : mb;
+                        const uint32_t s_cnt = s_r1 - s_r0;
+                        tier3_zero_tail(t3_out_addr, s_cnt * out_row_bytes, out_stride);
+                        if (has_res) {
+                            tier3_read_stripe(c, lyr.res_dram_base, res_stride, os_cur, t3_res_addr);
+                        }
+                        for (uint32_t lr = 0u; lr < s_cnt; ++lr) {
+                            const uint32_t r_loc = s_r0 + lr;
+                            auto *dst16 = (uint16_t *)(t3_out_addr + lr * out_row_bytes);
+                            const auto *res16 = has_res ? (const uint16_t *)(t3_res_addr + lr * out_row_bytes) : nullptr;
+                            for (uint32_t s = 0u; s < my_n_strips; ++s) {
+                                const uint32_t c_base = s * 16u;
+                                if (c_base >= c_out) break;
+                                const uint32_t cv = (c_base + 16u <= c_out) ? 16u : (c_out - c_base);
+                                if (use_hw_bf16) {
+                                    const uint16_t *sr = so16 + (s * nt + r_loc) * 16u;
+                                    if (cv == 16u && ((uintptr_t(dst16 + c_base) & 3u) == 0u)) {
+                                        const auto *sr32 = reinterpret_cast<const uint32_t *>(sr);
+                                        auto *d32 = reinterpret_cast<uint32_t *>(dst16 + c_base);
+                                        for (uint32_t w = 0u; w < 8u; ++w) d32[w] = sr32[w];
+                                    } else {
+                                        for (uint32_t i = 0u; i < cv; ++i) dst16[c_base + i] = sr[i];
+                                    }
+                                } else {
+                                    const float *sr = so32 + (s * nt + r_loc) * 16u;
+                                    for (uint32_t i = 0u; i < cv; ++i) {
+                                        float v = sr[i];
+                                        if (!hw_sfpu_act && lyr.post_res_act == 0u) v = at_t3_apply_act(v, lyr.activation);
+                                        if (res16) v = q4_add(v, at_bf16_to_f32(res16[c_base + i]));
+                                        if (lyr.post_res_act != 0u) v = at_t3_apply_act(v, lyr.activation);
+                                        dst16[c_base + i] = at_bh_pack_bf16(v);
+                                    }
+                                }
+                            }
+                        }
+                        tier3_write_stripe(c, lyr.out_dram_base, out_stride, os_cur, t3_out_addr);
+                    }
+                    os += os_cnt;
+                }
+                if (active > 1u) at_sync_active();
+                return true;
+            }
+        }
 
         for (uint32_t os = s0; os < s1; ++os) {
             const uint32_t ho_start = os * out_rps;
@@ -4752,9 +5085,64 @@ struct Tier3SubSplit {
                              lyr.in_dram_base, in_stride);
         }
         const bool sep_max_ok = (mode == 0u) && in_dram && out_dram && ((c_in & 1u) == 0u) && (c_in > 0u);
+        const bool fast_1d_reduce = in_dram && out_dram && (sp.split_mode == 0u) &&
+                                    (kh == 1u) && (ph == 0u) && (pw == 0u) && (c_in == 1u) &&
+                                    (w_out == 1u) && (sh == 1u) && (sw == kw) && (w_in == kw);
         const uint32_t max_cb = (c_in * 4u <= 48u * 1024u) ? c_in : (12u * 1024u);
         const uint32_t max_wb = (max_cb * 4u > 0u) ? ((48u * 1024u) / (max_cb * 4u)) : 1u;
         const float inv_area_fixed = (lyr.attn_scale > 0.0f) ? lyr.attn_scale : q4_recip(float(kh * kw));
+
+        if (fast_1d_reduce) {
+            uint32_t cached_si = 0xFFFFFFFFu;
+            for (uint32_t os = sp.s0; os < sp.s1; ++os) {
+                const uint32_t ho_start = os * out_rps;
+                const uint32_t ho_end = (ho_start + out_rps < h_out) ? (ho_start + out_rps) : h_out;
+                tier3_zero_tail(t3_out_addr, (ho_end - ho_start) * 2u, out_stride);
+                auto *out16 = (uint16_t *)t3_out_addr;
+                uint32_t ho = ho_start;
+                uint32_t si = ho / in_rps;
+                uint32_t lri = ho - si * in_rps;
+                while (ho < ho_end) {
+                    if (si != cached_si) {
+                        tier3_read_stripe(c, lyr.in_dram_base, in_stride, si, t3_in_addr);
+                        cached_si = si;
+                    }
+                    uint32_t run = in_rps - lri;
+                    if (ho + run > ho_end) run = ho_end - ho;
+                    const auto *src16 = (const uint16_t *)(t3_in_addr + lri * kw * 2u);
+                    for (uint32_t r = 0u; r < run; ++r) {
+                        const uint16_t *row_p = src16 + r * kw;
+                        float acc = init_val;
+                        if (mode == 0u) {
+                            for (uint32_t k = 0u; k < kw; ++k) {
+                                const float v = at_bf16_to_f32(row_p[k]);
+                                if (v > acc) acc = v;
+                            }
+                        } else {
+                            uint32_t k = 0u;
+                            if ((kw & 1u) == 0u && ((uintptr_t(row_p) & 3u) == 0u)) {
+                                const auto *r32 = reinterpret_cast<const uint32_t *>(row_p);
+                                for (; k < kw; k += 2u) {
+                                    const uint32_t pw32 = r32[k >> 1];
+                                    acc = q4_add(acc, at_bf16_to_f32(uint16_t(pw32)));
+                                    acc = q4_add(acc, at_bf16_to_f32(uint16_t(pw32 >> 16)));
+                                }
+                            } else {
+                                for (; k < kw; ++k) acc = q4_add(acc, at_bf16_to_f32(row_p[k]));
+                            }
+                            if (inv_area_fixed != 1.0f) acc = q4_mul(acc, inv_area_fixed);
+                        }
+                        out16[(ho - ho_start) + r] = at_bh_pack_bf16(acc);
+                    }
+                    ho += run;
+                    ++si;
+                    lri = 0u;
+                }
+                tier3_write_stripe(c, lyr.out_dram_base, out_stride, os, t3_out_addr);
+            }
+            if (active > 1u) at_sync_active();
+            return true;
+        }
 
         for (uint32_t os = sp.s0; os < sp.s1; ++os) {
             const uint32_t ho_start = os * out_rps;
@@ -5384,7 +5772,8 @@ struct Tier3SubSplit {
     const uint32_t row_elems = w_out * c_out;
     const uint32_t mode = lyr.gated_mode;
     const bool is_concat_m = (mode == AT_GATED_CONCAT_M);
-    const bool is_binary = (mode >= 1u && mode <= 4u) || is_concat_m;
+    const bool is_binary =
+        (mode >= 1u && mode <= 4u) || is_concat_m || (mode == AT_GATED_DIV) || (mode == AT_GATED_SUB);
 
     const bool a_dram = (lyr.in_in_dram != 0u);
     const bool b_dram = is_binary && (lyr.src1_in_dram != 0u);
@@ -5416,7 +5805,11 @@ struct Tier3SubSplit {
         }
         const uint32_t w_a = lyr.im2col_w_in ? lyr.im2col_w_in : 1u;
         const uint32_t h_a = lyr.im2col_h_in ? lyr.im2col_h_in : 0u;
-        const uint32_t m_a = h_a * w_a;
+        const uint32_t m_a = (h_a > 0u)
+                                 ? (h_a * w_a)
+                                 : ((lyr.src1_rows > 0u && lyr.m_logical >= lyr.src1_rows)
+                                        ? (lyr.m_logical - lyr.src1_rows)
+                                        : 0u);
         const uint32_t w_b = lyr.concat_c1 ? lyr.concat_c1 : 1u;
         const uint32_t max_wb = (!out_dram && tile != 0u && c_out > 0u)
                                     ? ((48u * 1024u >= c_out * 4u) ? ((48u * 1024u) / (c_out * 4u)) : 1u)
@@ -5514,10 +5907,72 @@ struct Tier3SubSplit {
         return out_dram;
     }
 
+    const bool has_nd_bcast = is_binary && (lyr.slice_start == 1u);
+    const bool has_bcast = is_binary && (lyr.src1_rows > 0u) && (lyr.src1_cols > 0u) &&
+                           (has_nd_bcast || (lyr.src1_rows != lyr.m_logical) || (lyr.src1_cols != c_out));
+    const uint32_t b_w = (has_bcast && !has_nd_bcast && h_out > 1u && w_out > 1u && lyr.src1_rows == lyr.m_logical &&
+                          (!b_dram || b_rps * w_out * lyr.src1_cols * 2u <= b_stride))
+                             ? w_out
+                             : 1u;
+    const uint32_t b_row_elems_bc = b_w * lyr.src1_cols;
+
     const Tier3SubSplit sp = tier3_plan_sub_split(
         tile, active, out_dram, num_out_stripes, h_out, w_out, out_rps, out_row_bytes, c_out * 2u, true);
 
     if (sp.s1 > sp.s0) {
+        // 4-CPU contiguous-run fast path for middle-axis ND broadcast MUL/ADD (e.g. [O, R, I, C] * [O, 1, I, C]).
+        const bool fast_4cpu_nd =
+            has_nd_bcast && a_dram && b_dram && out_dram && (w_out == 1u) && (sp.split_mode == 0u) &&
+            (lyr.src1_cols == c_out) && ((c_out & 1u) == 0u) &&
+            (mode == AT_GATED_MUL || mode == AT_GATED_ADD) &&
+            (lyr.transpose_in_shape[0] == 1u) && (lyr.transpose_perm[1] == 0u) &&
+            (lyr.transpose_perm[2] == 1u) && (lyr.transpose_perm[3] == 0u);
+        if (fast_4cpu_nd) {
+            const uint32_t nd_d3 = lyr.transpose_in_shape[3];
+            const uint32_t nd_d23 = lyr.transpose_in_shape[2] * nd_d3;
+            for (uint32_t os = sp.s0; os < sp.s1; ++os) {
+                const uint32_t ho_start = os * out_rps;
+                const uint32_t ho_end = (ho_start + out_rps < h_out) ? (ho_start + out_rps) : h_out;
+                tier3_zero_tail(t3_out_addr, (ho_end - ho_start) * out_row_bytes, out_stride);
+                uint32_t ho = ho_start;
+                while (ho < ho_end) {
+                    const uint32_t sa = ho / a_rps;
+                    const uint32_t lra = ho - sa * a_rps;
+                    if (sa != cached_a_s) {
+                        tier3_read_stripe(c, lyr.in_dram_base, a_stride, sa, t3_in_addr);
+                        cached_a_s = sa;
+                    }
+                    const uint32_t q_o = ho / nd_d23;
+                    const uint32_t rem_o = ho - q_o * nd_d23;
+                    const uint32_t r_in = (rem_o >= nd_d3) ? (rem_o % nd_d3) : rem_o;
+                    const uint32_t r_b = q_o * nd_d3 + r_in;
+                    const uint32_t sb = r_b / b_rps;
+                    const uint32_t lrb = r_b - sb * b_rps;
+                    if (sb != cached_b_s) {
+                        tier3_read_stripe(c, lyr.src1_dram_base, b_stride, sb, b_buf);
+                        cached_b_s = sb;
+                    }
+                    uint32_t run = ho_end - ho;
+                    if (a_rps - lra < run) run = a_rps - lra;
+                    if (b_rps - lrb < run) run = b_rps - lrb;
+                    if (nd_d3 - r_in < run) run = nd_d3 - r_in;
+                    const uint32_t n_el = run * c_out;
+                    AtT3EltDesc ed{};
+                    ed.a_addr = t3_in_addr + lra * out_row_bytes;
+                    ed.b_addr = b_buf + lrb * out_row_bytes;
+                    ed.out_addr = t3_out_addr + (ho - ho_start) * out_row_bytes;
+                    ed.count = n_el;
+                    ed.kind = 1u;
+                    ed.flags = (mode << 8);
+                    at_t3_run_eltwise(ed, n_el >= 128u);
+                    ho += run;
+                }
+                tier3_write_stripe(c, lyr.out_dram_base, out_stride, os, t3_out_addr);
+            }
+            if (active > 1u) at_sync_active();
+            return true;
+        }
+
         for (uint32_t os = sp.s0; os < sp.s1; ++os) {
             const uint32_t ho_start = os * out_rps;
             const uint32_t ho_end = (ho_start + out_rps < h_out) ? (ho_start + out_rps) : h_out;
@@ -5544,6 +5999,126 @@ struct Tier3SubSplit {
                 } else {
                     a32 = (const float *)lyr.input_l1_addr + ho * row_elems;
                 }
+                uint16_t *out16 = out_dram
+                                      ? (uint16_t *)(t3_out_addr + (ho - ho_start) * out_row_bytes)
+                                      : nullptr;
+
+                if (has_bcast) {
+                    const bool bcast_2d_h = (!has_nd_bcast) && (b_w == 1u) && (h_out > 1u) && (w_out > 1u) &&
+                                            (lyr.src1_rows == h_out) && (lyr.src1_rows != w_out) &&
+                                            (lyr.src1_cols <= c_out);
+                    const bool bcast_2d_wflat = (!has_nd_bcast) && (b_w == 1u) && (h_out > 1u) && (w_out > 1u) &&
+                                                (lyr.src1_rows == 1u) && (lyr.src1_cols == w_out * c_out);
+                    const bool nd_mid_fast = has_nd_bcast && (lyr.transpose_in_shape[0] == 1u) &&
+                                             (lyr.transpose_perm[1] == 0u) && (lyr.transpose_perm[2] == 1u) &&
+                                             (lyr.transpose_perm[3] == 0u);
+                    const uint32_t nd_d2 = lyr.transpose_in_shape[2];
+                    const uint32_t nd_d3 = lyr.transpose_in_shape[3];
+                    const uint32_t nd_d23 = nd_d2 * nd_d3;
+                    const bool fast_pair_bc = a_dram && b_dram && out_dram && (b_w == 1u) && (!bcast_2d_wflat) &&
+                                              (lyr.src1_cols == c_out) && ((c_out & 1u) == 0u) &&
+                                              (mode == AT_GATED_MUL || mode == AT_GATED_ADD || mode == AT_GATED_SUB);
+                    const uint32_t max_wb = (!out_dram && tile != 0u && c_out > 0u)
+                                                ? ((48u * 1024u >= c_out * 4u) ? ((48u * 1024u) / (c_out * 4u)) : 1u)
+                                                : (r_wo1 - r_wo0);
+                    for (uint32_t wo0 = r_wo0; wo0 < r_wo1; wo0 += max_wb) {
+                        const uint32_t wb = (r_wo1 - wo0 < max_wb) ? (r_wo1 - wo0) : max_wb;
+                        float *out32 = (!out_dram)
+                                           ? ((tile == 0u) ? ((float *)lyr.output_l1_addr + (ho * w_out + wo0) * c_out)
+                                                           : (float *)local_stage_addr)
+                                           : nullptr;
+                        for (uint32_t p = 0u; p < wb; ++p) {
+                            const uint32_t wo = wo0 + p;
+                            const uint32_t r_out = ho * w_out + wo;
+                            uint32_t r_b = 0u;
+                            if (nd_mid_fast) {
+                                const uint32_t q_o = r_out / nd_d23;
+                                const uint32_t rem_o = r_out - q_o * nd_d23;
+                                const uint32_t r_in = (rem_o >= nd_d3) ? (rem_o % nd_d3) : rem_o;
+                                r_b = q_o * nd_d3 + r_in;
+                            } else if (has_nd_bcast) {
+                                uint32_t tmp = r_out, rb = 0u, bmul = 1u;
+                                for (int k = 3; k >= 0; --k) {
+                                    const uint32_t dk = lyr.transpose_in_shape[k];
+                                    const uint32_t coord = (dk > 1u) ? (tmp % dk) : 0u;
+                                    if (dk > 1u) tmp /= dk;
+                                    if (lyr.transpose_perm[k] == 0u) {
+                                        rb += coord * bmul;
+                                        bmul *= dk;
+                                    }
+                                }
+                                r_b = rb;
+                            } else if (b_w > 1u || bcast_2d_h) r_b = ho;
+                            else if (bcast_2d_wflat) r_b = 0u;
+                            else r_b = r_out % lyr.src1_rows;
+
+                            const uint16_t *b16_row = nullptr;
+                            const float *b32_row = nullptr;
+                            if (b_dram) {
+                                const uint32_t sb = r_b / b_rps;
+                                const uint32_t lrb = r_b - sb * b_rps;
+                                if (sb != cached_b_s) {
+                                    tier3_read_stripe(c, lyr.src1_dram_base, b_stride, sb, b_buf);
+                                    cached_b_s = sb;
+                                }
+                                b16_row = (const uint16_t *)(b_buf + lrb * b_row_elems_bc * 2u);
+                            } else {
+                                b32_row = (const float *)lyr.src1_l1_addr + r_b * b_row_elems_bc;
+                            }
+                            if (fast_pair_bc &&
+                                (((uintptr_t(a16 + wo * c_out) | uintptr_t(b16_row) | uintptr_t(out16 + wo * c_out)) & 3u) == 0u)) {
+                                const auto *pa32 = reinterpret_cast<const uint32_t *>(a16 + wo * c_out);
+                                const auto *pb32 = reinterpret_cast<const uint32_t *>(b16_row);
+                                auto *po32 = reinterpret_cast<uint32_t *>(out16 + wo * c_out);
+                                const uint32_t nw = c_out >> 1;
+                                if (mode == AT_GATED_MUL) {
+                                    for (uint32_t wi = 0u; wi < nw; ++wi) {
+                                        const uint32_t wa = pa32[wi], wb32 = pb32[wi];
+                                        const float y0 = q4_mul(at_bf16_to_f32(uint16_t(wa)), at_bf16_to_f32(uint16_t(wb32)));
+                                        const float y1 = q4_mul(at_bf16_to_f32(uint16_t(wa >> 16)), at_bf16_to_f32(uint16_t(wb32 >> 16)));
+                                        po32[wi] = uint32_t(at_bh_pack_bf16(y0)) | (uint32_t(at_bh_pack_bf16(y1)) << 16);
+                                    }
+                                } else if (mode == AT_GATED_ADD) {
+                                    for (uint32_t wi = 0u; wi < nw; ++wi) {
+                                        const uint32_t wa = pa32[wi], wb32 = pb32[wi];
+                                        const float y0 = q4_add(at_bf16_to_f32(uint16_t(wa)), at_bf16_to_f32(uint16_t(wb32)));
+                                        const float y1 = q4_add(at_bf16_to_f32(uint16_t(wa >> 16)), at_bf16_to_f32(uint16_t(wb32 >> 16)));
+                                        po32[wi] = uint32_t(at_bh_pack_bf16(y0)) | (uint32_t(at_bh_pack_bf16(y1)) << 16);
+                                    }
+                                } else {
+                                    for (uint32_t wi = 0u; wi < nw; ++wi) {
+                                        const uint32_t wa = pa32[wi], wb32 = pb32[wi];
+                                        const float y0 = q4_sub(at_bf16_to_f32(uint16_t(wa)), at_bf16_to_f32(uint16_t(wb32)));
+                                        const float y1 = q4_sub(at_bf16_to_f32(uint16_t(wa >> 16)), at_bf16_to_f32(uint16_t(wb32 >> 16)));
+                                        po32[wi] = uint32_t(at_bh_pack_bf16(y0)) | (uint32_t(at_bh_pack_bf16(y1)) << 16);
+                                    }
+                                }
+                            } else {
+                                for (uint32_t ci = 0u; ci < c_out; ++ci) {
+                                    uint32_t c_b = 0u;
+                                    if (b_w > 1u) c_b = wo * lyr.src1_cols + (ci % lyr.src1_cols);
+                                    else if (bcast_2d_wflat) c_b = wo * c_out + ci;
+                                    else c_b = ci % lyr.src1_cols;
+                                    const uint32_t idx = wo * c_out + ci;
+                                    const float va = a_dram ? at_bf16_to_f32(a16[idx]) : a32[idx];
+                                    const float vb = b_dram ? at_bf16_to_f32(b16_row[c_b]) : b32_row[c_b];
+                                    const float y = at_t3_eval_gated(va, vb, mode, lyr.scalar_const, lyr.scalar_const2);
+                                    if (out_dram) out16[idx] = at_bh_pack_bf16(y);
+                                    else out32[p * c_out + ci] = y;
+                                }
+                            }
+                        }
+                        if (!out_dram) {
+                            FENCE_L1();
+                            if (tile != 0u) {
+                                noc_write_sync(c->root_coord, lyr.output_l1_addr + (ho * w_out + wo0) * c_out * 4u,
+                                               local_stage_addr, wb * c_out * 4u);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
                 const uint16_t *b16 = nullptr;
                 const float *b32 = nullptr;
                 if (is_binary) {
@@ -5559,9 +6134,6 @@ struct Tier3SubSplit {
                         b32 = (const float *)lyr.src1_l1_addr + ho * row_elems;
                     }
                 }
-                uint16_t *out16 = out_dram
-                                      ? (uint16_t *)(t3_out_addr + (ho - ho_start) * out_row_bytes)
-                                      : nullptr;
                 if (mode == AT_GATED_SOFTMAX) {
                     const uint32_t n_pix = r_wo1 - r_wo0;
                     if (out_dram && a_dram && c_out > 0u && c_out <= 256u && n_pix > 0u) {
@@ -5625,7 +6197,9 @@ struct Tier3SubSplit {
                 const uint32_t e_lo = r_wo0 * c_out;
                 const uint32_t e_hi = r_wo1 * c_out;
                 const uint32_t e_cnt = e_hi - e_lo;
-                if (out_dram && a_dram && (!is_binary || b_dram) && e_cnt >= 2u) {
+                const bool elt_fast_mode = (mode < AT_GATED_DIV) || (mode == AT_GATED_SUB) ||
+                                           (mode == AT_GATED_SCALE) || (mode == AT_GATED_ADD_CONST);
+                if (elt_fast_mode && out_dram && a_dram && (!is_binary || b_dram) && e_cnt >= 2u && ((e_cnt & 1u) == 0u)) {
                     const uint32_t a_ptr = uint32_t(a16 + e_lo);
                     const uint32_t b_ptr = is_binary ? uint32_t(b16 + e_lo) : 0u;
                     const uint32_t o_ptr = uint32_t(out16 + e_lo);
@@ -5635,7 +6209,7 @@ struct Tier3SubSplit {
                         ed.b_addr = b_ptr;
                         ed.out_addr = o_ptr;
                         ed.count = e_cnt;
-                        ed.c0 = 0u;
+                        ed.c0 = q4_bits(lyr.scalar_const);
                         ed.c1 = 0u;
                         ed.kind = 1u;
                         ed.flags = 7u | (mode << 8);
@@ -5655,7 +6229,7 @@ struct Tier3SubSplit {
                         const uint32_t idx = e0 + i;
                         const float va = a_dram ? at_bf16_to_f32(a16[idx]) : a32[idx];
                         const float vb = is_binary ? (b_dram ? at_bf16_to_f32(b16[idx]) : b32[idx]) : 0.0f;
-                        const float y = at_t3_eval_gated(va, vb, mode);
+                        const float y = at_t3_eval_gated(va, vb, mode, lyr.scalar_const, lyr.scalar_const2);
                         if (out_dram) out16[idx] = at_bh_pack_bf16(y);
                         else out32[i] = y;
                     }
@@ -5687,6 +6261,66 @@ struct Tier3SubSplit {
 }
 
 // Model-agnostic Tier-3 GridSample (zeros/border padding, align_corners=false|true).
+[[gnu::noinline, gnu::optimize("O2"), maybe_unused]] static void t3_gs_nchw_row_fast_o2(
+    const uint16_t *p0_base, const uint16_t *p1_base, uint32_t s_p0_row0, uint32_t split_row,
+    uint32_t in_plane_row0, uint32_t h_in, uint32_t w_in,
+    const uint32_t *g32_base, uint32_t w_out_n, uint16_t *o16,
+    bool border_pad, bool align_corners) {
+    const float max_x = float(w_in - 1u), max_y = float(h_in - 1u);
+    const float fw = float(w_in), fh = float(h_in);
+    for (uint32_t wo = 0u; wo < w_out_n; ++wo) {
+        const uint32_t gp32 = g32_base[wo];
+        const float gx = at_bf16_to_f32(uint16_t(gp32));
+        const float gy = at_bf16_to_f32(uint16_t(gp32 >> 16));
+        float ix = align_corners ? q4_mul(q4_mul(q4_add(gx, 1.0f), 0.5f), max_x)
+                                 : q4_sub(q4_mul(q4_mul(q4_add(gx, 1.0f), fw), 0.5f), 0.5f);
+        float iy = align_corners ? q4_mul(q4_mul(q4_add(gy, 1.0f), 0.5f), max_y)
+                                 : q4_sub(q4_mul(q4_mul(q4_add(gy, 1.0f), fh), 0.5f), 0.5f);
+        if (border_pad) {
+            if (ix < 0.0f) ix = 0.0f;
+            if (ix > max_x) ix = max_x;
+            if (iy < 0.0f) iy = 0.0f;
+            if (iy > max_y) iy = max_y;
+        }
+        int32_t x0 = at_f32_floor_to_i32(ix), y0 = at_f32_floor_to_i32(iy);
+        int32_t x1 = x0 + 1, y1 = y0 + 1;
+        const float wx = q4_sub(ix, float(x0)), wy = q4_sub(iy, float(y0));
+        const float ox_w = q4_sub(1.0f, wx), oy_w = q4_sub(1.0f, wy);
+        const float w00 = q4_mul(oy_w, ox_w), w01 = q4_mul(oy_w, wx);
+        const float w10 = q4_mul(wy, ox_w), w11 = q4_mul(wy, wx);
+        if (border_pad) {
+            if (x0 < 0) x0 = 0;
+            if (x0 >= int32_t(w_in)) x0 = int32_t(w_in) - 1;
+            if (x1 < 0) x1 = 0;
+            if (x1 >= int32_t(w_in)) x1 = int32_t(w_in) - 1;
+            if (y0 < 0) y0 = 0;
+            if (y0 >= int32_t(h_in)) y0 = int32_t(h_in) - 1;
+            if (y1 < 0) y1 = 0;
+            if (y1 >= int32_t(h_in)) y1 = int32_t(h_in) - 1;
+        }
+        const bool y0_ok = (y0 >= 0 && y0 < int32_t(h_in));
+        const bool y1_ok = (y1 >= 0 && y1 < int32_t(h_in));
+        const bool x0_ok = (x0 >= 0 && x0 < int32_t(w_in));
+        const bool x1_ok = (x1 >= 0 && x1 < int32_t(w_in));
+        float acc = 0.0f;
+        if (y0_ok && (x0_ok || x1_ok)) {
+            const uint32_t sy0 = in_plane_row0 + uint32_t(y0);
+            const uint16_t *r0 = (sy0 < split_row) ? (p0_base + (sy0 - s_p0_row0) * w_in)
+                                                   : (p1_base + (sy0 - split_row) * w_in);
+            if (x0_ok) acc = q4_fma(w00, at_bf16_to_f32(r0[x0]), acc);
+            if (x1_ok) acc = q4_fma(w01, at_bf16_to_f32(r0[x1]), acc);
+        }
+        if (y1_ok && (x0_ok || x1_ok)) {
+            const uint32_t sy1 = in_plane_row0 + uint32_t(y1);
+            const uint16_t *r1 = (sy1 < split_row) ? (p0_base + (sy1 - s_p0_row0) * w_in)
+                                                   : (p1_base + (sy1 - split_row) * w_in);
+            if (x0_ok) acc = q4_fma(w10, at_bf16_to_f32(r1[x0]), acc);
+            if (x1_ok) acc = q4_fma(w11, at_bf16_to_f32(r1[x1]), acc);
+        }
+        o16[wo] = at_bh_pack_bf16(acc);
+    }
+}
+
 [[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static bool run_grid_sample_tier3(
     uint32_t tile, uint32_t active, const volatile AuturboConfig *c,
     const AtLayerDesc &lyr, uint32_t local_stage_addr) {
@@ -5695,74 +6329,144 @@ struct Tier3SubSplit {
     const uint32_t mode = lyr.gated_mode;
     const bool border_pad = (mode & 1u) != 0u;
     const bool align_corners = (mode & 2u) != 0u;
+    const bool nchw_layout = (mode & 4u) != 0u;
     const bool in_dram = (lyr.in_in_dram != 0u);
     const bool grid_dram = (lyr.src1_in_dram != 0u);
     const bool out_dram = (lyr.out_in_dram != 0u);
 
     const uint32_t in_rps = (in_dram && lyr.in_rows_per_stripe > 0u) ? lyr.in_rows_per_stripe : 1u;
     const uint32_t in_stride = in_dram ? lyr.in_row_stride() : 0u;
-    const uint32_t in_row_bytes = w_in * c_in * 2u;
     const uint32_t g_rps = (grid_dram && lyr.src1_rows_per_stripe > 0u) ? lyr.src1_rows_per_stripe : 1u;
     const uint32_t g_stride = grid_dram ? lyr.src1_row_stride() : 0u;
     const uint32_t out_rps = (out_dram && lyr.out_rows_per_stripe > 0u) ? lyr.out_rows_per_stripe : 1u;
     const uint32_t out_stride = out_dram ? lyr.out_row_stride() : 0u;
-    const uint32_t out_row_bytes = w_out * c_in * 2u;
-    const uint32_t num_out_stripes = out_dram ? ((h_out + out_rps - 1u) / out_rps) : h_out;
 
-    const uint32_t s0 = (tile * num_out_stripes) / active;
-    const uint32_t s1 = ((tile + 1u) * num_out_stripes) / active;
-    if (s1 <= s0) {
-        if (out_dram && active > 1u) at_sync_active();
-        return out_dram;
-    }
-
-    uint32_t t3_in_addr = 0u, t3_in_bytes = 0u, t3_out_addr = 0u, t3_aux_addr = 0u, t3_aux_bytes = 0u;
-    tier3_partition_buf(out_dram ? out_stride : 0u, grid_dram ? g_stride : 0u,
-                        t3_in_addr, t3_in_bytes, t3_out_addr, t3_aux_addr, t3_aux_bytes);
-    const uint32_t g_buf = (t3_aux_bytes >= g_stride) ? t3_aux_addr : AT_MODEL_X_TILED_ADDR;
-    Tier3StripeCache in_cache{};
-    if (in_dram) {
-        tier3_cache_init(in_cache, t3_in_addr, t3_in_bytes, lyr.in_dram_base, in_stride);
-    }
-    uint32_t cached_g_s = 0xFFFFFFFFu;
-    const float max_x = float(w_in - 1u), max_y = float(h_in - 1u);
-    const uint32_t max_wb = (!out_dram && tile != 0u && c_in > 0u)
-                                ? ((48u * 1024u >= c_in * 4u) ? ((48u * 1024u) / (c_in * 4u)) : 1u)
-                                : w_out;
-
-    for (uint32_t os = s0; os < s1; ++os) {
-        const uint32_t ho_start = os * out_rps;
-        const uint32_t ho_end = (ho_start + out_rps < h_out) ? (ho_start + out_rps) : h_out;
-        if (out_dram) {
-            tier3_zero_tail(t3_out_addr, (ho_end - ho_start) * out_row_bytes, out_stride);
+    if (nchw_layout) {
+        // Native NCHW GridSample: input [N, C, H_in, W_in] (row = W_in),
+        // grid [N, H_out, W_out, 2] (row = 2), output [N, C, H_out, W_out] (row = W_out).
+        const uint32_t c_ch = c_in;
+        const uint32_t h_out_n = w_out;
+        const uint32_t w_out_n = lyr.n_logical;
+        const uint32_t m_rows = lyr.m_logical;
+        const uint32_t in_row_b_n = w_in * 2u;
+        const uint32_t out_row_b_n = w_out_n * 2u;
+        const uint32_t num_out_s_n = out_dram ? ((m_rows + out_rps - 1u) / out_rps) : m_rows;
+        const uint32_t s0 = (tile * num_out_s_n) / active;
+        const uint32_t s1 = ((tile + 1u) * num_out_s_n) / active;
+        if (s1 <= s0) {
+            if (out_dram && active > 1u) at_sync_active();
+            return out_dram;
         }
-        for (uint32_t ho = ho_start; ho < ho_end; ++ho) {
-            const uint16_t *g16 = nullptr;
-            const float *g32 = nullptr;
-            if (grid_dram) {
-                const uint32_t sg = ho / g_rps;
-                const uint32_t lrg = ho - sg * g_rps;
-                if (sg != cached_g_s) {
-                    tier3_read_stripe(c, lyr.src1_dram_base, g_stride, sg, g_buf);
-                    cached_g_s = sg;
-                }
-                g16 = (const uint16_t *)(g_buf + lrg * w_out * 4u);
-            } else {
-                g32 = (const float *)lyr.src1_l1_addr + ho * w_out * 2u;
+        const uint32_t out_need = out_dram ? out_stride : 0u;
+        const uint32_t in_need = in_dram ? in_stride : 0u;
+        uint32_t g_req = 0u;
+        if (grid_dram && AT_MODEL_TIER3_BUF_BYTES > in_need + out_need &&
+            (AT_MODEL_TIER3_BUF_BYTES - in_need - out_need) >= g_stride) {
+            g_req = g_stride;
+        }
+        uint32_t t3_in_addr = 0u, t3_in_bytes = 0u, t3_out_addr = 0u, t3_aux_addr = 0u, t3_aux_bytes = 0u;
+        tier3_partition_buf(out_need, g_req, t3_in_addr, t3_in_bytes, t3_out_addr, t3_aux_addr, t3_aux_bytes);
+        const uint32_t g_buf = (t3_aux_bytes >= g_stride) ? t3_aux_addr : AT_MODEL_X_TILED_ADDR;
+        Tier3StripeCache in_cache{};
+        if (in_dram) {
+            tier3_cache_init(in_cache, t3_in_addr, t3_in_bytes, lyr.in_dram_base, in_stride);
+        }
+        uint32_t cached_g_s = 0xFFFFFFFFu;
+        const float max_x = float(w_in - 1u), max_y = float(h_in - 1u);
+        const uint32_t r_init = s0 * out_rps;
+        uint32_t ho = r_init % h_out_n;
+        uint32_t nc = r_init / h_out_n;
+        uint32_t ni = nc / c_ch;
+        uint32_t ci_cnt = nc - ni * c_ch;
+        const bool two_stripe_plane_ok = in_dram && out_dram && grid_dram && (h_in <= in_rps) && (in_cache.n_slots >= 2u);
+        uint32_t cached_plane_nc = 0xFFFFFFFFu;
+        const uint16_t *plane_p0 = nullptr, *plane_p1 = nullptr;
+        uint32_t plane_s0_row0 = 0u, plane_split_row = 0u;
+        for (uint32_t os = s0; os < s1; ++os) {
+            const uint32_t r_start = os * out_rps;
+            const uint32_t r_end = (r_start + out_rps < m_rows) ? (r_start + out_rps) : m_rows;
+            if (out_dram) {
+                tier3_zero_tail(t3_out_addr, (r_end - r_start) * out_row_b_n, out_stride);
             }
-            uint16_t *out16 = out_dram
-                                  ? (uint16_t *)(t3_out_addr + (ho - ho_start) * out_row_bytes)
-                                  : nullptr;
-            for (uint32_t wo0 = 0u; wo0 < w_out; wo0 += max_wb) {
-                const uint32_t wb = (w_out - wo0 < max_wb) ? (w_out - wo0) : max_wb;
-                float *out32 = (!out_dram)
-                                   ? ((tile == 0u) ? ((float *)lyr.output_l1_addr + (ho * w_out + wo0) * c_in)
-                                                   : (float *)local_stage_addr)
-                                   : nullptr;
-                for (uint32_t p = 0u; p < wb; ++p) {
-                    const uint32_t wo = wo0 + p;
-                    const float gx = grid_dram ? at_bf16_to_f32(g16[wo * 2u + 0u]) : g32[wo * 2u + 0u];
-                    const float gy = grid_dram ? at_bf16_to_f32(g16[wo * 2u + 1u]) : g32[wo * 2u + 1u];
+            for (uint32_t r = r_start; r < r_end; ++r) {
+                const uint32_t in_plane_row0 = nc * h_in;
+                const uint32_t g_base_row = (ni * h_out_n + ho) * w_out_n;
+                uint16_t *o16 = out_dram ? (uint16_t *)(t3_out_addr + (r - r_start) * out_row_b_n) : nullptr;
+                const uint32_t dst_a = lyr.output_l1_addr + r * w_out_n * 4u;
+                float *o32 = (!out_dram) ? ((tile == 0u) ? (float *)dst_a : (float *)(local_stage_addr + (dst_a & 15u))) : nullptr;
+                uint32_t sg = grid_dram ? (g_base_row / g_rps) : 0u;
+                uint32_t lrg = grid_dram ? (g_base_row - sg * g_rps) : 0u;
+                if (two_stripe_plane_ok && (lrg + w_out_n <= g_rps)) {
+                    if (nc != cached_plane_nc) {
+                        const uint32_t sp0 = in_plane_row0 / in_rps;
+                        plane_s0_row0 = sp0 * in_rps;
+                        plane_split_row = plane_s0_row0 + in_rps;
+                        plane_p0 = (const uint16_t *)tier3_cache_get(c, in_cache, sp0);
+                        plane_p1 = (in_plane_row0 + h_in > plane_split_row)
+                                       ? (const uint16_t *)tier3_cache_get(c, in_cache, sp0 + 1u)
+                                       : plane_p0;
+                        cached_plane_nc = nc;
+                    }
+                    if (sg != cached_g_s) {
+                        tier3_read_stripe(c, lyr.src1_dram_base, g_stride, sg, g_buf);
+                        cached_g_s = sg;
+                    }
+                    // Batch consecutive rows within the same (nc plane, grid stripe) across all 4 CPUs!
+                    uint32_t g_run = r_end - r;
+                    const uint32_t rem_plane = h_out_n - ho;
+                    if (rem_plane < g_run) g_run = rem_plane;
+                    const uint32_t rem_g = (g_rps - lrg) / w_out_n;
+                    if (rem_g < g_run) g_run = rem_g;
+                    if (g_run >= 8u) {
+                        AtT3FaDesc fd{};
+                        fd.src_addr = uint32_t(uintptr_t(plane_p0));
+                        fd.dst_addr = uint32_t(uintptr_t(o16));
+                        fd.aux_addr = uint32_t(uintptr_t(((const uint32_t *)g_buf) + lrg));
+                        fd.mode = 4u;
+                        fd.p0 = uint32_t(uintptr_t(plane_p1));
+                        fd.p1 = in_plane_row0 - plane_s0_row0;
+                        fd.p2 = in_rps;
+                        fd.p3 = h_in;
+                        fd.p4 = w_in;
+                        fd.p5 = g_run;
+                        fd.p6 = (w_out_n & 0xFFFFu) | ((border_pad ? 1u : 0u) << 16) | ((align_corners ? 1u : 0u) << 17);
+                        at_t3_run_fa_work(fd);
+                        r += (g_run - 1u);
+                        ho += g_run;
+                        if (ho == h_out_n) {
+                            ho = 0u;
+                            ++nc;
+                            if (++ci_cnt == c_ch) { ci_cnt = 0u; ++ni; }
+                        }
+                        continue;
+                    }
+                    t3_gs_nchw_row_fast_o2(plane_p0, plane_p1, plane_s0_row0, plane_split_row,
+                                           in_plane_row0, h_in, w_in,
+                                           ((const uint32_t *)g_buf) + lrg, w_out_n, o16,
+                                           border_pad, align_corners);
+                    if (++ho == h_out_n) {
+                        ho = 0u;
+                        ++nc;
+                        if (++ci_cnt == c_ch) { ci_cnt = 0u; ++ni; }
+                    }
+                    continue;
+                }
+                for (uint32_t wo = 0u; wo < w_out_n; ++wo) {
+                    float gx = 0.0f, gy = 0.0f;
+                    if (grid_dram) {
+                        if (sg != cached_g_s) {
+                            tier3_read_stripe(c, lyr.src1_dram_base, g_stride, sg, g_buf);
+                            cached_g_s = sg;
+                        }
+                        const uint32_t gp32 = ((const uint32_t *)g_buf)[lrg];
+                        gx = at_bf16_to_f32(uint16_t(gp32));
+                        gy = at_bf16_to_f32(uint16_t(gp32 >> 16));
+                        if (++lrg == g_rps) { lrg = 0u; ++sg; }
+                    } else {
+                        const auto *gp32 = (const float *)lyr.src1_l1_addr + (g_base_row + wo) * 2u;
+                        gx = gp32[0];
+                        gy = gp32[1];
+                    }
                     float ix = align_corners ? q4_mul(q4_mul(q4_add(gx, 1.0f), 0.5f), max_x)
                                              : q4_sub(q4_mul(q4_mul(q4_add(gx, 1.0f), float(w_in)), 0.5f), 0.5f);
                     float iy = align_corners ? q4_mul(q4_mul(q4_add(gy, 1.0f), 0.5f), max_y)
@@ -5793,20 +6497,165 @@ struct Tier3SubSplit {
                     const bool y1_ok = (y1 >= 0 && y1 < int32_t(h_in));
                     const bool x0_ok = (x0 >= 0 && x0 < int32_t(w_in));
                     const bool x1_ok = (x1 >= 0 && x1 < int32_t(w_in));
+                    float acc = 0.0f;
+                    if (y0_ok && (x0_ok || x1_ok)) {
+                        const uint32_t sy0 = in_plane_row0 + uint32_t(y0);
+                        if (in_dram) {
+                            const uint32_t s_y0 = sy0 / in_rps;
+                            const uint32_t lr0 = sy0 - s_y0 * in_rps;
+                            const auto *r0 = (const uint16_t *)(tier3_cache_get(c, in_cache, s_y0) + lr0 * in_row_b_n);
+                            if (x0_ok) acc = q4_fma(w00, at_bf16_to_f32(r0[x0]), acc);
+                            if (x1_ok) acc = q4_fma(w01, at_bf16_to_f32(r0[x1]), acc);
+                        } else {
+                            const auto *r0 = (const float *)lyr.input_l1_addr + sy0 * w_in;
+                            if (x0_ok) acc = q4_fma(w00, r0[x0], acc);
+                            if (x1_ok) acc = q4_fma(w01, r0[x1], acc);
+                        }
+                    }
+                    if (y1_ok && (x0_ok || x1_ok)) {
+                        const uint32_t sy1 = in_plane_row0 + uint32_t(y1);
+                        if (in_dram) {
+                            const uint32_t s_y1 = sy1 / in_rps;
+                            const uint32_t lr1 = sy1 - s_y1 * in_rps;
+                            const auto *r1 = (const uint16_t *)(tier3_cache_get(c, in_cache, s_y1) + lr1 * in_row_b_n);
+                            if (x0_ok) acc = q4_fma(w10, at_bf16_to_f32(r1[x0]), acc);
+                            if (x1_ok) acc = q4_fma(w11, at_bf16_to_f32(r1[x1]), acc);
+                        } else {
+                            const auto *r1 = (const float *)lyr.input_l1_addr + sy1 * w_in;
+                            if (x0_ok) acc = q4_fma(w10, r1[x0], acc);
+                            if (x1_ok) acc = q4_fma(w11, r1[x1], acc);
+                        }
+                    }
+                    if (out_dram) o16[wo] = at_bh_pack_bf16(acc);
+                    else o32[wo] = acc;
+                }
+                if (!out_dram) {
+                    FENCE_L1();
+                    if (tile != 0u) noc_write_sync(c->root_coord, dst_a, uint32_t(o32), w_out_n * 4u);
+                }
+                if (++ho == h_out_n) {
+                    ho = 0u;
+                    ++nc;
+                    if (++ci_cnt == c_ch) { ci_cnt = 0u; ++ni; }
+                }
+            }
+            if (out_dram) {
+                tier3_write_stripe(c, lyr.out_dram_base, out_stride, os, t3_out_addr);
+            }
+        }
+        if (out_dram && active > 1u) at_sync_active();
+        return out_dram;
+    }
+
+    const uint32_t in_row_bytes = w_in * c_in * 2u;
+    const uint32_t out_row_bytes = w_out * c_in * 2u;
+    const uint32_t num_out_stripes = out_dram ? ((h_out + out_rps - 1u) / out_rps) : h_out;
+
+    const uint32_t s0 = (tile * num_out_stripes) / active;
+    const uint32_t s1 = ((tile + 1u) * num_out_stripes) / active;
+    if (s1 <= s0) {
+        if (out_dram && active > 1u) at_sync_active();
+        return out_dram;
+    }
+
+    uint32_t t3_in_addr = 0u, t3_in_bytes = 0u, t3_out_addr = 0u, t3_aux_addr = 0u, t3_aux_bytes = 0u;
+    tier3_partition_buf(out_dram ? out_stride : 0u, grid_dram ? g_stride : 0u,
+                        t3_in_addr, t3_in_bytes, t3_out_addr, t3_aux_addr, t3_aux_bytes);
+    const uint32_t g_buf = (t3_aux_bytes >= g_stride) ? t3_aux_addr : AT_MODEL_X_TILED_ADDR;
+    Tier3StripeCache in_cache{};
+    if (in_dram) {
+        tier3_cache_init(in_cache, t3_in_addr, t3_in_bytes, lyr.in_dram_base, in_stride);
+    }
+    uint32_t cached_g_s = 0xFFFFFFFFu;
+    const uint32_t bviews = (lyr.batch_views > 1u) ? lyr.batch_views : 1u;
+    const uint32_t h_in_view = (bviews > 1u) ? (h_in / bviews) : h_in;
+    const uint32_t h_out_view = (bviews > 1u) ? (h_out / bviews) : h_out;
+    const float max_x = float(w_in - 1u), max_y = float(h_in_view - 1u);
+    const uint32_t max_wb = (!out_dram && tile != 0u && c_in > 0u)
+                                ? ((48u * 1024u >= c_in * 4u) ? ((48u * 1024u) / (c_in * 4u)) : 1u)
+                                : w_out;
+
+    for (uint32_t os = s0; os < s1; ++os) {
+        const uint32_t ho_start = os * out_rps;
+        const uint32_t ho_end = (ho_start + out_rps < h_out) ? (ho_start + out_rps) : h_out;
+        if (out_dram) {
+            tier3_zero_tail(t3_out_addr, (ho_end - ho_start) * out_row_bytes, out_stride);
+        }
+        for (uint32_t ho = ho_start; ho < ho_end; ++ho) {
+            const uint32_t v_idx = (bviews > 1u) ? (ho / h_out_view) : 0u;
+            const uint32_t v_in_base = v_idx * h_in_view;
+            const uint16_t *g16 = nullptr;
+            const float *g32 = nullptr;
+            if (grid_dram) {
+                const uint32_t sg = ho / g_rps;
+                const uint32_t lrg = ho - sg * g_rps;
+                if (sg != cached_g_s) {
+                    tier3_read_stripe(c, lyr.src1_dram_base, g_stride, sg, g_buf);
+                    cached_g_s = sg;
+                }
+                g16 = (const uint16_t *)(g_buf + lrg * w_out * 4u);
+            } else {
+                g32 = (const float *)lyr.src1_l1_addr + ho * w_out * 2u;
+            }
+            uint16_t *out16 = out_dram
+                                  ? (uint16_t *)(t3_out_addr + (ho - ho_start) * out_row_bytes)
+                                  : nullptr;
+            for (uint32_t wo0 = 0u; wo0 < w_out; wo0 += max_wb) {
+                const uint32_t wb = (w_out - wo0 < max_wb) ? (w_out - wo0) : max_wb;
+                float *out32 = (!out_dram)
+                                   ? ((tile == 0u) ? ((float *)lyr.output_l1_addr + (ho * w_out + wo0) * c_in)
+                                                   : (float *)local_stage_addr)
+                                   : nullptr;
+                for (uint32_t p = 0u; p < wb; ++p) {
+                    const uint32_t wo = wo0 + p;
+                    const float gx = grid_dram ? at_bf16_to_f32(g16[wo * 2u + 0u]) : g32[wo * 2u + 0u];
+                    const float gy = grid_dram ? at_bf16_to_f32(g16[wo * 2u + 1u]) : g32[wo * 2u + 1u];
+                    float ix = align_corners ? q4_mul(q4_mul(q4_add(gx, 1.0f), 0.5f), max_x)
+                                             : q4_sub(q4_mul(q4_mul(q4_add(gx, 1.0f), float(w_in)), 0.5f), 0.5f);
+                    float iy = align_corners ? q4_mul(q4_mul(q4_add(gy, 1.0f), 0.5f), max_y)
+                                             : q4_sub(q4_mul(q4_mul(q4_add(gy, 1.0f), float(h_in_view)), 0.5f), 0.5f);
+                    if (border_pad) {
+                        if (ix < 0.0f) ix = 0.0f;
+                        if (ix > max_x) ix = max_x;
+                        if (iy < 0.0f) iy = 0.0f;
+                        if (iy > max_y) iy = max_y;
+                    }
+                    int32_t x0 = at_f32_floor_to_i32(ix), y0 = at_f32_floor_to_i32(iy);
+                    int32_t x1 = x0 + 1, y1 = y0 + 1;
+                    const float wx = q4_sub(ix, float(x0)), wy = q4_sub(iy, float(y0));
+                    const float ox_w = q4_sub(1.0f, wx), oy_w = q4_sub(1.0f, wy);
+                    const float w00 = q4_mul(oy_w, ox_w), w01 = q4_mul(oy_w, wx);
+                    const float w10 = q4_mul(wy, ox_w), w11 = q4_mul(wy, wx);
+                    if (border_pad) {
+                        if (x0 < 0) x0 = 0;
+                        if (x0 >= int32_t(w_in)) x0 = int32_t(w_in) - 1;
+                        if (x1 < 0) x1 = 0;
+                        if (x1 >= int32_t(w_in)) x1 = int32_t(w_in) - 1;
+                        if (y0 < 0) y0 = 0;
+                        if (y0 >= int32_t(h_in_view)) y0 = int32_t(h_in_view) - 1;
+                        if (y1 < 0) y1 = 0;
+                        if (y1 >= int32_t(h_in_view)) y1 = int32_t(h_in_view) - 1;
+                    }
+                    const bool y0_ok = (y0 >= 0 && y0 < int32_t(h_in_view));
+                    const bool y1_ok = (y1 >= 0 && y1 < int32_t(h_in_view));
+                    const bool x0_ok = (x0 >= 0 && x0 < int32_t(w_in));
+                    const bool x1_ok = (x1 >= 0 && x1 < int32_t(w_in));
                     const uint16_t *r0_16 = nullptr, *r1_16 = nullptr;
                     const float *r0_32 = nullptr, *r1_32 = nullptr;
                     if (in_dram) {
                         uint32_t s_y0 = 0xFFFFFFFFu;
                         uint32_t a0 = 0u;
                         if (y0_ok) {
-                            s_y0 = uint32_t(y0) / in_rps;
-                            const uint32_t lr0 = uint32_t(y0) - s_y0 * in_rps;
+                            const uint32_t sy0 = v_in_base + uint32_t(y0);
+                            s_y0 = sy0 / in_rps;
+                            const uint32_t lr0 = sy0 - s_y0 * in_rps;
                             a0 = tier3_cache_get(c, in_cache, s_y0);
                             r0_16 = (const uint16_t *)(a0 + lr0 * in_row_bytes);
                         }
                         if (y1_ok) {
-                            const uint32_t s_y1 = uint32_t(y1) / in_rps;
-                            const uint32_t lr1 = uint32_t(y1) - s_y1 * in_rps;
+                            const uint32_t sy1 = v_in_base + uint32_t(y1);
+                            const uint32_t s_y1 = sy1 / in_rps;
+                            const uint32_t lr1 = sy1 - s_y1 * in_rps;
                             if (s_y1 == s_y0) {
                                 r1_16 = (const uint16_t *)(a0 + lr1 * in_row_bytes);
                             } else if (in_cache.n_slots >= 2u || !y0_ok) {
@@ -5817,17 +6666,50 @@ struct Tier3SubSplit {
                             }
                         }
                     } else {
-                        if (y0_ok) r0_32 = (const float *)lyr.input_l1_addr + uint32_t(y0) * w_in * c_in;
-                        if (y1_ok) r1_32 = (const float *)lyr.input_l1_addr + uint32_t(y1) * w_in * c_in;
+                        if (y0_ok) r0_32 = (const float *)lyr.input_l1_addr + (v_in_base + uint32_t(y0)) * w_in * c_in;
+                        if (y1_ok) r1_32 = (const float *)lyr.input_l1_addr + (v_in_base + uint32_t(y1)) * w_in * c_in;
                     }
-                    for (uint32_t ci = 0u; ci < c_in; ++ci) {
-                        float acc = 0.0f;
-                        if (y0_ok && x0_ok) acc = q4_fma(w00, in_dram ? at_bf16_to_f32(r0_16[uint32_t(x0) * c_in + ci]) : r0_32[uint32_t(x0) * c_in + ci], acc);
-                        if (y0_ok && x1_ok) acc = q4_fma(w01, in_dram ? at_bf16_to_f32(r0_16[uint32_t(x1) * c_in + ci]) : r0_32[uint32_t(x1) * c_in + ci], acc);
-                        if (y1_ok && x0_ok) acc = q4_fma(w10, in_dram ? at_bf16_to_f32(r1_16[uint32_t(x0) * c_in + ci]) : r1_32[uint32_t(x0) * c_in + ci], acc);
-                        if (y1_ok && x1_ok) acc = q4_fma(w11, in_dram ? at_bf16_to_f32(r1_16[uint32_t(x1) * c_in + ci]) : r1_32[uint32_t(x1) * c_in + ci], acc);
-                        if (out_dram) out16[wo * c_in + ci] = at_bh_pack_bf16(acc);
-                        else out32[p * c_in + ci] = acc;
+                    if (in_dram && out_dram && ((c_in & 1u) == 0u) &&
+                        (((uintptr_t(out16 + wo * c_in) & 3u) == 0u))) {
+                        const uint32_t *p00 = (y0_ok && x0_ok) ? reinterpret_cast<const uint32_t *>(r0_16 + uint32_t(x0) * c_in) : nullptr;
+                        const uint32_t *p01 = (y0_ok && x1_ok) ? reinterpret_cast<const uint32_t *>(r0_16 + uint32_t(x1) * c_in) : nullptr;
+                        const uint32_t *p10 = (y1_ok && x0_ok) ? reinterpret_cast<const uint32_t *>(r1_16 + uint32_t(x0) * c_in) : nullptr;
+                        const uint32_t *p11 = (y1_ok && x1_ok) ? reinterpret_cast<const uint32_t *>(r1_16 + uint32_t(x1) * c_in) : nullptr;
+                        auto *po32 = reinterpret_cast<uint32_t *>(out16 + wo * c_in);
+                        const uint32_t nw = c_in >> 1;
+                        if (p00 && p01 && p10 && p11) {
+                            for (uint32_t wi = 0u; wi < nw; ++wi) {
+                                const uint32_t u00 = p00[wi], u01 = p01[wi], u10 = p10[wi], u11 = p11[wi];
+                                float a0 = q4_fma(w00, at_bf16_to_f32(uint16_t(u00)), 0.0f);
+                                a0 = q4_fma(w01, at_bf16_to_f32(uint16_t(u01)), a0);
+                                a0 = q4_fma(w10, at_bf16_to_f32(uint16_t(u10)), a0);
+                                a0 = q4_fma(w11, at_bf16_to_f32(uint16_t(u11)), a0);
+                                float a1 = q4_fma(w00, at_bf16_to_f32(uint16_t(u00 >> 16)), 0.0f);
+                                a1 = q4_fma(w01, at_bf16_to_f32(uint16_t(u01 >> 16)), a1);
+                                a1 = q4_fma(w10, at_bf16_to_f32(uint16_t(u10 >> 16)), a1);
+                                a1 = q4_fma(w11, at_bf16_to_f32(uint16_t(u11 >> 16)), a1);
+                                po32[wi] = uint32_t(at_bh_pack_bf16(a0)) | (uint32_t(at_bh_pack_bf16(a1)) << 16);
+                            }
+                        } else {
+                            for (uint32_t wi = 0u; wi < nw; ++wi) {
+                                float a0 = 0.0f, a1 = 0.0f;
+                                if (p00) { const uint32_t u = p00[wi]; a0 = q4_fma(w00, at_bf16_to_f32(uint16_t(u)), a0); a1 = q4_fma(w00, at_bf16_to_f32(uint16_t(u >> 16)), a1); }
+                                if (p01) { const uint32_t u = p01[wi]; a0 = q4_fma(w01, at_bf16_to_f32(uint16_t(u)), a0); a1 = q4_fma(w01, at_bf16_to_f32(uint16_t(u >> 16)), a1); }
+                                if (p10) { const uint32_t u = p10[wi]; a0 = q4_fma(w10, at_bf16_to_f32(uint16_t(u)), a0); a1 = q4_fma(w10, at_bf16_to_f32(uint16_t(u >> 16)), a1); }
+                                if (p11) { const uint32_t u = p11[wi]; a0 = q4_fma(w11, at_bf16_to_f32(uint16_t(u)), a0); a1 = q4_fma(w11, at_bf16_to_f32(uint16_t(u >> 16)), a1); }
+                                po32[wi] = uint32_t(at_bh_pack_bf16(a0)) | (uint32_t(at_bh_pack_bf16(a1)) << 16);
+                            }
+                        }
+                    } else {
+                        for (uint32_t ci = 0u; ci < c_in; ++ci) {
+                            float acc = 0.0f;
+                            if (y0_ok && x0_ok) acc = q4_fma(w00, in_dram ? at_bf16_to_f32(r0_16[uint32_t(x0) * c_in + ci]) : r0_32[uint32_t(x0) * c_in + ci], acc);
+                            if (y0_ok && x1_ok) acc = q4_fma(w01, in_dram ? at_bf16_to_f32(r0_16[uint32_t(x1) * c_in + ci]) : r0_32[uint32_t(x1) * c_in + ci], acc);
+                            if (y1_ok && x0_ok) acc = q4_fma(w10, in_dram ? at_bf16_to_f32(r1_16[uint32_t(x0) * c_in + ci]) : r1_32[uint32_t(x0) * c_in + ci], acc);
+                            if (y1_ok && x1_ok) acc = q4_fma(w11, in_dram ? at_bf16_to_f32(r1_16[uint32_t(x1) * c_in + ci]) : r1_32[uint32_t(x1) * c_in + ci], acc);
+                            if (out_dram) out16[wo * c_in + ci] = at_bh_pack_bf16(acc);
+                            else out32[p * c_in + ci] = acc;
+                        }
                     }
                 }
                 if (!out_dram) {
@@ -5849,10 +6731,3097 @@ struct Tier3SubSplit {
     return out_dram;
 }
 
+// Model-agnostic Weight-Stationary Tier-3 Linear (1x GDDR6 weight read per chunk,
+// L1-pinned or DRAM-streamed weights, pre_norm, bias_in_k or bias_l1_addr, HW SFPU + PACR BF16,
+// optional res_in_dram + post_res_act, and automatic 256-k_tile splitting for arbitrary K > 4096).
+[[gnu::noinline, gnu::optimize("O2"), maybe_unused]] static void t3_add_res_bf16_row(
+    uint16_t *o16, const uint16_t *r16, uint32_t n, uint32_t post_res_act, uint32_t act) {
+    uint32_t i = 0u;
+    if (post_res_act == 0u && (((uintptr_t(o16) | uintptr_t(r16)) & 3u) == 0u)) {
+        auto *o32 = reinterpret_cast<uint32_t *>(o16);
+        const auto *r32 = reinterpret_cast<const uint32_t *>(r16);
+        for (; i + 8u <= n; i += 8u) {
+            const uint32_t oa0 = o32[(i >> 1) + 0u], oa1 = o32[(i >> 1) + 1u];
+            const uint32_t oa2 = o32[(i >> 1) + 2u], oa3 = o32[(i >> 1) + 3u];
+            const uint32_t ra0 = r32[(i >> 1) + 0u], ra1 = r32[(i >> 1) + 1u];
+            const uint32_t ra2 = r32[(i >> 1) + 2u], ra3 = r32[(i >> 1) + 3u];
+            o32[(i >> 1) + 0u] = uint32_t(at_bh_pack_bf16(q4_add(at_bf16_to_f32(uint16_t(oa0)), at_bf16_to_f32(uint16_t(ra0))))) |
+                                 (uint32_t(at_bh_pack_bf16(q4_add(at_bf16_to_f32(uint16_t(oa0 >> 16)), at_bf16_to_f32(uint16_t(ra0 >> 16))))) << 16);
+            o32[(i >> 1) + 1u] = uint32_t(at_bh_pack_bf16(q4_add(at_bf16_to_f32(uint16_t(oa1)), at_bf16_to_f32(uint16_t(ra1))))) |
+                                 (uint32_t(at_bh_pack_bf16(q4_add(at_bf16_to_f32(uint16_t(oa1 >> 16)), at_bf16_to_f32(uint16_t(ra1 >> 16))))) << 16);
+            o32[(i >> 1) + 2u] = uint32_t(at_bh_pack_bf16(q4_add(at_bf16_to_f32(uint16_t(oa2)), at_bf16_to_f32(uint16_t(ra2))))) |
+                                 (uint32_t(at_bh_pack_bf16(q4_add(at_bf16_to_f32(uint16_t(oa2 >> 16)), at_bf16_to_f32(uint16_t(ra2 >> 16))))) << 16);
+            o32[(i >> 1) + 3u] = uint32_t(at_bh_pack_bf16(q4_add(at_bf16_to_f32(uint16_t(oa3)), at_bf16_to_f32(uint16_t(ra3))))) |
+                                 (uint32_t(at_bh_pack_bf16(q4_add(at_bf16_to_f32(uint16_t(oa3 >> 16)), at_bf16_to_f32(uint16_t(ra3 >> 16))))) << 16);
+        }
+    }
+    for (; i < n; ++i) {
+        float v = q4_add(at_bf16_to_f32(o16[i]), at_bf16_to_f32(r16[i]));
+        if (post_res_act != 0u) v = at_t3_apply_act(v, act);
+        o16[i] = at_bh_pack_bf16(v);
+    }
+}
+
+[[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static bool run_linear_tier3_ws(
+    uint32_t tile, uint32_t active, const volatile AuturboConfig *c,
+    const AtLayerDesc &lyr, uint32_t local_stage_addr) {
+    const bool in_dram = (lyr.in_in_dram != 0u);
+    const bool out_dram = (lyr.out_in_dram != 0u);
+    const bool res_dram = (lyr.res_in_dram != 0u);
+    const bool has_res = res_dram || (lyr.residual_l1_addr != 0u);
+    const bool w_in_dram = (lyr.dram_base_offset != 0xFFFFFFFFu);
+    const bool is_gu = (lyr.activation == AT_ACT_SWIGLU_GU || lyr.activation == AT_ACT_GEGLU_GU ||
+                        lyr.activation >= AT_ACT_CUSTOM_DUAL_BASE);
+    const uint32_t slot_stride = is_gu ? (2u * lyr.strip_bytes) : lyr.strip_bytes;
+    const uint32_t k_tiles = lyr.k_padded >> 4;
+    const uint32_t n_strips = lyr.n_padded >> 4;
+    const uint32_t w_face_bytes = (lyr.weight_format == AT_FMT_BF16)
+                                      ? 512u
+                                      : ((lyr.weight_format == AT_FMT_BFP8) ? 272u : 144u);
+
+    const uint32_t in_w_pix = lyr.im2col_w_in ? lyr.im2col_w_in : 1u;
+    const uint32_t out_w_pix = lyr.im2col_w_out ? lyr.im2col_w_out : 1u;
+    const uint32_t in_rps = (in_dram && lyr.in_rows_per_stripe > 0u) ? lyr.in_rows_per_stripe : 1u;
+    const uint32_t in_stride = in_dram ? lyr.in_row_stride() : 0u;
+    const uint32_t out_rps = (out_dram && lyr.out_rows_per_stripe > 0u) ? lyr.out_rows_per_stripe : 1u;
+    const uint32_t out_stride = out_dram ? lyr.out_row_stride() : 0u;
+    const uint32_t out_h = out_dram ? (lyr.im2col_h_out ? lyr.im2col_h_out : (lyr.m_logical / out_w_pix)) : lyr.m_logical;
+    const uint32_t out_stripe_rows = out_dram ? (out_rps * out_w_pix) : 1u;
+    const uint32_t num_out_stripes = out_dram ? ((out_h + out_rps - 1u) / out_rps) : 1u;
+    const uint32_t res_rps = (res_dram && lyr.res_rows_per_stripe > 0u) ? lyr.res_rows_per_stripe : 1u;
+    const uint32_t res_stride = res_dram ? lyr.res_row_stride() : 0u;
+
+    const bool tile_active_w = (lyr.m_groups <= 1u) || (tile < lyr.n_groups);
+    const AtTileShard sh = at_tile_shard(lyr, tile);
+    const uint32_t my_strips = tile_active_w ? uint32_t(sh.strip_count) : 0u;
+    const uint32_t my_s0 = uint32_t(sh.strip_start);
+
+    const uint32_t w_n_tiles = (lyr.m_groups > 1u) ? lyr.n_groups : active;
+    const uint32_t max_tile_strips = (w_n_tiles > 0u) ? ((n_strips + w_n_tiles - 1u) / w_n_tiles) : 0u;
+    const uint32_t w_buf_addr = AT_MODEL_DRAM_PING_A;
+    const uint32_t w_buf_cap = (AT_MODEL_DRAM_PING_B == AT_MODEL_DRAM_PING_A + AT_MODEL_DRAM_PING_BYTES)
+                                   ? (2u * AT_MODEL_DRAM_PING_BYTES)
+                                   : AT_MODEL_DRAM_PING_BYTES;
+    uint32_t max_w_strips = max_tile_strips;
+    if (w_in_dram) {
+        max_w_strips = (w_buf_cap >= slot_stride && slot_stride > 0u) ? (w_buf_cap / slot_stride) : 1u;
+        if (max_tile_strips > 0u && max_w_strips > max_tile_strips) max_w_strips = max_tile_strips;
+    }
+    if (max_w_strips == 0u) max_w_strips = 1u;
+    const uint32_t n_w_chunks = (max_tile_strips > 0u) ? ((max_tile_strips + max_w_strips - 1u) / max_w_strips) : 1u;
+
+    const bool split_k = (k_tiles > 256u) && (k_tiles * 8u * 32u > AT_MODEL_X_TILED_BYTES);
+    const uint32_t k_blk_cap = split_k ? 256u : k_tiles;
+    const bool hw_sfpu_act = (!split_k) && (lyr.bias_l1_addr == 0u) && (lyr.post_res_act == 0u) &&
+                             (lyr.activation != AT_ACT_NONE);
+    const bool use_hw_bf16 = out_dram && (!split_k) && (lyr.bias_l1_addr == 0u) &&
+                             (lyr.activation == AT_ACT_NONE || hw_sfpu_act || (lyr.post_res_act != 0u));
+    const uint32_t so_mult = split_k ? (is_gu ? 3u : 2u) : 1u;
+    const uint32_t so_row_b = (use_hw_bf16 ? 32u : 64u) * so_mult;
+    uint32_t max_nt = (k_blk_cap > 0u) ? ((AT_MODEL_X_TILED_BYTES / (k_blk_cap * 32u)) & ~7u) : 16u;
+    const uint32_t max_nt_so = (AT_MODEL_STRIP_OUT_BYTES / so_row_b) & ~7u;
+    if (max_nt_so < max_nt) max_nt = max_nt_so;
+    if (max_nt > 64u) max_nt = 64u;
+    if (max_nt < 8u) max_nt = 8u;
+    uint32_t m_chunk_cap = max_nt;
+    if (in_dram && split_k && k_blk_cap > 0u) {
+        // On split-K wide-K layers (K > 4096), keep m_chunk_cap within compact-broadcast capacity
+        // to avoid per-k-tile 32B scatter storms across every K block.
+        const uint32_t max_m_compact = (AT_MODEL_X_TILED_BYTES / (k_blk_cap * 64u)) & ~7u;
+        if (max_m_compact >= 16u && m_chunk_cap > max_m_compact) {
+            m_chunk_cap = max_m_compact;
+        }
+    }
+    if (out_dram && out_stripe_rows > m_chunk_cap && out_stripe_rows <= max_nt) {
+        m_chunk_cap = out_stripe_rows;
+    }
+
+    const uint32_t aux_need = (lyr.aux_in_dram != 0u && lyr.aux_dram_bytes > 0u)
+                                  ? at_align64((lyr.aux_dram_bytes >= 2048u) ? lyr.aux_dram_bytes : 2048u)
+                                  : 0u;
+    uint32_t t3_in_addr = 0u, t3_in_bytes = 0u, t3_out_addr = 0u, t3_aux_addr = 0u, t3_aux_bytes = 0u;
+    tier3_partition_buf(out_dram ? out_stride : 0u, (res_dram ? res_stride : 0u) + aux_need,
+                        t3_in_addr, t3_in_bytes, t3_out_addr, t3_aux_addr, t3_aux_bytes);
+    (void)t3_in_bytes;
+    (void)t3_aux_bytes;
+    const uint32_t t3_res_addr = t3_aux_addr;
+    const uint32_t norm_aux_addr = t3_aux_addr + (res_dram ? res_stride : 0u);
+    const float *norm_gamma = nullptr;
+    const float *norm_beta = nullptr;
+    if (aux_need > 0u) {
+        tier3_read_aux(c, tile, lyr.aux_dram_base, 0u, aux_need, norm_aux_addr);
+        if (lyr.aux_dram_bytes >= lyr.k_logical * 4u) {
+            norm_gamma = (const float *)norm_aux_addr;
+        }
+        if (lyr.aux_dram_bytes >= 2u * lyr.k_logical * 4u) {
+            norm_beta = (const float *)norm_aux_addr + lyr.k_logical;
+        }
+    } else if (lyr.aux_l1_addr != 0u) {
+        norm_gamma = (const float *)lyr.aux_l1_addr;
+    }
+
+    const auto pack_and_bcast_x = [&](uint32_t m_lo, uint32_t mb, uint32_t nt, uint32_t kb, uint32_t kc, bool pre_sync) __attribute__((optimize("Os"))) {
+        const uint32_t k_off = kb * 16u;
+        const uint32_t k_cnt = kc * 16u;
+        if (in_dram) {
+            if (active > 1u && pre_sync) {
+                at_sync_active();
+            }
+            const uint32_t h_lo = m_lo / in_w_pix;
+            const uint32_t h_hi = (m_lo + mb - 1u) / in_w_pix;
+            const uint32_t is_start = h_lo / in_rps;
+            const uint32_t is_end = (h_hi / in_rps) + 1u;
+            const uint32_t n_in_s = is_end - is_start;
+            const uint32_t row_bytes_k = k_cnt * 2u;
+            const uint32_t norm_off = at_align64(row_bytes_k);
+            const uint32_t xt_bytes_k = at_align64(kc * nt * 32u);
+            const bool zero_copy_shape_ok =
+                (lyr.pre_norm == AT_NORM_NONE) && (k_off == 0u) && ((lyr.k_logical & 15u) == 0u) &&
+                (lyr.k_logical <= k_cnt) && (((lyr.k_logical * 2u) & 15u) == 0u);
+            const uint32_t compact_row_b = zero_copy_shape_ok ? (lyr.k_logical * 2u) : row_bytes_k;
+            const bool use_compact_bcast =
+                (xt_bytes_k + mb * compact_row_b <= AT_MODEL_X_TILED_BYTES) && ((compact_row_b & 15u) == 0u);
+            const bool zero_copy_compact = use_compact_bcast && zero_copy_shape_ok;
+            const uint32_t compact_base = AT_MODEL_X_TILED_ADDR + xt_bytes_k;
+            for (uint32_t ki = tile; ki < n_in_s; ki += active) {
+                const uint32_t si = is_start + ki;
+                tier3_read_stripe(c, lyr.in_dram_base, in_stride, si, t3_in_addr);
+                if (zero_copy_compact) {
+                    const uint32_t s_r0 = si * in_rps * in_w_pix;
+                    const uint32_t s_r1 = s_r0 + in_rps * in_w_pix;
+                    const uint32_t lo = (s_r0 > m_lo) ? s_r0 : m_lo;
+                    const uint32_t hi = (s_r1 < m_lo + mb) ? s_r1 : (m_lo + mb);
+                    if (hi > lo) {
+                        const uint32_t src_a = t3_in_addr + (lo - s_r0) * compact_row_b;
+                        const uint32_t dst_a = compact_base + (lo - m_lo) * compact_row_b;
+                        const uint32_t cp_b = (hi - lo) * compact_row_b;
+                        if (tile == 0u) {
+                            noc_write_sync(c->my_coord, dst_a, src_a, cp_b);
+                        } else {
+                            noc_write_sync(c->root_coord, dst_a, src_a, cp_b);
+                        }
+                    }
+                    continue;
+                }
+                for (uint32_t r_loc = 0u; r_loc < mb; ++r_loc) {
+                    const uint32_t r_abs = m_lo + r_loc;
+                    const uint32_t h_r = r_abs / in_w_pix;
+                    if (h_r / in_rps != si) continue;
+                    const uint32_t w_r = r_abs - h_r * in_w_pix;
+                    const uint32_t lri = h_r - si * in_rps;
+                    const uint32_t raw_addr = t3_in_addr + (lri * in_w_pix + w_r) * lyr.k_logical * 2u;
+                    const uint16_t *raw16 = (const uint16_t *)raw_addr;
+                    const uint16_t *src16 = raw16;
+                    if (lyr.pre_norm != AT_NORM_NONE) {
+                        auto *norm16 = (uint16_t *)(local_stage_addr + norm_off);
+                        at_norm_bf16_row(raw16, norm16, lyr.k_logical, lyr.pre_norm, lyr.norm_eps,
+                                         norm_gamma, norm_beta);
+                        src16 = norm16;
+                    }
+                    auto *pack16 = (uint16_t *)local_stage_addr;
+                    const uint32_t valid_k =
+                        (lyr.k_logical > k_off)
+                            ? ((lyr.k_logical - k_off < k_cnt) ? (lyr.k_logical - k_off) : k_cnt)
+                            : 0u;
+                    if (((uintptr_t(src16 + k_off) | uintptr_t(pack16)) & 3u) == 0u) {
+                        const uint32_t n32 = valid_k >> 1;
+                        const auto *s32 = reinterpret_cast<const uint32_t *>(src16 + k_off);
+                        auto *d32 = reinterpret_cast<uint32_t *>(pack16);
+                        for (uint32_t w = 0u; w < n32; ++w) d32[w] = s32[w];
+                        for (uint32_t j = n32 << 1; j < valid_k; ++j) pack16[j] = src16[k_off + j];
+                    } else {
+                        for (uint32_t j = 0u; j < valid_k; ++j) pack16[j] = src16[k_off + j];
+                    }
+                    for (uint32_t j = valid_k; j < k_cnt; ++j) pack16[j] = 0u;
+                    if (lyr.bias_in_k != 0u && lyr.k_logical >= k_off && lyr.k_logical < k_off + k_cnt) {
+                        pack16[lyr.k_logical - k_off] = 0x3F80u;
+                    }
+                    if (use_compact_bcast) {
+                        const uint32_t dst_row = compact_base + r_loc * compact_row_b;
+                        if (tile == 0u) {
+                            noc_write_sync(c->my_coord, dst_row, local_stage_addr, compact_row_b);
+                        } else {
+                            FENCE_L1();
+                            noc_write_sync(c->root_coord, dst_row, local_stage_addr, compact_row_b);
+                        }
+                    } else if (tile == 0u) {
+                        const auto *s32 = (const uint32_t *)local_stage_addr;
+                        auto *xt32 = (uint32_t *)AT_MODEL_X_TILED_ADDR;
+                        for (uint32_t kt = 0u; kt < kc; ++kt) {
+                            uint32_t *df = xt32 + (kt * nt + r_loc) * 8u;
+                            const uint32_t *sf = s32 + kt * 8u;
+                            for (uint32_t w = 0u; w < 8u; ++w) df[w] = sf[w];
+                        }
+                    } else {
+                        FENCE_L1();
+                        const uint32_t base_acks = noc_write_acks();
+                        uint32_t exp_acks = 0u;
+                        for (uint32_t kt = 0u; kt < kc; ++kt) {
+                            exp_acks += noc_write_async(c->root_coord,
+                                                        AT_MODEL_X_TILED_ADDR + (kt * nt + r_loc) * 32u,
+                                                        local_stage_addr + kt * 32u, 32u);
+                        }
+                        AT_WAIT(noc_write_acks() - base_acks >= exp_acks, AT_FAM_MCAST, AT_SITE(0x06u), true);
+                    }
+                }
+            }
+            if (use_compact_bcast) {
+                if (active > 1u) {
+                    if (tile == 0u) FENCE_L1();
+                    at_sync_active();
+                    if (!tile) {
+                        FENCE_L1();
+                        mcast_write_active(compact_base, compact_base, mb * compact_row_b);
+                    }
+                    at_sync_active();
+                } else {
+                    FENCE_L1();
+                }
+                // All 120 tiles unpack compact [mb, c_in] -> x_tiled [kc][nt][16] in parallel via 4 CPUs (BRISC+TRISC0/1/2)!
+                AtT3PackDesc pd{};
+                pd.x_addr = AT_MODEL_X_TILED_ADDR;
+                pd.w_in = mb;
+                pd.c_in = zero_copy_compact ? lyr.k_logical : k_cnt;
+                pd.k_padded = k_cnt;
+                pd.k_valid_tiles = zero_copy_compact ? (lyr.k_logical >> 4) : kc;
+                pd.wo0 = 0u;
+                pd.mb = mb;
+                pd.nt = nt;
+                pd.kh_count = 1u;
+                pd.kr_base = 0u;
+                pd.kw = 1u;
+                pd.sw = 1u;
+                pd.pw = 0u;
+                pd.dw = 1u;
+                pd.flags = 1u | 2u;
+                pd.row_ptrs[0] = compact_base;
+                at_t3_run_pack_xt(pd, mb >= 4u);
+                if (zero_copy_compact && lyr.bias_in_k != 0u && lyr.k_logical < k_cnt) {
+                    stamp_bias_one_xt(AT_MODEL_X_TILED_ADDR, mb, nt, lyr.k_logical, k_cnt, 1u);
+                }
+                FENCE_L1();
+            } else {
+                if (tile == 0u && mb < nt) {
+                    auto *xt32 = (uint32_t *)AT_MODEL_X_TILED_ADDR;
+                    for (uint32_t kt = 0u; kt < kc; ++kt) {
+                        for (uint32_t r = mb; r < nt; ++r) {
+                            uint32_t *df = xt32 + (kt * nt + r) * 8u;
+                            for (uint32_t w = 0u; w < 8u; ++w) df[w] = 0u;
+                        }
+                    }
+                }
+                if (active > 1u) {
+                    if (tile == 0u) FENCE_L1();
+                    at_sync_active();
+                    if (!tile) {
+                        FENCE_L1();
+                        mcast_write_active(AT_MODEL_X_TILED_ADDR, AT_MODEL_X_TILED_ADDR, kc * nt * 32u);
+                    }
+                    at_sync_active();
+                } else {
+                    FENCE_L1();
+                }
+            }
+        } else {
+            if constexpr (AT_MODEL_L1_OP_MASK != 0u) {
+            const float *in_f32 = (const float *)lyr.input_l1_addr;
+            auto *row16 = (uint16_t *)local_stage_addr;
+            auto *xt32 = (uint32_t *)AT_MODEL_X_TILED_ADDR;
+            for (uint32_t r_loc = 0u; r_loc < mb; ++r_loc) {
+                const float *sr = in_f32 + (m_lo + r_loc) * lyr.k_logical;
+                if (lyr.pre_norm == AT_NORM_LAYERNORM) {
+                    at_layernorm_pack_bf16(sr, row16, lyr.k_logical, lyr.norm_eps);
+                } else if (lyr.pre_norm == AT_NORM_RMSNORM) {
+                    at_rmsnorm_pack_bf16(sr, row16, lyr.k_logical, lyr.norm_eps);
+                } else {
+                    for (uint32_t k = 0u; k < lyr.k_logical; ++k) row16[k] = at_pack_bf16(sr[k]);
+                }
+                for (uint32_t kt = 0u; kt < kc; ++kt) {
+                    auto *df16 = (uint16_t *)(AT_MODEL_X_TILED_ADDR + (kt * nt + r_loc) * 32u);
+                    for (uint32_t i = 0u; i < 16u; ++i) {
+                        const uint32_t kg = k_off + kt * 16u + i;
+                        df16[i] = (kg < lyr.k_logical) ? row16[kg] : 0u;
+                    }
+                }
+                if (lyr.bias_in_k != 0u && lyr.k_logical >= k_off && lyr.k_logical < k_off + k_cnt) {
+                    const uint32_t kl = lyr.k_logical - k_off;
+                    ((uint16_t *)AT_MODEL_X_TILED_ADDR)[((kl >> 4) * nt + r_loc) * 16u + (kl & 15u)] = 0x3F80u;
+                }
+            }
+            for (uint32_t kt = 0u; kt < kc; ++kt) {
+                for (uint32_t r = mb; r < nt; ++r) {
+                    uint32_t *df = xt32 + (kt * nt + r) * 8u;
+                    for (uint32_t w = 0u; w < 8u; ++w) df[w] = 0u;
+                }
+            }
+            FENCE_L1();
+            }
+        }
+    };
+
+    const float *bias_ptr = lyr.bias_l1_addr ? (const float *)lyr.bias_l1_addr : nullptr;
+    uint32_t cached_res_s = 0xFFFFFFFFu;
+
+    for (uint32_t wc = 0u; wc < n_w_chunks; ++wc) {
+        const uint32_t wc_s0 = wc * max_w_strips;
+        const uint32_t wc_cnt = (my_strips > wc_s0)
+                                    ? ((my_strips - wc_s0 < max_w_strips) ? (my_strips - wc_s0) : max_w_strips)
+                                    : 0u;
+        const uint32_t wc_max_strips =
+            (max_tile_strips > wc_s0)
+                ? ((max_tile_strips - wc_s0 < max_w_strips) ? (max_tile_strips - wc_s0) : max_w_strips)
+                : 0u;
+        uint32_t w_cur_base = sh.pin_l1_addr + wc_s0 * slot_stride;
+        if constexpr (AT_MODEL_HAS_DRAM_LAYERS > 0u) {
+            if (w_in_dram && wc_cnt > 0u) {
+                const AtDramShard ds = at_dram_shard(lyr, tile);
+                const uint32_t d_ch = ds.dram_bytes_and_ch >> 28;
+                const uint32_t raw_b = wc_cnt * slot_stride;
+                const uint32_t read_b = at_align64((raw_b >= 2048u) ? raw_b : 2048u);
+                const uint32_t seq = ncrisc_issue4(AT_NCRISC_CMD_DRAM_READ, c->dram_noc0[d_ch],
+                                                   ds.dram_offset + wc_s0 * slot_stride, w_buf_addr, read_b);
+                ncrisc_wait(seq);
+                w_cur_base = w_buf_addr;
+            }
+        }
+
+        const uint32_t os_batch_cap = out_dram ? ((active > 0u) ? active : 1u) : 1u;
+        const uint32_t os_loop_end = out_dram ? num_out_stripes : 1u;
+
+        for (uint32_t os_base = 0u; os_base < os_loop_end; os_base += os_batch_cap) {
+            const uint32_t os_cnt = out_dram
+                                        ? ((num_out_stripes - os_base < os_batch_cap) ? (num_out_stripes - os_base)
+                                                                                      : os_batch_cap)
+                                        : 1u;
+            if (out_dram && wc > 0u && tile < os_cnt) {
+                tier3_read_stripe(c, lyr.out_dram_base, out_stride, os_base + tile, t3_out_addr);
+            }
+            if (out_dram && !in_dram && wc > 0u && active > 1u) {
+                at_sync_active();
+            }
+            const uint32_t batch_m0 = out_dram ? (os_base * out_stripe_rows) : 0u;
+            const uint32_t batch_m1 =
+                out_dram ? (((os_base + os_cnt) * out_stripe_rows < lyr.m_logical)
+                                ? ((os_base + os_cnt) * out_stripe_rows)
+                                : lyr.m_logical)
+                         : lyr.m_logical;
+
+            for (uint32_t m_lo = batch_m0; m_lo < batch_m1; m_lo += m_chunk_cap) {
+                const uint32_t mb = (batch_m1 - m_lo < m_chunk_cap) ? (batch_m1 - m_lo) : m_chunk_cap;
+                const uint32_t nt = (mb + 7u) & ~7u;
+                const uint32_t so_strip_b = nt * (use_hw_bf16 ? 32u : 64u) * so_mult;
+                uint32_t max_so_strips = (so_strip_b > 0u) ? (AT_MODEL_STRIP_OUT_BYTES / so_strip_b) : 1u;
+                if (max_so_strips == 0u) max_so_strips = 1u;
+
+                const auto scatter_chunk = [&](uint32_t loc, uint32_t cnt, uint32_t res_g_addr, uint32_t res_u_addr) __attribute__((optimize("Os"))) {
+                    const uint32_t col0 = (my_s0 + wc_s0 + loc) * 16u;
+                    if (col0 >= lyr.n_logical) return;
+                    const uint32_t col_cnt =
+                        (col0 + cnt * 16u <= lyr.n_logical) ? (cnt * 16u) : (lyr.n_logical - col0);
+                    const auto *so16 = (const uint16_t *)res_g_addr;
+                    const auto *so32 = (const float *)res_g_addr;
+                    const auto *su32 = (const float *)res_u_addr;
+                    const uint32_t row_stg_stride = at_align64(col_cnt * 2u + 16u);
+                    const bool batch_async = out_dram && (mb * row_stg_stride <= 49152u);
+                    const uint32_t base_acks = batch_async ? noc_write_acks() : 0u;
+                    uint32_t exp_acks = 0u;
+                    // Stagger row scatter order by tile index to eliminate 120-to-1 NoC0 incast congestion.
+                    const uint32_t r_off_tile = (mb > 0u) ? (tile % mb) : 0u;
+                    for (uint32_t r_i = 0u; r_i < mb; ++r_i) {
+                        const uint32_t r_loc = (r_i + r_off_tile < mb) ? (r_i + r_off_tile) : (r_i + r_off_tile - mb);
+                        const uint32_t r_abs = m_lo + r_loc;
+                        if (out_dram) {
+                            const uint32_t h_abs = r_abs / out_w_pix;
+                            const uint32_t w_abs = r_abs - h_abs * out_w_pix;
+                            const uint32_t os_abs = h_abs / out_rps;
+                            const uint32_t owner = os_abs - os_base;
+                            const uint32_t lr = h_abs - os_abs * out_rps;
+                            const uint32_t dst_a =
+                                t3_out_addr + ((lr * out_w_pix + w_abs) * lyr.n_logical + col0) * 2u;
+                            const uint32_t stg_base =
+                                batch_async ? (local_stage_addr + r_loc * row_stg_stride) : local_stage_addr;
+                            const uint32_t stg_a = (tile == owner) ? dst_a : (stg_base + (dst_a & 15u));
+                            auto *dst16 = (uint16_t *)stg_a;
+                            if (use_hw_bf16) {
+                                for (uint32_t s = 0u; s < cnt; ++s) {
+                                    const uint32_t c_base = s * 16u;
+                                    const uint32_t cv = (c_base + 16u <= col_cnt) ? 16u : (col_cnt - c_base);
+                                    const uint16_t *sr = so16 + (s * nt + r_loc) * 16u;
+                                    if (cv == 16u && ((uintptr_t(dst16 + c_base) & 3u) == 0u)) {
+                                        const auto *sr32 = reinterpret_cast<const uint32_t *>(sr);
+                                        auto *d32 = reinterpret_cast<uint32_t *>(dst16 + c_base);
+                                        d32[0] = sr32[0]; d32[1] = sr32[1]; d32[2] = sr32[2]; d32[3] = sr32[3];
+                                        d32[4] = sr32[4]; d32[5] = sr32[5]; d32[6] = sr32[6]; d32[7] = sr32[7];
+                                    } else {
+                                        for (uint32_t i = 0u; i < cv; ++i) dst16[c_base + i] = sr[i];
+                                    }
+                                }
+                            } else {
+                                for (uint32_t s = 0u; s < cnt; ++s) {
+                                    const uint32_t c_base = s * 16u;
+                                    const uint32_t cv = (c_base + 16u <= col_cnt) ? 16u : (col_cnt - c_base);
+                                    const float *sr = so32 + (s * nt + r_loc) * 16u;
+                                    const float *sru = su32 ? (su32 + (s * nt + r_loc) * 16u) : nullptr;
+                                    for (uint32_t i = 0u; i < cv; ++i) {
+                                        float v = sr[i];
+                                        if (split_k && is_gu && sru) {
+                                            const uint32_t gm = (lyr.activation == AT_ACT_SWIGLU_GU) ? 1u : 2u;
+                                            v = at_t3_eval_gated(v, sru[i], gm);
+                                        } else {
+                                            if (bias_ptr) v = q4_add(v, bias_ptr[col0 + c_base + i]);
+                                            if (!hw_sfpu_act && lyr.post_res_act == 0u) {
+                                                v = at_t3_apply_act(v, lyr.activation);
+                                            }
+                                        }
+                                        dst16[c_base + i] = at_bh_pack_bf16(v);
+                                    }
+                                }
+                            }
+                            if (tile != owner) {
+                                FENCE_L1();
+                                const uint32_t owner_coord = PHYS_RD32(AT_COORDS_ADDR + 4u * owner);
+                                if (batch_async) {
+                                    exp_acks += noc_write_async(owner_coord, dst_a, stg_a, col_cnt * 2u);
+                                } else {
+                                    noc_write_sync(owner_coord, dst_a, stg_a, col_cnt * 2u);
+                                }
+                            }
+                        } else {
+                            const uint32_t dst_a = lyr.output_l1_addr + (r_abs * lyr.n_logical + col0) * 4u;
+                            const uint32_t stg_a = (tile == 0u) ? dst_a : (local_stage_addr + (dst_a & 15u));
+                            auto *dst32 = (float *)stg_a;
+                            const uint16_t *res16 = nullptr;
+                            const float *res32 = nullptr;
+                            if (res_dram) {
+                                const uint32_t h_r = r_abs / out_w_pix;
+                                const uint32_t w_r = r_abs - h_r * out_w_pix;
+                                const uint32_t rs = h_r / res_rps;
+                                if (rs != cached_res_s) {
+                                    tier3_read_stripe(c, lyr.res_dram_base, res_stride, rs, t3_res_addr);
+                                    cached_res_s = rs;
+                                }
+                                const uint32_t rlr = h_r - rs * res_rps;
+                                res16 = (const uint16_t *)(t3_res_addr +
+                                                           ((rlr * out_w_pix + w_r) * lyr.n_logical + col0) * 2u);
+                            } else if (lyr.residual_l1_addr != 0u) {
+                                res32 = (const float *)lyr.residual_l1_addr + r_abs * lyr.n_logical + col0;
+                            }
+                            for (uint32_t s = 0u; s < cnt; ++s) {
+                                const uint32_t c_base = s * 16u;
+                                const uint32_t cv = (c_base + 16u <= col_cnt) ? 16u : (col_cnt - c_base);
+                                const float *sr = so32 + (s * nt + r_loc) * 16u;
+                                const float *sru = su32 ? (su32 + (s * nt + r_loc) * 16u) : nullptr;
+                                for (uint32_t i = 0u; i < cv; ++i) {
+                                    float v = sr[i];
+                                    if (split_k && is_gu && sru) {
+                                        const uint32_t gm = (lyr.activation == AT_ACT_SWIGLU_GU) ? 1u : 2u;
+                                        v = at_t3_eval_gated(v, sru[i], gm);
+                                    } else {
+                                        if (bias_ptr) v = q4_add(v, bias_ptr[col0 + c_base + i]);
+                                        if (!hw_sfpu_act && lyr.post_res_act == 0u) {
+                                            v = at_t3_apply_act(v, lyr.activation);
+                                        }
+                                    }
+                                    if (res16) v = q4_add(v, at_bf16_to_f32(res16[c_base + i]));
+                                    else if (res32) v = q4_add(v, res32[c_base + i]);
+                                    if (lyr.post_res_act != 0u) v = at_t3_apply_act(v, lyr.activation);
+                                    dst32[c_base + i] = v;
+                                }
+                            }
+                            if (tile != 0u) {
+                                FENCE_L1();
+                                noc_write_sync(c->root_coord, dst_a, stg_a, col_cnt * 4u);
+                            }
+                        }
+                    }
+                    if (batch_async && exp_acks > 0u) {
+                        AT_WAIT(noc_write_acks() - base_acks >= exp_acks, AT_FAM_MCAST, AT_SITE(0x06u), true);
+                    }
+                    if (!out_dram && tile == 0u) FENCE_L1();
+                };
+
+                if (!split_k) {
+                    pack_and_bcast_x(m_lo, mb, nt, 0u, k_tiles, m_lo > batch_m0);
+                    for (uint32_t loc = 0u; loc < wc_cnt; loc += max_so_strips) {
+                        const uint32_t cnt = (wc_cnt - loc < max_so_strips) ? (wc_cnt - loc) : max_so_strips;
+                        AuturboStripDesc sd{};
+                        sd.x_addr = AT_MODEL_X_TILED_ADDR;
+                        sd.w_base = w_cur_base + loc * slot_stride;
+                        sd.out_addr = AT_MODEL_STRIP_OUT_ADDR;
+                        sd.w_strip_bytes = lyr.strip_bytes;
+                        sd.n_strips = cnt;
+                        sd.k_tiles = k_tiles;
+                        sd.nt = nt;
+                        sd.phases = lyr.fidelity;
+                        sd.w_format = lyr.weight_format;
+                        sd.sfpu_act = hw_sfpu_act ? lyr.activation : AT_ACT_NONE;
+                        sd.out_format = use_hw_bf16 ? AT_FMT_BF16 : AT_FMT_FP32;
+                        run_strip_local(sd);
+                        scatter_chunk(loc, cnt, AT_MODEL_STRIP_OUT_ADDR, 0u);
+                    }
+                } else {
+                    const uint32_t part_bytes = max_so_strips * nt * 64u;
+                    const uint32_t acc_g_addr = AT_MODEL_STRIP_OUT_ADDR + part_bytes;
+                    const uint32_t acc_u_addr = acc_g_addr + part_bytes;
+                    const uint32_t sc_passes =
+                        (wc_max_strips > 0u) ? ((wc_max_strips + max_so_strips - 1u) / max_so_strips) : 1u;
+                    for (uint32_t scp = 0u; scp < sc_passes; ++scp) {
+                        const uint32_t loc = scp * max_so_strips;
+                        const uint32_t cnt = (wc_cnt > loc)
+                                                 ? ((wc_cnt - loc < max_so_strips) ? (wc_cnt - loc) : max_so_strips)
+                                                 : 0u;
+                        for (uint32_t kb = 0u; kb < k_tiles; kb += k_blk_cap) {
+                            const uint32_t kc = (k_tiles - kb < k_blk_cap) ? (k_tiles - kb) : k_blk_cap;
+                            pack_and_bcast_x(m_lo, mb, nt, kb, kc, kb > 0u || m_lo > batch_m0 || scp > 0u);
+                            if (cnt == 0u) continue;
+                            AuturboStripDesc sd{};
+                            sd.x_addr = AT_MODEL_X_TILED_ADDR;
+                            sd.w_base = w_cur_base + loc * slot_stride + kb * w_face_bytes;
+                            sd.out_addr = AT_MODEL_STRIP_OUT_ADDR;
+                            sd.w_strip_bytes = slot_stride;
+                            sd.n_strips = cnt;
+                            sd.k_tiles = kc;
+                            sd.nt = nt;
+                            sd.phases = lyr.fidelity;
+                            sd.w_format = lyr.weight_format;
+                            sd.sfpu_act = AT_ACT_NONE;
+                            sd.out_format = AT_FMT_FP32;
+                            run_strip_local(sd);
+                            const uint32_t n_f = cnt * nt * 16u;
+                            if (n_f >= 64u) {
+                                AtT3FaDesc fd{};
+                                fd.src_addr = AT_MODEL_STRIP_OUT_ADDR;
+                                fd.dst_addr = acc_g_addr;
+                                fd.mode = 3u;
+                                fd.p0 = n_f;
+                                fd.p1 = (kb == 0u) ? 1u : 0u;
+                                at_t3_run_fa_work(fd);
+                            } else {
+                                const auto *p_f = (const float *)AT_MODEL_STRIP_OUT_ADDR;
+                                auto *ag = (float *)acc_g_addr;
+                                if (kb == 0u) {
+                                    for (uint32_t i = 0u; i < n_f; ++i) ag[i] = p_f[i];
+                                } else {
+                                    for (uint32_t i = 0u; i < n_f; ++i) ag[i] = q4_add(ag[i], p_f[i]);
+                                }
+                            }
+                            if (is_gu) {
+                                sd.w_base = w_cur_base + loc * slot_stride + lyr.strip_bytes + kb * w_face_bytes;
+                                run_strip_local(sd);
+                                if (n_f >= 64u) {
+                                    AtT3FaDesc fd{};
+                                    fd.src_addr = AT_MODEL_STRIP_OUT_ADDR;
+                                    fd.dst_addr = acc_u_addr;
+                                    fd.mode = 3u;
+                                    fd.p0 = n_f;
+                                    fd.p1 = (kb == 0u) ? 1u : 0u;
+                                    at_t3_run_fa_work(fd);
+                                } else {
+                                    const auto *p_f = (const float *)AT_MODEL_STRIP_OUT_ADDR;
+                                    auto *au = (float *)acc_u_addr;
+                                    if (kb == 0u) {
+                                        for (uint32_t i = 0u; i < n_f; ++i) au[i] = p_f[i];
+                                    } else {
+                                        for (uint32_t i = 0u; i < n_f; ++i) au[i] = q4_add(au[i], p_f[i]);
+                                    }
+                                }
+                            }
+                        }
+                        if (cnt > 0u) {
+                            scatter_chunk(loc, cnt, acc_g_addr, is_gu ? acc_u_addr : 0u);
+                        }
+                    }
+                }
+            }
+
+            if (out_dram) {
+                if (active > 1u) at_sync_active();
+                if (tile < os_cnt) {
+                    const uint32_t os_abs = os_base + tile;
+                    const uint32_t ho_start = os_abs * out_rps;
+                    const uint32_t ho_end = (ho_start + out_rps < out_h) ? (ho_start + out_rps) : out_h;
+                    const uint32_t row_elems = out_w_pix * lyr.n_logical;
+                    if (wc + 1u == n_w_chunks && has_res) {
+                        for (uint32_t ho = ho_start; ho < ho_end; ++ho) {
+                            auto *o16 = (uint16_t *)(t3_out_addr + (ho - ho_start) * row_elems * 2u);
+                            const uint16_t *r16 = nullptr;
+                            const float *r32 = nullptr;
+                            if (res_dram) {
+                                const uint32_t res_tok_ps =
+                                    (out_w_pix == 1u && res_rps == 1u && res_stride >= 2u * row_elems * 2u)
+                                        ? (res_stride / (row_elems * 2u))
+                                        : res_rps;
+                                const uint32_t rs = ho / res_tok_ps;
+                                if (rs != cached_res_s) {
+                                    tier3_read_stripe(c, lyr.res_dram_base, res_stride, rs, t3_res_addr);
+                                    cached_res_s = rs;
+                                }
+                                const uint32_t rlr = ho - rs * res_tok_ps;
+                                r16 = (const uint16_t *)(t3_res_addr + rlr * row_elems * 2u);
+                            } else {
+                                r32 = (const float *)lyr.residual_l1_addr + ho * row_elems;
+                            }
+                            if (res_dram) {
+                                t3_add_res_bf16_row(o16, r16, row_elems, lyr.post_res_act, lyr.activation);
+                            } else {
+                                for (uint32_t i = 0u; i < row_elems; ++i) {
+                                    float v = q4_add(at_bf16_to_f32(o16[i]), r32[i]);
+                                    if (lyr.post_res_act != 0u) v = at_t3_apply_act(v, lyr.activation);
+                                    o16[i] = at_bh_pack_bf16(v);
+                                }
+                            }
+                        }
+                    }
+                    tier3_zero_tail(t3_out_addr, (ho_end - ho_start) * row_elems * 2u, out_stride);
+                    tier3_write_stripe(c, lyr.out_dram_base, out_stride, os_abs, t3_out_addr);
+                }
+                if (active > 1u) at_sync_active();
+            }
+        }
+    }
+    return out_dram;
+}
+
+[[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static void t3_fa_pack_k_head(
+    uint32_t kv_mcast_buf, uint32_t kv_w_addr, uint32_t k_valid, uint32_t k_strips,
+    uint32_t kv_row_elems, uint32_t kvh, uint32_t dh, uint32_t dh_kt) {
+    AtT3FaDesc d{};
+    d.src_addr = kv_mcast_buf;
+    d.dst_addr = kv_w_addr;
+    d.mode = 0u;
+    d.p0 = k_valid;
+    d.p1 = k_strips;
+    d.p2 = kv_row_elems;
+    d.p3 = kvh * dh;
+    d.p4 = dh;
+    d.p5 = dh_kt;
+    at_t3_run_fa_work(d);
+}
+
+[[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static void t3_fa_pack_v_head(
+    uint32_t kv_mcast_buf, uint32_t kv_w_addr, uint32_t k_valid, uint32_t d_strips,
+    uint32_t kv_row_elems, uint32_t kvh, uint32_t dh) {
+    AtT3FaDesc d{};
+    d.src_addr = kv_mcast_buf;
+    d.dst_addr = kv_w_addr;
+    d.mode = 1u;
+    d.p0 = k_valid;
+    d.p1 = d_strips;
+    d.p2 = kv_row_elems;
+    d.p3 = kvh * dh;
+    d.p4 = dh;
+    at_t3_run_fa_work(d);
+}
+
+[[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static void t3_fa_merge_pv(
+    float *oa, const float *pv_f32, const float *ml,
+    uint32_t bq, uint32_t bq_step, uint32_t nt, uint32_t d_pad, uint32_t dh, uint32_t ds0, uint32_t ds_cnt) {
+    if (bq >= 8u) {
+        AtT3FaDesc d{};
+        d.src_addr = uint32_t(uintptr_t(pv_f32));
+        d.dst_addr = uint32_t(uintptr_t(oa));
+        d.aux_addr = uint32_t(uintptr_t(ml));
+        d.mode = 2u;
+        d.p0 = bq;
+        d.p1 = bq_step;
+        d.p2 = nt;
+        d.p3 = d_pad;
+        d.p4 = dh;
+        d.p5 = ds0;
+        d.p6 = ds_cnt;
+        at_t3_run_fa_work(d);
+        return;
+    }
+    for (uint32_t r = 0u; r < bq; ++r) {
+        const float ar = ml[2u * bq_step + r];
+        const float br = ml[3u * bq_step + r];
+        for (uint32_t ds = 0u; ds < ds_cnt; ++ds) {
+            const uint32_t d_base = (ds0 + ds) * 16u;
+            const uint32_t dv = (d_base + 16u <= dh) ? 16u : (dh - d_base);
+            const float *pvr = pv_f32 + (ds * nt + r) * 16u;
+            float *oar = oa + r * d_pad + d_base;
+            for (uint32_t i = 0u; i < dv; ++i) oar[i] = q4_fma(oar[i], ar, q4_mul(pvr[i], br));
+        }
+    }
+}
+
+// Chip-wide 1x-DRAM-read K/V-multicast + 2D (q_block, head_group) FPU Tier-3 FlashAttention.
+[[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static bool run_flash_attn_tier3_mcast(
+    uint32_t tile, uint32_t active, const volatile AuturboConfig *c,
+    const AtLayerDesc &lyr, uint32_t local_stage_addr) {
+    if (active <= 1u || !lyr.in_in_dram || !lyr.src1_in_dram || !lyr.src2_in_dram || !lyr.out_in_dram) {
+        return false;
+    }
+    const uint32_t seq_q = lyr.m_logical;
+    const uint32_t seq_kv = (lyr.src1_rows > 0u)
+                                ? lyr.src1_rows
+                                : ((lyr.k_logical > 0u) ? lyr.k_logical
+                                                        : ((lyr.im2col_h_in > 0u) ? lyr.im2col_h_in : lyr.m_logical));
+    const uint32_t hq = lyr.num_q_heads ? lyr.num_q_heads : 1u;
+    const uint32_t hkv = lyr.num_kv_heads ? lyr.num_kv_heads : hq;
+    const uint32_t dh = lyr.head_dim ? lyr.head_dim : (lyr.n_logical / hq);
+    const uint32_t q_row_elems = hq * dh;
+    const uint32_t kv_row_elems = hkv * dh;
+    const uint32_t kv_row_bytes = kv_row_elems * 2u;
+    const uint32_t out_row_bytes = q_row_elems * 2u;
+    const uint32_t dh_bytes = dh * 2u;
+    const bool causal = (lyr.causal != 0u);
+    const float scale = lyr.attn_scale;
+
+    const uint32_t q_rps = lyr.in_rows_per_stripe ? lyr.in_rows_per_stripe : 1u;
+    const uint32_t q_stride = lyr.in_row_stride();
+    const uint32_t k_rps = lyr.src1_rows_per_stripe ? lyr.src1_rows_per_stripe : 1u;
+    const uint32_t k_stride = lyr.src1_row_stride();
+    const uint32_t v_rps = lyr.src2_rows_per_stripe ? lyr.src2_rows_per_stripe : 1u;
+    const uint32_t v_stride = lyr.src2_row_stride();
+    const uint32_t out_rps = lyr.out_rows_per_stripe ? lyr.out_rows_per_stripe : 1u;
+    const uint32_t out_stride = lyr.out_row_stride();
+
+    const uint32_t dh_kt = ((dh + 63u) / 64u) * 4u;
+    const uint32_t d_strips = (dh + 15u) >> 4;
+    const uint32_t d_pad = d_strips << 4;
+    if (dh == 0u || dh > 256u || seq_kv < 16u || ((kv_row_bytes & 15u) != 0u) || ((dh_bytes & 15u) != 0u)) {
+        return false;
+    }
+    if (AT_MODEL_X_TILED_BYTES < dh_kt * 8u * 32u || AT_MODEL_STRIP_OUT_BYTES < 4u * 8u * 64u) {
+        return false;
+    }
+
+    const bool use_hw_sfpu = (lyr.attn_fpu != 0u) && (AT_MODEL_STRIP_OUT_BYTES >= 6u * 8u * 64u);
+    const uint32_t so_need_mult = use_hw_sfpu ? 6u : 4u;
+    const uint32_t scale_bits = q4_bits(scale);
+
+    uint32_t bq_step = (seq_q >= 128u) ? 64u : ((seq_q >= 64u) ? 32u : 16u);
+    if (so_need_mult * bq_step * 64u > AT_MODEL_STRIP_OUT_BYTES || (out_rps > 1u && (bq_step % out_rps) != 0u)) {
+        bq_step = 32u;
+    }
+    if (so_need_mult * bq_step * 64u > AT_MODEL_STRIP_OUT_BYTES || (out_rps > 1u && (bq_step % out_rps) != 0u)) {
+        bq_step = 16u;
+    }
+    if (so_need_mult * bq_step * 64u > AT_MODEL_STRIP_OUT_BYTES || (out_rps > 1u && (bq_step % out_rps) != 0u)) {
+        bq_step = 8u;
+    }
+    if (so_need_mult * bq_step * 64u > AT_MODEL_STRIP_OUT_BYTES || (out_rps > 1u && (bq_step % out_rps) != 0u)) {
+        return false;
+    }
+
+    uint32_t t3_in_addr = 0u, t3_in_bytes = 0u, t3_out_addr = 0u, t3_aux_addr = 0u, t3_aux_bytes = 0u;
+    tier3_partition_buf(out_stride, 0u, t3_in_addr, t3_in_bytes, t3_out_addr, t3_aux_addr, t3_aux_bytes);
+    (void)t3_aux_addr;
+    (void)t3_aux_bytes;
+    uint32_t max_in_s = q_stride;
+    if (k_stride > max_in_s) max_in_s = k_stride;
+    if (v_stride > max_in_s) max_in_s = v_stride;
+    if (t3_in_bytes < max_in_s) {
+        return false;
+    }
+
+    uint32_t w_buf_base = AT_MODEL_DRAM_PING_A;
+    uint32_t w_buf_cap = (AT_MODEL_DRAM_PING_B == AT_MODEL_DRAM_PING_A + AT_MODEL_DRAM_PING_BYTES)
+                             ? (2u * AT_MODEL_DRAM_PING_BYTES)
+                             : AT_MODEL_DRAM_PING_BYTES;
+    // Q_h is stored pre-tiled directly in q_local_buf, so the entire x_tiled arena can be used when larger.
+    if (AT_MODEL_X_TILED_BYTES > w_buf_cap) {
+        w_buf_base = AT_MODEL_X_TILED_ADDR;
+        w_buf_cap = AT_MODEL_X_TILED_BYTES;
+    }
+    if (w_buf_base == 0u || w_buf_cap == 0u) {
+        return false;
+    }
+
+    const uint32_t n_qb = (seq_q + bq_step - 1u) / bq_step;
+    uint32_t h_groups = (n_qb > 0u) ? (active / n_qb) : 1u;
+    if (h_groups < 1u) h_groups = 1u;
+    if (h_groups > hq) h_groups = hq;
+
+    const uint32_t kv_mcast_sz = at_align64(64u * kv_row_bytes);
+    uint32_t max_hc = 0u, q_head_stride = 0u, q_local_sz = 0u, o_acc_sz = 0u, p_local_sz = 0u, ml_sz = 0u, total_w = 0u;
+    while (true) {
+        max_hc = (hq + h_groups - 1u) / h_groups;
+        q_head_stride = at_align64(dh_kt * bq_step * 32u);
+        q_local_sz = max_hc * q_head_stride;
+        o_acc_sz = at_align64(max_hc * bq_step * d_pad * 4u);
+        p_local_sz = at_align64(max_hc * 4u * bq_step * 16u * 2u);
+        ml_sz = at_align64(max_hc * 4u * bq_step * 4u);
+        total_w = kv_mcast_sz + q_local_sz + o_acc_sz + p_local_sz + ml_sz;
+        if (total_w <= w_buf_cap) break;
+        if (h_groups >= hq || h_groups >= active) {
+            if (bq_step > 8u) {
+                const uint32_t next_bq = bq_step >> 1;
+                if (out_rps == 1u || (next_bq % out_rps) == 0u) {
+                    bq_step = next_bq;
+                    const uint32_t n_qbn = (seq_q + bq_step - 1u) / bq_step;
+                    h_groups = (n_qbn > 0u) ? (active / n_qbn) : 1u;
+                    if (h_groups < 1u) h_groups = 1u;
+                    if (h_groups > hq) h_groups = hq;
+                    continue;
+                }
+            }
+            return false;
+        }
+        ++h_groups;
+    }
+
+    const uint32_t kv_mcast_buf = w_buf_base;
+    const uint32_t q_local_buf = kv_mcast_buf + kv_mcast_sz;
+    const uint32_t o_acc_buf = q_local_buf + q_local_sz;
+    const uint32_t p_local_buf = o_acc_buf + o_acc_sz;
+    const uint32_t ml_buf = p_local_buf + p_local_sz;
+    const uint32_t kv_w_addr = local_stage_addr;
+
+    const uint32_t n_qb_eff = (seq_q + bq_step - 1u) / bq_step;
+    const uint32_t qb_per_wave = active / h_groups;
+    if (qb_per_wave == 0u) return false;
+
+    const auto mcast_kv_block = [&](uint32_t dram_base, uint32_t stride, uint32_t rps,
+                                    uint32_t kb, uint32_t k_valid) __attribute__((optimize("Os"))) {
+        // Ensure all tiles (especially Tile 0) have finished reading kv_mcast_buf from the prior phase
+        // before any reader tile writes the next K/V block into Tile 0's kv_mcast_buf.
+        at_sync_active();
+        const uint32_t ks0 = kb / rps;
+        const uint32_t ks1 = (kb + k_valid - 1u) / rps + 1u;
+        const uint32_t n_ks = ks1 - ks0;
+        for (uint32_t ki = tile; ki < n_ks; ki += active) {
+            const uint32_t s_abs = ks0 + ki;
+            tier3_read_stripe(c, dram_base, stride, s_abs, t3_in_addr);
+            const uint32_t s_r0 = s_abs * rps;
+            const uint32_t s_r1 = s_r0 + rps;
+            const uint32_t lo = (s_r0 > kb) ? s_r0 : kb;
+            const uint32_t hi = (s_r1 < kb + k_valid) ? s_r1 : (kb + k_valid);
+            if (hi > lo) {
+                const uint32_t src_a = t3_in_addr + (lo - s_r0) * kv_row_bytes;
+                const uint32_t dst_a = kv_mcast_buf + (lo - kb) * kv_row_bytes;
+                const uint32_t cp_b = (hi - lo) * kv_row_bytes;
+                if (tile == 0u) {
+                    const auto *s32 = (const uint32_t *)src_a;
+                    auto *d32 = (uint32_t *)dst_a;
+                    const uint32_t nw = cp_b >> 2;
+                    for (uint32_t w = 0u; w < nw; ++w) d32[w] = s32[w];
+                } else {
+                    FENCE_L1();
+                    noc_write_sync(c->root_coord, dst_a, src_a, cp_b);
+                }
+            }
+        }
+        if (tile == 0u) FENCE_L1();
+        at_sync_active();
+        if (!tile) {
+            FENCE_L1();
+            mcast_write_active(kv_mcast_buf, kv_mcast_buf, k_valid * kv_row_bytes);
+        }
+        at_sync_active();
+    };
+
+    float s_row[64];
+    for (uint32_t qb_wave = 0u; qb_wave < n_qb_eff; qb_wave += qb_per_wave) {
+        const uint32_t active_qb =
+            (n_qb_eff - qb_wave < qb_per_wave) ? (n_qb_eff - qb_wave) : qb_per_wave;
+        const uint32_t my_qb_rel = tile / h_groups;
+        const uint32_t my_hg = tile - my_qb_rel * h_groups;
+        const bool has_work = (my_qb_rel < active_qb);
+        const uint32_t q_lo = has_work ? ((qb_wave + my_qb_rel) * bq_step) : 0u;
+        const uint32_t q_hi = has_work ? ((q_lo + bq_step < seq_q) ? (q_lo + bq_step) : seq_q) : 0u;
+        const uint32_t bq = q_hi - q_lo;
+        const uint32_t nt = (bq + 7u) & ~7u;
+        const uint32_t my_h0 = (my_hg * hq) / h_groups;
+        const uint32_t my_h1 = ((my_hg + 1u) * hq) / h_groups;
+        const uint32_t my_hc = my_h1 - my_h0;
+
+        // 1. Load & pre-tile each tile's own Q slice once into q_local_buf [hl][dh_kt][nt][16] and zero accumulators.
+        if (has_work && my_hc > 0u) {
+            const uint32_t d_full_t = dh >> 4;
+            for (uint32_t hl = 0u; hl < my_hc; ++hl) {
+                auto *qxt32 = (uint32_t *)(q_local_buf + hl * q_head_stride);
+                const uint32_t qz = dh_kt * nt * 8u;
+                for (uint32_t w = 0u; w < qz; ++w) qxt32[w] = 0u;
+            }
+            uint32_t cached_qs = 0xFFFFFFFFu;
+            for (uint32_t r = 0u; r < bq; ++r) {
+                const uint32_t qi = q_lo + r;
+                const uint32_t sq = qi / q_rps;
+                const uint32_t lrq = qi - sq * q_rps;
+                if (sq != cached_qs) {
+                    tier3_read_stripe(c, lyr.in_dram_base, q_stride, sq, t3_in_addr);
+                    cached_qs = sq;
+                }
+                for (uint32_t hl = 0u; hl < my_hc; ++hl) {
+                    const uint32_t qh = my_h0 + hl;
+                    const uint32_t q_dst_base = q_local_buf + hl * q_head_stride;
+                    const auto *qr16 = (const uint16_t *)(t3_in_addr + (lrq * q_row_elems + qh * dh) * 2u);
+                    const auto *qr32 = reinterpret_cast<const uint32_t *>(qr16);
+                    auto *qxt32 = (uint32_t *)q_dst_base;
+                    for (uint32_t dt = 0u; dt < d_full_t; ++dt) {
+                        uint32_t *df = qxt32 + (dt * nt + r) * 8u;
+                        const uint32_t *sf = qr32 + dt * 8u;
+                        df[0] = sf[0]; df[1] = sf[1]; df[2] = sf[2]; df[3] = sf[3];
+                        df[4] = sf[4]; df[5] = sf[5]; df[6] = sf[6]; df[7] = sf[7];
+                    }
+                    if ((dh & 15u) != 0u) {
+                        auto *qxt16 = (uint16_t *)q_dst_base;
+                        for (uint32_t d = d_full_t << 4; d < dh; ++d) {
+                            qxt16[((d >> 4) * nt + r) * 16u + (d & 15u)] = qr16[d];
+                        }
+                    }
+                }
+            }
+            for (uint32_t hl = 0u; hl < my_hc; ++hl) {
+                auto *ml = (float *)(ml_buf + hl * 4u * bq_step * 4u);
+                auto *oa = (float *)(o_acc_buf + hl * bq_step * d_pad * 4u);
+                for (uint32_t r = 0u; r < bq; ++r) {
+                    ml[r] = -1.0e30f;
+                    ml[bq_step + r] = 0.0f;
+                    for (uint32_t d = 0u; d < d_pad; ++d) oa[r * d_pad + d] = 0.0f;
+                }
+            }
+        }
+
+        const uint32_t wave_q0 = qb_wave * bq_step;
+        const uint32_t wave_q1 =
+            ((qb_wave + active_qb) * bq_step < seq_q) ? ((qb_wave + active_qb) * bq_step) : seq_q;
+        const uint32_t wave_kv_lim = causal ? ((wave_q1 < seq_kv) ? wave_q1 : seq_kv) : seq_kv;
+        uint32_t max_pv_strips = (nt > 0u) ? (AT_MODEL_STRIP_OUT_BYTES / (nt * 64u)) : 1u;
+        if (max_pv_strips == 0u) max_pv_strips = 1u;
+
+        // 2. Stream K and V in 64-row chip-wide broadcast blocks (1x DRAM read across all 120 tiles!).
+        for (uint32_t kb = 0u; kb < wave_kv_lim; kb += 64u) {
+            const uint32_t k_valid = (wave_kv_lim - kb < 64u) ? (wave_kv_lim - kb) : 64u;
+            const uint32_t k_strips = (k_valid + 15u) >> 4;
+            const bool tile_needs_kb = has_work && my_hc > 0u && ((!causal) || (q_hi > kb));
+
+            // 2a. Broadcast K[kb..kb+k_valid) once to all active tiles.
+            mcast_kv_block(lyr.src1_dram_base, k_stride, k_rps, kb, k_valid);
+
+            // 2b. Q_h @ K_h^T + online softmax (HW 32-lane SFPU when full_unmasked) for all owned heads.
+            if (tile_needs_kb) {
+                const bool full_unmasked =
+                    use_hw_sfpu && (k_valid == 64u || (!causal && (k_valid & 15u) == 0u)) &&
+                    (!causal || (kb + 64u <= q_lo));
+                const uint32_t ml_aux_addr = AT_MODEL_STRIP_OUT_ADDR + 4u * nt * 64u;
+                uint32_t prev_kvh = 0xFFFFFFFFu;
+                for (uint32_t hl = 0u; hl < my_hc; ++hl) {
+                    const uint32_t qh = my_h0 + hl;
+                    const uint32_t kvh = (qh * hkv) / hq;
+
+                    // Pack K_kvh from kv_mcast_buf -> kv_w_addr (reused across GQA/MQA heads!).
+                    if (kvh != prev_kvh) {
+                        t3_fa_pack_k_head(kv_mcast_buf, kv_w_addr, k_valid, k_strips, kv_row_elems, kvh, dh, dh_kt);
+                        prev_kvh = kvh;
+                    }
+                    FENCE_L1();
+
+                    AuturboStripDesc sd_qk{};
+                    sd_qk.x_addr = q_local_buf + hl * q_head_stride;
+                    sd_qk.w_base = kv_w_addr;
+                    sd_qk.out_addr = AT_MODEL_STRIP_OUT_ADDR;
+                    sd_qk.w_strip_bytes = dh_kt * 512u;
+                    sd_qk.n_strips = k_strips;
+                    sd_qk.k_tiles = dh_kt;
+                    sd_qk.nt = nt;
+                    sd_qk.phases = 2u;
+                    sd_qk.w_format = AT_FMT_BF16;
+                    sd_qk.sfpu_act = AT_ACT_NONE;
+                    sd_qk.sfpu_scale_bits = full_unmasked ? scale_bits : 0u;
+                    sd_qk.aux_out_addr = full_unmasked ? ml_aux_addr : 0u;
+                    sd_qk.mode = full_unmasked ? AT_STRIP_MODE_ATTN_QK : AT_STRIP_MODE_STD;
+                    sd_qk.out_format = AT_FMT_FP32;
+                    run_strip_local(sd_qk);
+
+                    const auto *s_f32 = (const float *)AT_MODEL_STRIP_OUT_ADDR;
+                    const uint32_t p_addr = p_local_buf + hl * 4u * bq_step * 16u * 2u;
+                    auto *p_xt32 = (uint32_t *)p_addr;
+                    auto *ml = (float *)(ml_buf + hl * 4u * bq_step * 4u);
+                    if (full_unmasked) {
+                        // P_blk already exponentiated in 32-lane HW SFPU; pack FP32 -> BF16 across 4 CPUs!
+                        if (k_strips > 1u && bq >= 4u) {
+                            const uint32_t strip_elems = bq * 16u;
+                            const uint32_t a2 = strip_elems | (strip_elems << 16);
+                            uint32_t tseq[3] = {};
+                            for (uint32_t s = 1u; s < k_strips; ++s) {
+                                tseq[s - 1u] = trisc_issue4(s - 1u, AT_TRISC_CMD_PACK_ROW,
+                                                            AT_MODEL_STRIP_OUT_ADDR + s * nt * 64u,
+                                                            p_addr + s * nt * 32u, a2, AT_NORM_NONE);
+                            }
+                            for (uint32_t i = 0u; i < strip_elems; i += 2u) {
+                                p_xt32[i >> 1] = uint32_t(at_pack_bf16(s_f32[i])) |
+                                                 (uint32_t(at_pack_bf16(s_f32[i + 1u])) << 16);
+                            }
+                            for (uint32_t s = 1u; s < k_strips; ++s) {
+                                trisc_wait(s - 1u, tseq[s - 1u]);
+                            }
+                        } else {
+                            for (uint32_t s = 0u; s < k_strips; ++s) {
+                                for (uint32_t r = 0u; r < bq; ++r) {
+                                    const float *sr = s_f32 + (s * nt + r) * 16u;
+                                    uint32_t *dr = p_xt32 + (s * nt + r) * 8u;
+                                    for (uint32_t i = 0u; i < 16u; i += 2u) {
+                                        dr[i >> 1] = uint32_t(at_pack_bf16(sr[i])) |
+                                                     (uint32_t(at_pack_bf16(sr[i + 1u])) << 16);
+                                    }
+                                }
+                            }
+                        }
+                        for (uint32_t s = k_strips; s < 4u; ++s) {
+                            for (uint32_t r = 0u; r < bq; ++r) {
+                                uint32_t *dr = p_xt32 + (s * nt + r) * 8u;
+                                for (uint32_t w = 0u; w < 8u; ++w) dr[w] = 0u;
+                            }
+                        }
+                        const auto *ml_hw = (const float *)ml_aux_addr;
+                        for (uint32_t r = 0u; r < bq; ++r) {
+                            const float mb = ml_hw[r * 16u];
+                            const float lb = ml_hw[(nt + r) * 16u];
+                            if (kb == 0u) {
+                                ml[r] = mb;
+                                ml[bq_step + r] = lb;
+                                ml[2u * bq_step + r] = 0.0f;
+                                ml[3u * bq_step + r] = 1.0f;
+                            } else {
+                                const float m_old = ml[r];
+                                const float m_new = (mb > m_old) ? mb : m_old;
+                                const float alpha = q4_exp(q4_sub(m_old, m_new));
+                                const float beta = q4_exp(q4_sub(mb, m_new));
+                                ml[bq_step + r] = q4_fma(ml[bq_step + r], alpha, q4_mul(lb, beta));
+                                ml[r] = m_new;
+                                ml[2u * bq_step + r] = alpha;
+                                ml[3u * bq_step + r] = beta;
+                            }
+                        }
+                    } else {
+                        const uint32_t pz = 4u * nt * 8u;
+                        for (uint32_t w = 0u; w < pz; ++w) p_xt32[w] = 0u;
+                        auto *p_xt16 = (uint16_t *)p_addr;
+                        for (uint32_t r = 0u; r < bq; ++r) {
+                            const uint32_t qi = q_lo + r;
+                            const uint32_t lim = causal ? ((qi + 1u < seq_kv) ? (qi + 1u) : seq_kv) : seq_kv;
+                            const uint32_t vk = (lim > kb) ? ((lim - kb < 64u) ? (lim - kb) : 64u) : 0u;
+                            if (vk == 0u) {
+                                ml[2u * bq_step + r] = 1.0f;
+                                ml[3u * bq_step + r] = 0.0f;
+                                continue;
+                            }
+                            float mb = -1.0e30f;
+                            for (uint32_t ci = 0u; ci < vk; ++ci) {
+                                const float sc = q4_mul(s_f32[((ci >> 4) * nt + r) * 16u + (ci & 15u)], scale);
+                                s_row[ci] = sc;
+                                if (sc > mb) mb = sc;
+                            }
+                            float lb = 0.0f;
+                            for (uint32_t ci = 0u; ci < vk; ++ci) {
+                                const float pv = q4_exp(q4_sub(s_row[ci], mb));
+                                lb = q4_add(lb, pv);
+                                p_xt16[((ci >> 4) * nt + r) * 16u + (ci & 15u)] = at_pack_bf16(pv);
+                            }
+                            if (kb == 0u) {
+                                ml[r] = mb;
+                                ml[bq_step + r] = lb;
+                                ml[2u * bq_step + r] = 0.0f;
+                                ml[3u * bq_step + r] = 1.0f;
+                            } else {
+                                const float m_old = ml[r];
+                                const float m_new = (mb > m_old) ? mb : m_old;
+                                const float alpha = q4_exp(q4_sub(m_old, m_new));
+                                const float beta = q4_exp(q4_sub(mb, m_new));
+                                ml[bq_step + r] = q4_fma(ml[bq_step + r], alpha, q4_mul(lb, beta));
+                                ml[r] = m_new;
+                                ml[2u * bq_step + r] = alpha;
+                                ml[3u * bq_step + r] = beta;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2c. Broadcast V[kb..kb+k_valid) once to all active tiles.
+            mcast_kv_block(lyr.src2_dram_base, v_stride, v_rps, kb, k_valid);
+
+            // 2d. P_h @ V_h + online FlashAttention merge for all heads owned by this tile.
+            if (tile_needs_kb) {
+                uint32_t prev_kvh = 0xFFFFFFFFu;
+                for (uint32_t hl = 0u; hl < my_hc; ++hl) {
+                    const uint32_t qh = my_h0 + hl;
+                    const uint32_t kvh = (qh * hkv) / hq;
+                    if (kvh != prev_kvh) {
+                        t3_fa_pack_v_head(kv_mcast_buf, kv_w_addr, k_valid, d_strips, kv_row_elems, kvh, dh);
+                        prev_kvh = kvh;
+                    }
+                    FENCE_L1();
+
+                    const uint32_t p_addr = p_local_buf + hl * 4u * bq_step * 16u * 2u;
+                    const auto *ml = (const float *)(ml_buf + hl * 4u * bq_step * 4u);
+                    auto *oa = (float *)(o_acc_buf + hl * bq_step * d_pad * 4u);
+                    for (uint32_t ds0 = 0u; ds0 < d_strips; ds0 += max_pv_strips) {
+                        const uint32_t ds_cnt =
+                            (d_strips - ds0 < max_pv_strips) ? (d_strips - ds0) : max_pv_strips;
+                        AuturboStripDesc sd_pv{};
+                        sd_pv.x_addr = p_addr;
+                        sd_pv.w_base = kv_w_addr + ds0 * 4u * 512u;
+                        sd_pv.out_addr = AT_MODEL_STRIP_OUT_ADDR;
+                        sd_pv.w_strip_bytes = 4u * 512u;
+                        sd_pv.n_strips = ds_cnt;
+                        sd_pv.k_tiles = 4u;
+                        sd_pv.nt = nt;
+                        sd_pv.phases = 2u;
+                        sd_pv.w_format = AT_FMT_BF16;
+                        sd_pv.sfpu_act = AT_ACT_NONE;
+                        sd_pv.mode = AT_STRIP_MODE_STD;
+                        sd_pv.out_format = AT_FMT_FP32;
+                        run_strip_local(sd_pv);
+
+                        const auto *pv_f32 = (const float *)AT_MODEL_STRIP_OUT_ADDR;
+                        t3_fa_merge_pv(oa, pv_f32, ml, bq, bq_step, nt, d_pad, dh, ds0, ds_cnt);
+                    }
+                }
+            }
+        }
+
+        // 3. Zero-conflict whole-stripe output assembly and GDDR6 writeback.
+        const uint32_t wave_os0 = wave_q0 / out_rps;
+        const uint32_t wave_os1 = ((wave_q1 - 1u) / out_rps) + 1u;
+        const uint32_t head_slice_bytes = my_hc * dh * 2u;
+        const uint32_t row_stg_stride = at_align64(head_slice_bytes);
+        for (uint32_t os_b = wave_os0; os_b < wave_os1; os_b += active) {
+            const uint32_t os_n = (wave_os1 - os_b < active) ? (wave_os1 - os_b) : active;
+            const uint32_t b_r0 = os_b * out_rps;
+            const uint32_t b_r1 = ((os_b + os_n) * out_rps < seq_q) ? ((os_b + os_n) * out_rps) : seq_q;
+            if (has_work && my_hc > 0u && q_hi > b_r0 && q_lo < b_r1) {
+                const uint32_t base_acks = noc_write_acks();
+                uint32_t exp_acks = 0u;
+                const bool can_batch = (bq * row_stg_stride <= 49152u);
+                for (uint32_t r = 0u; r < bq; ++r) {
+                    const uint32_t qi = q_lo + r;
+                    if (qi < b_r0 || qi >= b_r1) continue;
+                    const uint32_t os_abs = qi / out_rps;
+                    const uint32_t lr = qi - os_abs * out_rps;
+                    const uint32_t owner = os_abs - os_b;
+                    const uint32_t dst_a = t3_out_addr + (lr * q_row_elems + my_h0 * dh) * 2u;
+                    const uint32_t stg_a =
+                        (tile == owner) ? dst_a : (local_stage_addr + (can_batch ? (r * row_stg_stride) : 0u));
+                    auto *out16 = (uint16_t *)stg_a;
+                    for (uint32_t hl = 0u; hl < my_hc; ++hl) {
+                        const auto *ml = (const float *)(ml_buf + hl * 4u * bq_step * 4u);
+                        const auto *oa = (const float *)(o_acc_buf + hl * bq_step * d_pad * 4u);
+                        const float inv_l = (ml[bq_step + r] > 0.0f) ? q4_recip(ml[bq_step + r]) : 0.0f;
+                        const float *oar = oa + r * d_pad;
+                        uint16_t *o_h = out16 + hl * dh;
+                        for (uint32_t d = 0u; d < dh; ++d) {
+                            o_h[d] = at_bh_pack_bf16(q4_mul(oar[d], inv_l));
+                        }
+                    }
+                    if (tile != owner) {
+                        FENCE_L1();
+                        const uint32_t owner_coord = PHYS_RD32(AT_COORDS_ADDR + 4u * owner);
+                        if (can_batch) {
+                            exp_acks += noc_write_async(owner_coord, dst_a, stg_a, head_slice_bytes);
+                        } else {
+                            noc_write_sync(owner_coord, dst_a, stg_a, head_slice_bytes);
+                        }
+                    }
+                }
+                if (can_batch && exp_acks > 0u) {
+                    AT_WAIT(noc_write_acks() - base_acks >= exp_acks, AT_FAM_MCAST, AT_SITE(0x06u), true);
+                }
+            }
+            if (tile < os_n) FENCE_L1();
+            at_sync_active();
+            if (tile < os_n) {
+                const uint32_t os_abs = os_b + tile;
+                const uint32_t h0 = os_abs * out_rps;
+                const uint32_t h1 = (h0 + out_rps < seq_q) ? (h0 + out_rps) : seq_q;
+                tier3_zero_tail(t3_out_addr, (h1 - h0) * out_row_bytes, out_stride);
+                tier3_write_stripe(c, lyr.out_dram_base, out_stride, os_abs, t3_out_addr);
+            }
+            at_sync_active();
+        }
+    }
+    return true;
+}
+
+// Model-agnostic Tier-3 FlashAttention (Self & Cross, MHA/GQA/MQA, arbitrary head_dim, causal/bidir).
+// Uses Tensix FPU BF16 strip matmul (Q@K^T and P@V) whenever dh <= 256 && seq_kv >= 16, with scalar fallback.
+[[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static bool run_flash_attn_tier3(
+    uint32_t tile, uint32_t active, const volatile AuturboConfig *c,
+    const AtLayerDesc &lyr, uint32_t local_stage_addr) {
+    if (run_flash_attn_tier3_mcast(tile, active, c, lyr, local_stage_addr)) {
+        return true;
+    }
+    const uint32_t seq_q = lyr.m_logical;
+    const uint32_t seq_kv = (lyr.src1_rows > 0u)
+                                ? lyr.src1_rows
+                                : ((lyr.k_logical > 0u) ? lyr.k_logical
+                                                        : ((lyr.im2col_h_in > 0u) ? lyr.im2col_h_in : lyr.m_logical));
+    const uint32_t hq = lyr.num_q_heads ? lyr.num_q_heads : 1u;
+    const uint32_t hkv = lyr.num_kv_heads ? lyr.num_kv_heads : hq;
+    const uint32_t dh = lyr.head_dim ? lyr.head_dim : (lyr.n_logical / hq);
+    const uint32_t q_row_elems = hq * dh;
+    const uint32_t kv_row_elems = hkv * dh;
+    const bool causal = (lyr.causal != 0u);
+    const float scale = lyr.attn_scale;
+
+    const bool q_dram = (lyr.in_in_dram != 0u);
+    const bool k_dram = (lyr.src1_in_dram != 0u);
+    const bool v_dram = (lyr.src2_in_dram != 0u);
+    const bool out_dram = (lyr.out_in_dram != 0u);
+
+    const uint32_t q_rps = (q_dram && lyr.in_rows_per_stripe > 0u) ? lyr.in_rows_per_stripe : 1u;
+    const uint32_t q_stride = q_dram ? lyr.in_row_stride() : 0u;
+    const uint32_t k_rps = (k_dram && lyr.src1_rows_per_stripe > 0u) ? lyr.src1_rows_per_stripe : 1u;
+    const uint32_t k_stride = k_dram ? lyr.src1_row_stride() : 0u;
+    const uint32_t v_rps = (v_dram && lyr.src2_rows_per_stripe > 0u) ? lyr.src2_rows_per_stripe : 1u;
+    const uint32_t v_stride = v_dram ? lyr.src2_row_stride() : 0u;
+    const uint32_t out_rps = (out_dram && lyr.out_rows_per_stripe > 0u) ? lyr.out_rows_per_stripe : 1u;
+    const uint32_t out_stride = out_dram ? lyr.out_row_stride() : 0u;
+    const uint32_t out_row_bytes = q_row_elems * 2u;
+    const uint32_t num_out_stripes = out_dram ? ((seq_q + out_rps - 1u) / out_rps) : seq_q;
+
+    const uint32_t s0 = (tile * num_out_stripes) / active;
+    const uint32_t s1 = ((tile + 1u) * num_out_stripes) / active;
+    if (s1 <= s0) {
+        if (out_dram && active > 1u) at_sync_active();
+        return out_dram;
+    }
+
+    const uint32_t dh_kt = ((dh + 63u) / 64u) * 4u;
+    const uint32_t d_strips = (dh + 15u) >> 4;
+    const uint32_t d_pad = d_strips << 4;
+    const bool fpu_ok = (dh > 0u) && (dh <= 256u) && (seq_kv >= 16u) &&
+                        (AT_MODEL_X_TILED_BYTES >= dh_kt * 8u * 32u) &&
+                        (AT_MODEL_STRIP_OUT_BYTES >= 4u * 8u * 64u);
+    const uint32_t so_need_fb = (lyr.attn_fpu != 0u && AT_MODEL_STRIP_OUT_BYTES >= 6u * 8u * 64u) ? 6u : 4u;
+    uint32_t bq_cap = 16u;
+    if (16u * d_pad * 4u > 12u * 1024u || dh_kt * 16u * 32u > AT_MODEL_X_TILED_BYTES ||
+        so_need_fb * 16u * 64u > AT_MODEL_STRIP_OUT_BYTES) {
+        bq_cap = 8u;
+    }
+
+    if constexpr (AT_MODEL_ACTIVE_TILES <= 8u || AT_MODEL_L1_OP_MASK != 0u) {
+    if (fpu_ok) {
+        uint32_t need_in = q_stride;
+        if (k_stride > need_in) need_in = k_stride;
+        if (v_stride > need_in) need_in = v_stride;
+        if (need_in < 2048u) need_in = 2048u;
+        uint32_t max_os_batch = 1u;
+        uint32_t t3_in_addr = AT_MODEL_TIER3_IN_ADDR;
+        uint32_t t3_out_addr = AT_MODEL_TIER3_OUT_ADDR;
+        if constexpr (AT_MODEL_TIER3_SPLIT_BUF != 0u) {
+            if (out_dram && out_stride > 0u) {
+                const uint32_t avail_out =
+                    (AT_MODEL_TIER3_BUF_BYTES > need_in) ? (AT_MODEL_TIER3_BUF_BYTES - need_in) : out_stride;
+                max_os_batch = avail_out / out_stride;
+                const uint32_t rps_cap = (out_rps <= bq_cap) ? (bq_cap / out_rps) : 1u;
+                if (max_os_batch > rps_cap) max_os_batch = rps_cap;
+                if (max_os_batch == 0u) max_os_batch = 1u;
+                t3_out_addr = AT_MODEL_TIER3_BUF_ADDR + AT_MODEL_TIER3_BUF_BYTES - max_os_batch * out_stride;
+            } else {
+                t3_out_addr = AT_MODEL_TIER3_BUF_ADDR + AT_MODEL_TIER3_BUF_BYTES;
+            }
+            t3_in_addr = AT_MODEL_TIER3_BUF_ADDR;
+        }
+
+        const uint32_t kv_w_addr = local_stage_addr;
+        const uint32_t p_xt_addr = local_stage_addr + 32768u;
+        const uint32_t o_acc_addr = local_stage_addr + 34816u;
+        auto *o_acc = (float *)o_acc_addr;
+        float m_acc[16];
+        float l_acc[16];
+        float s_row[64];
+
+        uint32_t os = s0;
+        while (os < s1) {
+            const uint32_t n_os =
+                out_dram ? (((s1 - os < max_os_batch) ? (s1 - os) : max_os_batch))
+                         : (((s1 - os < bq_cap) ? (s1 - os) : bq_cap));
+            const uint32_t batch_q0 = os * out_rps;
+            const uint32_t batch_q1 =
+                ((os + n_os) * out_rps < seq_q) ? ((os + n_os) * out_rps) : seq_q;
+
+            if (out_dram) {
+                for (uint32_t oi = 0u; oi < n_os; ++oi) {
+                    const uint32_t o_s = os + oi;
+                    const uint32_t h0 = o_s * out_rps;
+                    const uint32_t h1 = (h0 + out_rps < seq_q) ? (h0 + out_rps) : seq_q;
+                    tier3_zero_tail(t3_out_addr + oi * out_stride, (h1 - h0) * out_row_bytes, out_stride);
+                }
+            }
+
+            for (uint32_t q_lo = batch_q0; q_lo < batch_q1; q_lo += bq_cap) {
+                const uint32_t q_hi = (q_lo + bq_cap < batch_q1) ? (q_lo + bq_cap) : batch_q1;
+                const uint32_t bq = q_hi - q_lo;
+                const uint32_t nt = (bq + 7u) & ~7u;
+                const uint32_t kv_max = causal ? ((q_hi < seq_kv) ? q_hi : seq_kv) : seq_kv;
+                uint32_t max_pv_strips = AT_MODEL_STRIP_OUT_BYTES / (nt * 64u);
+                if (max_pv_strips == 0u) max_pv_strips = 1u;
+
+                for (uint32_t qh = 0u; qh < hq; ++qh) {
+                    const uint32_t kvh = (qh * hkv) / hq;
+                    // 1. Pack Q[q_lo..q_hi, qh*dh..+dh) -> AT_MODEL_X_TILED_ADDR [dh_kt][nt][16] BF16.
+                    {
+                        auto *qxt32 = (uint32_t *)AT_MODEL_X_TILED_ADDR;
+                        const uint32_t qz = dh_kt * nt * 8u;
+                        for (uint32_t w = 0u; w < qz; ++w) qxt32[w] = 0u;
+                        auto *qxt16 = (uint16_t *)AT_MODEL_X_TILED_ADDR;
+                        uint32_t cached_qs = 0xFFFFFFFFu;
+                        for (uint32_t r = 0u; r < bq; ++r) {
+                            const uint32_t qi = q_lo + r;
+                            if (q_dram) {
+                                const uint32_t sq = qi / q_rps;
+                                const uint32_t lrq = qi - sq * q_rps;
+                                if (sq != cached_qs) {
+                                    tier3_read_stripe(c, lyr.in_dram_base, q_stride, sq, t3_in_addr);
+                                    cached_qs = sq;
+                                }
+                                const auto *qr16 =
+                                    (const uint16_t *)(t3_in_addr + (lrq * q_row_elems + qh * dh) * 2u);
+                                for (uint32_t d = 0u; d < dh; ++d) {
+                                    qxt16[((d >> 4) * nt + r) * 16u + (d & 15u)] = qr16[d];
+                                }
+                            } else {
+                                const float *qr32 = (const float *)lyr.input_l1_addr + qi * q_row_elems + qh * dh;
+                                for (uint32_t d = 0u; d < dh; ++d) {
+                                    qxt16[((d >> 4) * nt + r) * 16u + (d & 15u)] = at_pack_bf16(qr32[d]);
+                                }
+                            }
+                        }
+                        FENCE_L1();
+                    }
+
+                    for (uint32_t r = 0u; r < bq; ++r) {
+                        m_acc[r] = -1.0e30f;
+                        l_acc[r] = 0.0f;
+                        for (uint32_t d = 0u; d < d_pad; ++d) o_acc[r * d_pad + d] = 0.0f;
+                    }
+
+                    for (uint32_t kb = 0u; kb < kv_max; kb += 64u) {
+                        const uint32_t k_valid = (kv_max - kb < 64u) ? (kv_max - kb) : 64u;
+                        const uint32_t k_strips = (k_valid + 15u) >> 4;
+
+                        // 2. Pack K[kb..kb+k_valid, kvh*dh..+dh) transposed into kv_w_addr.
+                        {
+                            auto *kw32 = (uint32_t *)kv_w_addr;
+                            const uint32_t kz = k_strips * dh_kt * 128u;
+                            for (uint32_t w = 0u; w < kz; ++w) kw32[w] = 0u;
+                            auto *kw16 = (uint16_t *)kv_w_addr;
+                            uint32_t cached_ks = 0xFFFFFFFFu;
+                            for (uint32_t n = 0u; n < k_valid; ++n) {
+                                const uint32_t ki = kb + n;
+                                const uint32_t ks = n >> 4;
+                                const uint32_t n_loc = n & 15u;
+                                if (k_dram) {
+                                    const uint32_t sk = ki / k_rps;
+                                    const uint32_t lrk = ki - sk * k_rps;
+                                    if (sk != cached_ks) {
+                                        tier3_read_stripe(c, lyr.src1_dram_base, k_stride, sk, t3_in_addr);
+                                        cached_ks = sk;
+                                    }
+                                    const auto *kr16 =
+                                        (const uint16_t *)(t3_in_addr + (lrk * kv_row_elems + kvh * dh) * 2u);
+                                    for (uint32_t d = 0u; d < dh; ++d) {
+                                        kw16[((ks * dh_kt + (d >> 4)) << 8) + ((d & 15u) << 4) + n_loc] = kr16[d];
+                                    }
+                                } else {
+                                    const float *kr32 =
+                                        (const float *)lyr.src1_l1_addr + ki * kv_row_elems + kvh * dh;
+                                    for (uint32_t d = 0u; d < dh; ++d) {
+                                        kw16[((ks * dh_kt + (d >> 4)) << 8) + ((d & 15u) << 4) + n_loc] =
+                                            at_pack_bf16(kr32[d]);
+                                    }
+                                }
+                            }
+                            FENCE_L1();
+                        }
+
+                        // 3. FPU Q_blk @ K_blk^T (+ HW 32-lane SFPU softmax when full_unmasked).
+                        const bool fb_hw_sfpu =
+                            (lyr.attn_fpu != 0u) && (AT_MODEL_STRIP_OUT_BYTES >= 6u * nt * 64u) &&
+                            (k_valid == 64u || (!causal && (k_valid & 15u) == 0u)) &&
+                            (!causal || (kb + 64u <= q_lo));
+                        const uint32_t ml_aux_fb = AT_MODEL_STRIP_OUT_ADDR + 4u * nt * 64u;
+                        AuturboStripDesc sd_qk{};
+                        sd_qk.x_addr = AT_MODEL_X_TILED_ADDR;
+                        sd_qk.w_base = kv_w_addr;
+                        sd_qk.out_addr = AT_MODEL_STRIP_OUT_ADDR;
+                        sd_qk.w_strip_bytes = dh_kt * 512u;
+                        sd_qk.n_strips = k_strips;
+                        sd_qk.k_tiles = dh_kt;
+                        sd_qk.nt = nt;
+                        sd_qk.phases = 2u;
+                        sd_qk.w_format = AT_FMT_BF16;
+                        sd_qk.sfpu_act = AT_ACT_NONE;
+                        sd_qk.sfpu_scale_bits = fb_hw_sfpu ? q4_bits(scale) : 0u;
+                        sd_qk.aux_out_addr = fb_hw_sfpu ? ml_aux_fb : 0u;
+                        sd_qk.mode = fb_hw_sfpu ? AT_STRIP_MODE_ATTN_QK : AT_STRIP_MODE_STD;
+                        sd_qk.out_format = AT_FMT_FP32;
+                        run_strip_local(sd_qk);
+
+                        // 4. Online block softmax -> BF16 P_blk in p_xt_addr [4][nt][16].
+                        const auto *s_f32 = (const float *)AT_MODEL_STRIP_OUT_ADDR;
+                        auto *p_xt16 = (uint16_t *)p_xt_addr;
+                        {
+                            auto *p_xt32 = (uint32_t *)p_xt_addr;
+                            const uint32_t pz = 4u * nt * 8u;
+                            for (uint32_t w = 0u; w < pz; ++w) p_xt32[w] = 0u;
+                        }
+                        float m_blk[16];
+                        float l_blk[16];
+                        uint32_t r_valid_k[16];
+                        if (fb_hw_sfpu) {
+                            const auto *ml_hw = (const float *)ml_aux_fb;
+                            for (uint32_t s = 0u; s < k_strips; ++s) {
+                                for (uint32_t r = 0u; r < bq; ++r) {
+                                    const float *sr = s_f32 + (s * nt + r) * 16u;
+                                    uint16_t *dr = p_xt16 + (s * nt + r) * 16u;
+                                    for (uint32_t i = 0u; i < 16u; ++i) dr[i] = at_pack_bf16(sr[i]);
+                                }
+                            }
+                            for (uint32_t r = 0u; r < bq; ++r) {
+                                r_valid_k[r] = k_valid;
+                                m_blk[r] = ml_hw[r * 16u];
+                                l_blk[r] = ml_hw[(nt + r) * 16u];
+                            }
+                        } else {
+                            for (uint32_t r = 0u; r < bq; ++r) {
+                                const uint32_t qi = q_lo + r;
+                                const uint32_t lim = causal ? ((qi + 1u < seq_kv) ? (qi + 1u) : seq_kv) : seq_kv;
+                                const uint32_t vk = (lim > kb) ? ((lim - kb < 64u) ? (lim - kb) : 64u) : 0u;
+                                r_valid_k[r] = vk;
+                                if (vk == 0u) {
+                                    m_blk[r] = -1.0e30f;
+                                    l_blk[r] = 0.0f;
+                                    continue;
+                                }
+                                float mb = -1.0e30f;
+                                for (uint32_t ci = 0u; ci < vk; ++ci) {
+                                    const float sc = q4_mul(s_f32[((ci >> 4) * nt + r) * 16u + (ci & 15u)], scale);
+                                    s_row[ci] = sc;
+                                    if (sc > mb) mb = sc;
+                                }
+                                m_blk[r] = mb;
+                                float lb = 0.0f;
+                                for (uint32_t ci = 0u; ci < vk; ++ci) {
+                                    const float pv = q4_exp(q4_sub(s_row[ci], mb));
+                                    lb = q4_add(lb, pv);
+                                    p_xt16[((ci >> 4) * nt + r) * 16u + (ci & 15u)] = at_pack_bf16(pv);
+                                }
+                                l_blk[r] = lb;
+                            }
+                        }
+                        FENCE_L1();
+
+                        // 5. Pack V[kb..kb+k_valid, kvh*dh..+dh) non-transposed into kv_w_addr [d_strips][4][256].
+                        {
+                            auto *vw32 = (uint32_t *)kv_w_addr;
+                            const uint32_t vz = d_strips * 4u * 128u;
+                            for (uint32_t w = 0u; w < vz; ++w) vw32[w] = 0u;
+                            auto *vw16 = (uint16_t *)kv_w_addr;
+                            uint32_t cached_vs = 0xFFFFFFFFu;
+                            for (uint32_t k = 0u; k < k_valid; ++k) {
+                                const uint32_t ki = kb + k;
+                                const uint32_t kt_v = k >> 4;
+                                const uint32_t k_loc = k & 15u;
+                                if (v_dram) {
+                                    const uint32_t sv = ki / v_rps;
+                                    const uint32_t lrv = ki - sv * v_rps;
+                                    if (sv != cached_vs) {
+                                        tier3_read_stripe(c, lyr.src2_dram_base, v_stride, sv, t3_in_addr);
+                                        cached_vs = sv;
+                                    }
+                                    const auto *vr16 =
+                                        (const uint16_t *)(t3_in_addr + (lrv * kv_row_elems + kvh * dh) * 2u);
+                                    for (uint32_t d = 0u; d < dh; ++d) {
+                                        vw16[(((d >> 4) * 4u + kt_v) << 8) + (k_loc << 4) + (d & 15u)] = vr16[d];
+                                    }
+                                } else {
+                                    const float *vr32 =
+                                        (const float *)lyr.src2_l1_addr + ki * kv_row_elems + kvh * dh;
+                                    for (uint32_t d = 0u; d < dh; ++d) {
+                                        vw16[(((d >> 4) * 4u + kt_v) << 8) + (k_loc << 4) + (d & 15u)] =
+                                            at_pack_bf16(vr32[d]);
+                                    }
+                                }
+                            }
+                            FENCE_L1();
+                        }
+
+                        // 6. FPU P_blk @ V_blk + Online FlashAttention merge (chunked by max_pv_strips).
+                        float alpha_r[16];
+                        float beta_r[16];
+                        for (uint32_t r = 0u; r < bq; ++r) {
+                            if (r_valid_k[r] == 0u) {
+                                alpha_r[r] = 1.0f;
+                                beta_r[r] = 0.0f;
+                            } else if (kb == 0u) {
+                                m_acc[r] = m_blk[r];
+                                l_acc[r] = l_blk[r];
+                                alpha_r[r] = 0.0f;
+                                beta_r[r] = 1.0f;
+                            } else {
+                                const float m_old = m_acc[r];
+                                const float m_new = (m_blk[r] > m_old) ? m_blk[r] : m_old;
+                                const float alpha = q4_exp(q4_sub(m_old, m_new));
+                                const float beta = q4_exp(q4_sub(m_blk[r], m_new));
+                                l_acc[r] = q4_fma(l_acc[r], alpha, q4_mul(l_blk[r], beta));
+                                m_acc[r] = m_new;
+                                alpha_r[r] = alpha;
+                                beta_r[r] = beta;
+                            }
+                        }
+
+                        for (uint32_t ds0 = 0u; ds0 < d_strips; ds0 += max_pv_strips) {
+                            const uint32_t ds_cnt =
+                                (d_strips - ds0 < max_pv_strips) ? (d_strips - ds0) : max_pv_strips;
+                            AuturboStripDesc sd_pv{};
+                            sd_pv.x_addr = p_xt_addr;
+                            sd_pv.w_base = kv_w_addr + ds0 * 4u * 512u;
+                            sd_pv.out_addr = AT_MODEL_STRIP_OUT_ADDR;
+                            sd_pv.w_strip_bytes = 4u * 512u;
+                            sd_pv.n_strips = ds_cnt;
+                            sd_pv.k_tiles = 4u;
+                            sd_pv.nt = nt;
+                            sd_pv.phases = 2u;
+                            sd_pv.w_format = AT_FMT_BF16;
+                            sd_pv.sfpu_act = AT_ACT_NONE;
+                            sd_pv.mode = AT_STRIP_MODE_STD;
+                            sd_pv.out_format = AT_FMT_FP32;
+                            run_strip_local(sd_pv);
+
+                            const auto *o_blk = (const float *)AT_MODEL_STRIP_OUT_ADDR;
+                            for (uint32_t r = 0u; r < bq; ++r) {
+                                if (r_valid_k[r] == 0u) continue;
+                                const float alpha = alpha_r[r];
+                                const float beta = beta_r[r];
+                                for (uint32_t ds = 0u; ds < ds_cnt; ++ds) {
+                                    const float *sr = o_blk + (ds * nt + r) * 16u;
+                                    float *dr = o_acc + r * d_pad + (ds0 + ds) * 16u;
+                                    if (kb == 0u) {
+                                        for (uint32_t i = 0u; i < 16u; ++i) dr[i] = sr[i];
+                                    } else {
+                                        for (uint32_t i = 0u; i < 16u; ++i) {
+                                            dr[i] = q4_fma(dr[i], alpha, q4_mul(sr[i], beta));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 7. Normalize O[q_lo..q_hi, qh*dh..+dh) and write to output stripe / L1.
+                    for (uint32_t r = 0u; r < bq; ++r) {
+                        const uint32_t qi = q_lo + r;
+                        const float inv_l = (l_acc[r] > 0.0f) ? q4_recip(l_acc[r]) : 0.0f;
+                        const float *sr = o_acc + r * d_pad;
+                        if (out_dram) {
+                            const uint32_t o_s = qi / out_rps;
+                            const uint32_t oi = o_s - os;
+                            const uint32_t lro = qi - o_s * out_rps;
+                            auto *o16 = (uint16_t *)(t3_out_addr + oi * out_stride +
+                                                     (lro * q_row_elems + qh * dh) * 2u);
+                            for (uint32_t d = 0u; d < dh; ++d) {
+                                o16[d] = at_bh_pack_bf16(q4_mul(sr[d], inv_l));
+                            }
+                        } else {
+                            const uint32_t dst_a = lyr.output_l1_addr + (qi * q_row_elems + qh * dh) * 4u;
+                            const uint32_t stg_a = (tile == 0u) ? dst_a : (local_stage_addr + (dst_a & 15u));
+                            auto *dst32 = (float *)stg_a;
+                            for (uint32_t d = 0u; d < dh; ++d) dst32[d] = q4_mul(sr[d], inv_l);
+                            if (tile != 0u) {
+                                FENCE_L1();
+                                noc_write_sync(c->root_coord, dst_a, stg_a, dh * 4u);
+                            }
+                        }
+                    }
+                    if (!out_dram && tile == 0u) FENCE_L1();
+                }
+            }
+
+            if (out_dram) {
+                for (uint32_t oi = 0u; oi < n_os; ++oi) {
+                    tier3_write_stripe(c, lyr.out_dram_base, out_stride, os + oi, t3_out_addr + oi * out_stride);
+                }
+            }
+            os += n_os;
+        }
+        if (out_dram && active > 1u) at_sync_active();
+        return out_dram;
+    }
+    } // end if constexpr non-mcast FPU fallback
+
+    // Scalar online-streaming fallback (seq_kv < 16 or dh > 256).
+    uint32_t t3_in_addr = 0u, t3_in_bytes = 0u, t3_out_addr = 0u, t3_aux_addr = 0u, t3_aux_bytes = 0u;
+    tier3_partition_buf(out_dram ? out_stride : 0u, v_dram ? v_stride : 0u,
+                        t3_in_addr, t3_in_bytes, t3_out_addr, t3_aux_addr, t3_aux_bytes);
+    (void)t3_in_bytes;
+    const bool v_has_aux = v_dram && (t3_aux_bytes >= v_stride);
+    const uint32_t v_buf = v_has_aux ? t3_aux_addr : t3_in_addr;
+    auto *q_loc = (float *)local_stage_addr;
+    auto *o_acc = (float *)(local_stage_addr + 24576u);
+
+    for (uint32_t os = s0; os < s1; ++os) {
+        const uint32_t q_start = os * out_rps;
+        const uint32_t q_end = (q_start + out_rps < seq_q) ? (q_start + out_rps) : seq_q;
+        if (out_dram) {
+            tier3_zero_tail(t3_out_addr, (q_end - q_start) * out_row_bytes, out_stride);
+        }
+        uint32_t cached_ks = 0xFFFFFFFFu;
+        uint32_t cached_vs = 0xFFFFFFFFu;
+        for (uint32_t qi = q_start; qi < q_end; ++qi) {
+            const uint32_t k_end = causal ? ((qi + 1u < seq_kv) ? (qi + 1u) : seq_kv) : seq_kv;
+            for (uint32_t qh = 0u; qh < hq; ++qh) {
+                const uint32_t kvh = (qh * hkv) / hq;
+                if (q_dram) {
+                    const uint32_t sq = qi / q_rps;
+                    const uint32_t lrq = qi - sq * q_rps;
+                    tier3_read_stripe(c, lyr.in_dram_base, q_stride, sq, t3_in_addr);
+                    cached_ks = 0xFFFFFFFFu;
+                    if (!v_has_aux) cached_vs = 0xFFFFFFFFu;
+                    const auto *qr16 = (const uint16_t *)(t3_in_addr + (lrq * q_row_elems + qh * dh) * 2u);
+                    for (uint32_t d = 0u; d < dh; ++d) q_loc[d] = at_bf16_to_f32(qr16[d]);
+                } else {
+                    const float *qr32 = (const float *)lyr.input_l1_addr + qi * q_row_elems + qh * dh;
+                    for (uint32_t d = 0u; d < dh; ++d) q_loc[d] = qr32[d];
+                }
+                float m = -1.0e30f;
+                float l = 0.0f;
+                for (uint32_t d = 0u; d < dh; ++d) o_acc[d] = 0.0f;
+                for (uint32_t ki = 0u; ki < k_end; ++ki) {
+                    float dot = 0.0f;
+                    if (k_dram) {
+                        const uint32_t sk = ki / k_rps;
+                        const uint32_t lrk = ki - sk * k_rps;
+                        if (sk != cached_ks) {
+                            tier3_read_stripe(c, lyr.src1_dram_base, k_stride, sk, t3_in_addr);
+                            cached_ks = sk;
+                            if (!v_has_aux) cached_vs = 0xFFFFFFFFu;
+                        }
+                        const auto *kr16 = (const uint16_t *)(t3_in_addr + (lrk * kv_row_elems + kvh * dh) * 2u);
+                        for (uint32_t d = 0u; d < dh; ++d) dot = q4_fma(q_loc[d], at_bf16_to_f32(kr16[d]), dot);
+                    } else {
+                        const float *kr32 = (const float *)lyr.src1_l1_addr + ki * kv_row_elems + kvh * dh;
+                        for (uint32_t d = 0u; d < dh; ++d) dot = q4_fma(q_loc[d], kr32[d], dot);
+                    }
+                    const float score = q4_mul(dot, scale);
+                    const float m_new = (score > m) ? score : m;
+                    const float alpha = (ki == 0u) ? 0.0f : q4_exp(q4_sub(m, m_new));
+                    const float pv = q4_exp(q4_sub(score, m_new));
+                    l = q4_fma(l, alpha, pv);
+                    if (v_dram) {
+                        const uint32_t sv = ki / v_rps;
+                        const uint32_t lrv = ki - sv * v_rps;
+                        if (sv != cached_vs) {
+                            tier3_read_stripe(c, lyr.src2_dram_base, v_stride, sv, v_buf);
+                            cached_vs = sv;
+                            if (!v_has_aux) cached_ks = 0xFFFFFFFFu;
+                        }
+                        const auto *vr16 = (const uint16_t *)(v_buf + (lrv * kv_row_elems + kvh * dh) * 2u);
+                        for (uint32_t d = 0u; d < dh; ++d) {
+                            o_acc[d] = q4_fma(o_acc[d], alpha, q4_mul(pv, at_bf16_to_f32(vr16[d])));
+                        }
+                    } else {
+                        const float *vr32 = (const float *)lyr.src2_l1_addr + ki * kv_row_elems + kvh * dh;
+                        for (uint32_t d = 0u; d < dh; ++d) {
+                            o_acc[d] = q4_fma(o_acc[d], alpha, q4_mul(pv, vr32[d]));
+                        }
+                    }
+                    m = m_new;
+                }
+                const float inv_l = (l > 0.0f) ? q4_recip(l) : 0.0f;
+                if (out_dram) {
+                    auto *o16 = (uint16_t *)(t3_out_addr + ((qi - q_start) * q_row_elems + qh * dh) * 2u);
+                    for (uint32_t d = 0u; d < dh; ++d) o16[d] = at_bh_pack_bf16(q4_mul(o_acc[d], inv_l));
+                } else {
+                    const uint32_t dst_a = lyr.output_l1_addr + (qi * q_row_elems + qh * dh) * 4u;
+                    const uint32_t stg_a = (tile == 0u) ? dst_a : (local_stage_addr + (dst_a & 15u));
+                    auto *dst32 = (float *)stg_a;
+                    for (uint32_t d = 0u; d < dh; ++d) dst32[d] = q4_mul(o_acc[d], inv_l);
+                    if (tile != 0u) {
+                        FENCE_L1();
+                        noc_write_sync(c->root_coord, dst_a, stg_a, dh * 4u);
+                    }
+                }
+            }
+            if (!out_dram && tile == 0u) FENCE_L1();
+        }
+        if (out_dram) {
+            tier3_write_stripe(c, lyr.out_dram_base, out_stride, os, t3_out_addr);
+        }
+    }
+    if (out_dram && active > 1u) at_sync_active();
+    return out_dram;
+}
+
+// Model-agnostic Tier-3 LayerNorm / RMSNorm / QKNorm with optional FP32 gamma/beta from aux_dram.
+[[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static bool run_norm_tier3(
+    uint32_t tile, uint32_t active, const volatile AuturboConfig *c,
+    const AtLayerDesc &lyr, uint32_t local_stage_addr) {
+    const uint32_t c_dim = lyr.k_logical;
+    const uint32_t w_out = lyr.im2col_w_out ? lyr.im2col_w_out : 1u;
+    const uint32_t h_out = lyr.im2col_h_out ? lyr.im2col_h_out : (lyr.m_logical / w_out);
+    const uint32_t row_elems = w_out * c_dim;
+    const bool is_qknorm = (lyr.head_dim > 0u) && (lyr.head_dim < c_dim);
+    const uint32_t norm_dim = is_qknorm ? lyr.head_dim : c_dim;
+    const uint32_t n_heads = is_qknorm ? (c_dim / norm_dim) : 1u;
+
+    const bool in_dram = (lyr.in_in_dram != 0u);
+    const bool out_dram = (lyr.out_in_dram != 0u);
+    const uint32_t in_rps = (in_dram && lyr.in_rows_per_stripe > 0u) ? lyr.in_rows_per_stripe : 1u;
+    const uint32_t in_stride = in_dram ? lyr.in_row_stride() : 0u;
+    const uint32_t out_rps = (out_dram && lyr.out_rows_per_stripe > 0u) ? lyr.out_rows_per_stripe : 1u;
+    const uint32_t out_stride = out_dram ? lyr.out_row_stride() : 0u;
+    const uint32_t out_row_bytes = row_elems * 2u;
+    const uint32_t num_out_stripes = out_dram ? ((h_out + out_rps - 1u) / out_rps) : h_out;
+
+    const uint32_t s0 = (tile * num_out_stripes) / active;
+    const uint32_t s1 = ((tile + 1u) * num_out_stripes) / active;
+    if (s1 <= s0) {
+        if (out_dram && active > 1u) at_sync_active();
+        return out_dram;
+    }
+
+    const uint32_t aux_read_b = (lyr.aux_in_dram != 0u && lyr.aux_dram_bytes > 0u)
+                                    ? at_align64((lyr.aux_dram_bytes >= 2048u) ? lyr.aux_dram_bytes : 2048u)
+                                    : 0u;
+    const uint32_t in_need = in_dram ? in_stride : 0u;
+    const uint32_t out_need = out_dram ? out_stride : 0u;
+    const uint32_t aux_req =
+        (aux_read_b > 0u && AT_MODEL_TIER3_BUF_BYTES >= in_need + out_need + aux_read_b) ? aux_read_b : 0u;
+    uint32_t t3_in_addr = 0u, t3_in_bytes = 0u, t3_out_addr = 0u, t3_aux_addr = 0u, t3_aux_bytes = 0u;
+    tier3_partition_buf(out_need, aux_req,
+                        t3_in_addr, t3_in_bytes, t3_out_addr, t3_aux_addr, t3_aux_bytes);
+    (void)t3_in_bytes;
+
+    const float *gamma = nullptr;
+    const float *beta = nullptr;
+    if (aux_read_b > 0u) {
+        const uint32_t abuf = (t3_aux_bytes >= aux_read_b) ? t3_aux_addr : local_stage_addr;
+        tier3_read_aux(c, tile, lyr.aux_dram_base, 0u, aux_read_b, abuf);
+        if (lyr.aux_dram_bytes >= norm_dim * 4u) gamma = (const float *)abuf;
+        if (lyr.aux_dram_bytes >= 2u * norm_dim * 4u) beta = (const float *)abuf + norm_dim;
+    } else if (lyr.aux_l1_addr != 0u) {
+        gamma = (const float *)lyr.aux_l1_addr;
+    }
+
+    uint32_t cached_in_s = 0xFFFFFFFFu;
+    const uint32_t tmp_bf16_off = (aux_read_b > 0u && t3_aux_bytes < aux_read_b) ? aux_read_b : 0u;
+    for (uint32_t os = s0; os < s1; ++os) {
+        const uint32_t ho_start = os * out_rps;
+        const uint32_t ho_end = (ho_start + out_rps < h_out) ? (ho_start + out_rps) : h_out;
+        if (out_dram) {
+            tier3_zero_tail(t3_out_addr, (ho_end - ho_start) * out_row_bytes, out_stride);
+        }
+        for (uint32_t ho = ho_start; ho < ho_end; ++ho) {
+            const uint16_t *in16_row = nullptr;
+            const float *in32_row = nullptr;
+            if (in_dram) {
+                const uint32_t in_w_eff = lyr.im2col_w_in ? lyr.im2col_w_in : 1u;
+                const uint32_t in_tok_ps = (w_out == 1u) ? (in_rps * in_w_eff) : in_rps;
+                const uint32_t si = ho / in_tok_ps;
+                const uint32_t lri = ho - si * in_tok_ps;
+                if (si != cached_in_s) {
+                    tier3_read_stripe(c, lyr.in_dram_base, in_stride, si, t3_in_addr);
+                    cached_in_s = si;
+                }
+                in16_row = (const uint16_t *)(t3_in_addr + lri * row_elems * 2u);
+            } else {
+                in32_row = (const float *)lyr.input_l1_addr + ho * row_elems;
+            }
+            for (uint32_t wo = 0u; wo < w_out; ++wo) {
+                for (uint32_t h = 0u; h < n_heads; ++h) {
+                    const uint32_t v_off = wo * c_dim + h * norm_dim;
+                    if (in_dram && out_dram) {
+                        auto *o16 = (uint16_t *)(t3_out_addr + ((ho - ho_start) * row_elems + v_off) * 2u);
+                        at_norm_bf16_row(in16_row + v_off, o16, norm_dim, lyr.pre_norm, lyr.norm_eps, gamma, beta);
+                    } else {
+                        auto *tmp_in = (uint16_t *)(local_stage_addr + tmp_bf16_off);
+                        auto *tmp_out = tmp_in + at_align64(norm_dim * 2u) / 2u;
+                        const uint16_t *src_b = in_dram ? (in16_row + v_off) : tmp_in;
+                        if (!in_dram) {
+                            for (uint32_t i = 0u; i < norm_dim; ++i) tmp_in[i] = at_bh_pack_bf16(in32_row[v_off + i]);
+                        }
+                        if (out_dram) {
+                            auto *o16 = (uint16_t *)(t3_out_addr + ((ho - ho_start) * row_elems + v_off) * 2u);
+                            at_norm_bf16_row(src_b, o16, norm_dim, lyr.pre_norm, lyr.norm_eps, gamma, beta);
+                        } else {
+                            at_norm_bf16_row(src_b, tmp_out, norm_dim, lyr.pre_norm, lyr.norm_eps, gamma, beta);
+                            const uint32_t dst_a = lyr.output_l1_addr + (ho * row_elems + v_off) * 4u;
+                            const uint32_t stg_a = (tile == 0u) ? dst_a : (local_stage_addr + tmp_bf16_off + at_align64(norm_dim * 4u) + (dst_a & 15u));
+                            auto *dst32 = (float *)stg_a;
+                            for (uint32_t i = 0u; i < norm_dim; ++i) dst32[i] = at_bf16_to_f32(tmp_out[i]);
+                            if (tile != 0u) {
+                                FENCE_L1();
+                                noc_write_sync(c->root_coord, dst_a, stg_a, norm_dim * 4u);
+                            }
+                        }
+                    }
+                }
+            }
+            if (!out_dram && tile == 0u) FENCE_L1();
+        }
+        if (out_dram) {
+            tier3_write_stripe(c, lyr.out_dram_base, out_stride, os, t3_out_addr);
+        }
+    }
+    if (out_dram && active > 1u) at_sync_active();
+    return out_dram;
+}
+
+// Model-agnostic Tier-3 AdaRMSNorm: y = (1 + scale) * (gamma * RMSNorm(x)) + shift.
+[[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static bool run_adarms_norm_tier3(
+    uint32_t tile, uint32_t active, const volatile AuturboConfig *c,
+    const AtLayerDesc &lyr, uint32_t local_stage_addr) {
+    const uint32_t c_dim = lyr.k_logical;
+    const uint32_t m_rows = lyr.m_logical;
+    const bool per_row = (lyr.gated_mode != 0u);
+    const bool in_dram = (lyr.in_in_dram != 0u);
+    const bool sc_dram = (lyr.src1_in_dram != 0u);
+    const bool sh_dram = (lyr.src2_in_dram != 0u);
+    const bool out_dram = (lyr.out_in_dram != 0u);
+
+    const uint32_t in_rps = (in_dram && lyr.in_rows_per_stripe > 0u) ? lyr.in_rows_per_stripe : 1u;
+    const uint32_t in_stride = in_dram ? lyr.in_row_stride() : 0u;
+    const uint32_t sc_rps = (sc_dram && lyr.src1_rows_per_stripe > 0u) ? lyr.src1_rows_per_stripe : 1u;
+    const uint32_t sc_stride = sc_dram ? lyr.src1_row_stride() : 0u;
+    const uint32_t sh_rps = (sh_dram && lyr.src2_rows_per_stripe > 0u) ? lyr.src2_rows_per_stripe : 1u;
+    const uint32_t sh_stride = sh_dram ? lyr.src2_row_stride() : 0u;
+    const uint32_t out_rps = (out_dram && lyr.out_rows_per_stripe > 0u) ? lyr.out_rows_per_stripe : 1u;
+    const uint32_t out_stride = out_dram ? lyr.out_row_stride() : 0u;
+    const uint32_t out_row_bytes = c_dim * 2u;
+    const uint32_t num_out_stripes = out_dram ? ((m_rows + out_rps - 1u) / out_rps) : m_rows;
+
+    const uint32_t s0 = (tile * num_out_stripes) / active;
+    const uint32_t s1 = ((tile + 1u) * num_out_stripes) / active;
+    if (s1 <= s0) {
+        if (out_dram && active > 1u) at_sync_active();
+        return out_dram;
+    }
+
+    const uint32_t aux_read_b = (lyr.aux_in_dram != 0u && lyr.aux_dram_bytes > 0u)
+                                    ? at_align64((lyr.aux_dram_bytes >= 2048u) ? lyr.aux_dram_bytes : 2048u)
+                                    : 0u;
+    const uint32_t aux_tot = aux_read_b + (sc_dram ? sc_stride : 0u) + (sh_dram ? sh_stride : 0u);
+    uint32_t t3_in_addr = 0u, t3_in_bytes = 0u, t3_out_addr = 0u, t3_aux_addr = 0u, t3_aux_bytes = 0u;
+    tier3_partition_buf(out_dram ? out_stride : 0u, aux_tot,
+                        t3_in_addr, t3_in_bytes, t3_out_addr, t3_aux_addr, t3_aux_bytes);
+    (void)t3_in_bytes;
+    const uint32_t gm_buf = t3_aux_addr;
+    const uint32_t sc_buf = gm_buf + aux_read_b;
+    const uint32_t sh_buf = sc_buf + (sc_dram ? sc_stride : 0u);
+    const bool split_ok = (t3_aux_bytes >= aux_tot);
+
+    const float *gm = nullptr;
+    if (aux_read_b > 0u) {
+        const uint32_t g_dst = split_ok ? gm_buf : local_stage_addr;
+        tier3_read_aux(c, tile, lyr.aux_dram_base, 0u, aux_read_b, g_dst);
+        if (lyr.aux_dram_bytes >= c_dim * 4u) gm = (const float *)g_dst;
+    } else if (lyr.aux_l1_addr != 0u) {
+        gm = (const float *)lyr.aux_l1_addr;
+    }
+
+    uint32_t cached_in_s = 0xFFFFFFFFu;
+    uint32_t cached_sc_s = 0xFFFFFFFFu;
+    uint32_t cached_sh_s = 0xFFFFFFFFu;
+    const uint32_t sc_l1 = split_ok ? sc_buf : AT_MODEL_X_TILED_ADDR;
+    const uint32_t sh_l1 = split_ok ? sh_buf : (AT_MODEL_X_TILED_ADDR + (sc_dram ? sc_stride : 0u));
+
+    if (!per_row) {
+        if (sc_dram) {
+            tier3_read_stripe(c, lyr.src1_dram_base, sc_stride, 0u, sc_l1);
+            cached_sc_s = 0u;
+        }
+        if (sh_dram) {
+            tier3_read_stripe(c, lyr.src2_dram_base, sh_stride, 0u, sh_l1);
+            cached_sh_s = 0u;
+        }
+    }
+
+    const float inv_c = (c_dim > 0u) ? q4_recip(float(c_dim)) : 0.0f;
+    for (uint32_t os = s0; os < s1; ++os) {
+        const uint32_t r_start = os * out_rps;
+        const uint32_t r_end = (r_start + out_rps < m_rows) ? (r_start + out_rps) : m_rows;
+        if (out_dram) {
+            tier3_zero_tail(t3_out_addr, (r_end - r_start) * out_row_bytes, out_stride);
+        }
+        for (uint32_t r = r_start; r < r_end; ++r) {
+            const uint16_t *x16 = nullptr;
+            const float *x32 = nullptr;
+            if (in_dram) {
+                const uint32_t si = r / in_rps;
+                const uint32_t lri = r - si * in_rps;
+                if (si != cached_in_s) {
+                    tier3_read_stripe(c, lyr.in_dram_base, in_stride, si, t3_in_addr);
+                    cached_in_s = si;
+                }
+                x16 = (const uint16_t *)(t3_in_addr + lri * c_dim * 2u);
+            } else {
+                x32 = (const float *)lyr.input_l1_addr + r * c_dim;
+            }
+            const uint32_t cond_r = per_row ? r : 0u;
+            const uint16_t *sc16 = nullptr;
+            const float *sc32 = nullptr;
+            if (sc_dram) {
+                const uint32_t s_sc = cond_r / sc_rps;
+                const uint32_t lr_sc = cond_r - s_sc * sc_rps;
+                if (s_sc != cached_sc_s) {
+                    tier3_read_stripe(c, lyr.src1_dram_base, sc_stride, s_sc, sc_l1);
+                    cached_sc_s = s_sc;
+                }
+                sc16 = (const uint16_t *)(sc_l1 + lr_sc * c_dim * 2u);
+            } else if (lyr.src1_l1_addr != 0u) {
+                sc32 = (const float *)lyr.src1_l1_addr + cond_r * c_dim;
+            }
+            const uint16_t *sh16 = nullptr;
+            const float *sh32 = nullptr;
+            if (sh_dram) {
+                const uint32_t s_sh = cond_r / sh_rps;
+                const uint32_t lr_sh = cond_r - s_sh * sh_rps;
+                if (s_sh != cached_sh_s) {
+                    tier3_read_stripe(c, lyr.src2_dram_base, sh_stride, s_sh, sh_l1);
+                    cached_sh_s = s_sh;
+                }
+                sh16 = (const uint16_t *)(sh_l1 + lr_sh * c_dim * 2u);
+            } else if (lyr.src2_l1_addr != 0u) {
+                sh32 = (const float *)lyr.src2_l1_addr + cond_r * c_dim;
+            }
+
+            float sq_sum = 0.0f;
+            for (uint32_t i = 0u; i < c_dim; ++i) {
+                const float v = in_dram ? at_bf16_to_f32(x16[i]) : x32[i];
+                sq_sum = q4_fma(v, v, sq_sum);
+            }
+            const float rstd = q4_rsqrt(q4_add(q4_mul(sq_sum, inv_c), lyr.norm_eps));
+
+            if (out_dram) {
+                auto *o16 = (uint16_t *)(t3_out_addr + (r - r_start) * out_row_bytes);
+                for (uint32_t i = 0u; i < c_dim; ++i) {
+                    float nx = q4_mul(in_dram ? at_bf16_to_f32(x16[i]) : x32[i], rstd);
+                    if (gm) nx = q4_mul(nx, gm[i]);
+                    const float sc_v = sc16 ? q4_add(1.0f, at_bf16_to_f32(sc16[i]))
+                                            : (sc32 ? q4_add(1.0f, sc32[i]) : 1.0f);
+                    const float sh_v = sh16 ? at_bf16_to_f32(sh16[i]) : (sh32 ? sh32[i] : 0.0f);
+                    o16[i] = at_bh_pack_bf16(q4_fma(sc_v, nx, sh_v));
+                }
+            } else {
+                const uint32_t dst_a = lyr.output_l1_addr + r * c_dim * 4u;
+                const uint32_t stg_a = (tile == 0u) ? dst_a : (local_stage_addr + (dst_a & 15u));
+                auto *dst32 = (float *)stg_a;
+                for (uint32_t i = 0u; i < c_dim; ++i) {
+                    float nx = q4_mul(in_dram ? at_bf16_to_f32(x16[i]) : x32[i], rstd);
+                    if (gm) nx = q4_mul(nx, gm[i]);
+                    const float sc_v = sc16 ? q4_add(1.0f, at_bf16_to_f32(sc16[i]))
+                                            : (sc32 ? q4_add(1.0f, sc32[i]) : 1.0f);
+                    const float sh_v = sh16 ? at_bf16_to_f32(sh16[i]) : (sh32 ? sh32[i] : 0.0f);
+                    dst32[i] = q4_fma(sc_v, nx, sh_v);
+                }
+                if (tile != 0u) {
+                    FENCE_L1();
+                    noc_write_sync(c->root_coord, dst_a, stg_a, c_dim * 4u);
+                }
+            }
+        }
+        if (!out_dram && tile == 0u) FENCE_L1();
+        if (out_dram) {
+            tier3_write_stripe(c, lyr.out_dram_base, out_stride, os, t3_out_addr);
+        }
+    }
+    if (out_dram && active > 1u) at_sync_active();
+    return out_dram;
+}
+
+// Model-agnostic Tier-3 RoPE supporting THETA (0), HALF_SPLIT (1), and ROTATE_HALF (2)
+// with chunked SYS-1419-safe aux_dram cos/sin streaming (< 16 KiB L1 scratch for any S).
+[[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static bool run_rope_tier3(
+    uint32_t tile, uint32_t active, const volatile AuturboConfig *c,
+    const AtLayerDesc &lyr, uint32_t local_stage_addr) {
+    const uint32_t seq = lyr.m_logical;
+    const uint32_t n_heads = lyr.num_q_heads ? lyr.num_q_heads : 1u;
+    const uint32_t dh = lyr.head_dim;
+    const uint32_t row_elems = n_heads * dh;
+    const uint32_t style = lyr.rope_style;
+
+    const bool in_dram = (lyr.in_in_dram != 0u);
+    const bool out_dram = (lyr.out_in_dram != 0u);
+    const bool aux_dram = (lyr.aux_in_dram != 0u);
+    const uint32_t in_rps = (in_dram && lyr.in_rows_per_stripe > 0u) ? lyr.in_rows_per_stripe : 1u;
+    const uint32_t in_stride = in_dram ? lyr.in_row_stride() : 0u;
+    const uint32_t out_rps = (out_dram && lyr.out_rows_per_stripe > 0u) ? lyr.out_rows_per_stripe : 1u;
+    const uint32_t out_stride = out_dram ? lyr.out_row_stride() : 0u;
+    const uint32_t out_row_bytes = row_elems * 2u;
+    const uint32_t num_out_stripes = out_dram ? ((seq + out_rps - 1u) / out_rps) : seq;
+
+    const uint32_t s0 = (tile * num_out_stripes) / active;
+    const uint32_t s1 = ((tile + 1u) * num_out_stripes) / active;
+    if (s1 <= s0) {
+        if (out_dram && active > 1u) at_sync_active();
+        return out_dram;
+    }
+
+    const uint32_t row_floats = (aux_dram && seq > 0u && lyr.aux_dram_bytes > 0u)
+                                    ? ((lyr.aux_dram_bytes >> 2) / seq)
+                                    : dh;
+    const uint32_t tbl_dim = (row_floats >= 2u) ? (row_floats >> 1) : (dh >> 1);
+    const uint32_t row_tbl_bytes = 2u * tbl_dim * 4u;
+    const uint32_t total_aux_pad =
+        aux_dram ? at_align64((lyr.aux_dram_bytes >= 2048u) ? lyr.aux_dram_bytes : 2048u) : 0u;
+    const uint32_t aux_chunk_cap = 16384u;
+
+    const uint32_t in_need = in_dram ? in_stride : 0u;
+    const uint32_t out_need = out_dram ? out_stride : 0u;
+    const uint32_t avail_aux =
+        (AT_MODEL_TIER3_BUF_BYTES > in_need + out_need) ? (AT_MODEL_TIER3_BUF_BYTES - in_need - out_need) : 0u;
+    const uint32_t aux_req = (aux_dram && avail_aux >= 2048u)
+                                 ? (((avail_aux < aux_chunk_cap) ? avail_aux : aux_chunk_cap) & ~63u)
+                                 : 0u;
+
+    uint32_t t3_in_addr = 0u, t3_in_bytes = 0u, t3_out_addr = 0u, t3_aux_addr = 0u, t3_aux_bytes = 0u;
+    tier3_partition_buf(out_need, aux_req,
+                        t3_in_addr, t3_in_bytes, t3_out_addr, t3_aux_addr, t3_aux_bytes);
+    (void)t3_in_bytes;
+    const uint32_t aux_buf = (aux_dram && t3_aux_bytes >= 2048u) ? t3_aux_addr : local_stage_addr;
+    const uint32_t aux_cap = (aux_dram && t3_aux_bytes >= 2048u)
+                                 ? ((t3_aux_bytes < aux_chunk_cap) ? (t3_aux_bytes & ~63u) : aux_chunk_cap)
+                                 : aux_chunk_cap;
+
+    uint32_t cached_in_s = 0xFFFFFFFFu;
+    uint32_t cached_aux_lo = 0xFFFFFFFFu;
+    uint32_t cached_aux_hi = 0u;
+
+    for (uint32_t os = s0; os < s1; ++os) {
+        const uint32_t r_start = os * out_rps;
+        const uint32_t r_end = (r_start + out_rps < seq) ? (r_start + out_rps) : seq;
+        if (out_dram) {
+            tier3_zero_tail(t3_out_addr, (r_end - r_start) * out_row_bytes, out_stride);
+        }
+        for (uint32_t r = r_start; r < r_end; ++r) {
+            const float *cos_row = nullptr;
+            const float *sin_row = nullptr;
+            if (aux_dram) {
+                const uint32_t byte_off = r * row_tbl_bytes;
+                if (cached_aux_lo == 0xFFFFFFFFu || byte_off < cached_aux_lo ||
+                    byte_off + row_tbl_bytes > cached_aux_hi) {
+                    uint32_t blk_off = byte_off & ~63u;
+                    uint32_t rem = (total_aux_pad > blk_off) ? (total_aux_pad - blk_off) : 0u;
+                    if (rem < 2048u) {
+                        blk_off = (total_aux_pad >= 2048u) ? ((total_aux_pad - 2048u) & ~63u) : 0u;
+                        rem = total_aux_pad - blk_off;
+                    }
+                    uint32_t chunk_b = (rem < aux_cap) ? rem : aux_cap;
+                    if (chunk_b < 2048u) chunk_b = 2048u;
+                    tier3_read_aux(c, tile, lyr.aux_dram_base, blk_off, chunk_b, aux_buf);
+                    cached_aux_lo = blk_off;
+                    cached_aux_hi = blk_off + chunk_b;
+                }
+                cos_row = (const float *)(aux_buf + (byte_off - cached_aux_lo));
+                sin_row = cos_row + tbl_dim;
+            } else {
+                cos_row = (const float *)lyr.aux_l1_addr + r * (2u * tbl_dim);
+                sin_row = cos_row + tbl_dim;
+            }
+
+            const uint16_t *in16 = nullptr;
+            const float *in32 = nullptr;
+            if (in_dram) {
+                const uint32_t si = r / in_rps;
+                const uint32_t lri = r - si * in_rps;
+                if (si != cached_in_s) {
+                    tier3_read_stripe(c, lyr.in_dram_base, in_stride, si, t3_in_addr);
+                    cached_in_s = si;
+                }
+                in16 = (const uint16_t *)(t3_in_addr + lri * row_elems * 2u);
+            } else {
+                in32 = (const float *)lyr.input_l1_addr + r * row_elems;
+            }
+
+            if (in_dram && out_dram) {
+                auto *o16 = (uint16_t *)(t3_out_addr + (r - r_start) * out_row_bytes);
+                at_apply_rope_table_row(in16, o16, n_heads, dh, cos_row, sin_row, tbl_dim, style);
+            } else {
+                const uint32_t tmp_base = (aux_buf == local_stage_addr) ? (local_stage_addr + aux_cap) : local_stage_addr;
+                auto *tmp_in = (uint16_t *)tmp_base;
+                const uint16_t *src_b = in_dram ? in16 : tmp_in;
+                if (!in_dram) {
+                    for (uint32_t i = 0u; i < row_elems; ++i) tmp_in[i] = at_bh_pack_bf16(in32[i]);
+                }
+                if (out_dram) {
+                    auto *o16 = (uint16_t *)(t3_out_addr + (r - r_start) * out_row_bytes);
+                    at_apply_rope_table_row(src_b, o16, n_heads, dh, cos_row, sin_row, tbl_dim, style);
+                } else {
+                    auto *tmp_out = (uint16_t *)(tmp_base + at_align64(row_elems * 2u));
+                    at_apply_rope_table_row(src_b, tmp_out, n_heads, dh, cos_row, sin_row, tbl_dim, style);
+                    const uint32_t dst_a = lyr.output_l1_addr + r * row_elems * 4u;
+                    const uint32_t stg_a = (tile == 0u) ? dst_a : (tmp_base + at_align64(row_elems * 4u) + (dst_a & 15u));
+                    auto *dst32 = (float *)stg_a;
+                    for (uint32_t i = 0u; i < row_elems; ++i) dst32[i] = at_bf16_to_f32(tmp_out[i]);
+                    if (tile != 0u) {
+                        FENCE_L1();
+                        noc_write_sync(c->root_coord, dst_a, stg_a, row_elems * 4u);
+                    }
+                }
+            }
+        }
+        if (!out_dram && tile == 0u) FENCE_L1();
+        if (out_dram) {
+            tier3_write_stripe(c, lyr.out_dram_base, out_stride, os, t3_out_addr);
+        }
+    }
+    if (out_dram && active > 1u) at_sync_active();
+    return out_dram;
+}
+
+// Model-agnostic Tier-3 Slice (slice_dim == 0 row slice, slice_dim == 1 col slice).
+[[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static bool run_slice_tier3(
+    uint32_t tile, uint32_t active, const volatile AuturboConfig *c,
+    const AtLayerDesc &lyr, uint32_t local_stage_addr) {
+    const uint32_t s_dim = lyr.slice_dim;
+    const uint32_t s_start = lyr.slice_start;
+    const uint32_t src_cols = lyr.slice_src_cols ? lyr.slice_src_cols : lyr.k_logical;
+    const uint32_t out_cols = lyr.n_logical;
+    const uint32_t w_in = lyr.im2col_w_in ? lyr.im2col_w_in : 1u;
+    const uint32_t w_out = lyr.im2col_w_out ? lyr.im2col_w_out : 1u;
+    const uint32_t h_out = lyr.im2col_h_out ? lyr.im2col_h_out : (lyr.m_logical / w_out);
+
+    const bool in_dram = (lyr.in_in_dram != 0u);
+    const bool out_dram = (lyr.out_in_dram != 0u);
+    const uint32_t in_rps = (in_dram && lyr.in_rows_per_stripe > 0u) ? lyr.in_rows_per_stripe : 1u;
+    const uint32_t in_stride = in_dram ? lyr.in_row_stride() : 0u;
+    const uint32_t out_rps = (out_dram && lyr.out_rows_per_stripe > 0u) ? lyr.out_rows_per_stripe : 1u;
+    const uint32_t out_stride = out_dram ? lyr.out_row_stride() : 0u;
+    const uint32_t out_row_bytes = w_out * out_cols * 2u;
+    const uint32_t num_out_stripes = out_dram ? ((h_out + out_rps - 1u) / out_rps) : h_out;
+
+    const uint32_t s0 = (tile * num_out_stripes) / active;
+    const uint32_t s1 = ((tile + 1u) * num_out_stripes) / active;
+    if (s1 <= s0) {
+        if (out_dram && active > 1u) at_sync_active();
+        return out_dram;
+    }
+
+    uint32_t t3_in_addr = 0u, t3_in_bytes = 0u, t3_out_addr = 0u, t3_aux_addr = 0u, t3_aux_bytes = 0u;
+    tier3_partition_buf(out_dram ? out_stride : 0u, 0u,
+                        t3_in_addr, t3_in_bytes, t3_out_addr, t3_aux_addr, t3_aux_bytes);
+    (void)t3_in_bytes;
+    (void)t3_aux_addr;
+    (void)t3_aux_bytes;
+    uint32_t cached_in_s = 0xFFFFFFFFu;
+
+    for (uint32_t os = s0; os < s1; ++os) {
+        const uint32_t ho_start = os * out_rps;
+        const uint32_t ho_end = (ho_start + out_rps < h_out) ? (ho_start + out_rps) : h_out;
+        if (out_dram) {
+            tier3_zero_tail(t3_out_addr, (ho_end - ho_start) * out_row_bytes, out_stride);
+        }
+        for (uint32_t ho = ho_start; ho < ho_end; ++ho) {
+            for (uint32_t wo = 0u; wo < w_out; ++wo) {
+                const uint32_t r_out = ho * w_out + wo;
+                const uint32_t r_src = (s_dim == 0u) ? (r_out + s_start) : r_out;
+                const uint32_t c_off = (s_dim == 1u) ? s_start : 0u;
+                const uint32_t hi = r_src / w_in;
+                const uint32_t wi = r_src - hi * w_in;
+                const uint16_t *s16 = nullptr;
+                const float *s32 = nullptr;
+                if (in_dram) {
+                    const uint32_t si = hi / in_rps;
+                    const uint32_t lri = hi - si * in_rps;
+                    if (si != cached_in_s) {
+                        tier3_read_stripe(c, lyr.in_dram_base, in_stride, si, t3_in_addr);
+                        cached_in_s = si;
+                    }
+                    s16 = (const uint16_t *)(t3_in_addr + ((lri * w_in + wi) * src_cols + c_off) * 2u);
+                } else {
+                    s32 = (const float *)lyr.input_l1_addr + r_src * src_cols + c_off;
+                }
+                if (out_dram) {
+                    auto *o16 = (uint16_t *)(t3_out_addr + ((ho - ho_start) * w_out + wo) * out_cols * 2u);
+                    if (in_dram) {
+                        if (((out_cols & 1u) == 0u) && ((uintptr_t(s16) & 3u) == 0u) && ((uintptr_t(o16) & 3u) == 0u)) {
+                            const auto *sp32 = (const uint32_t *)s16;
+                            auto *dp32 = (uint32_t *)o16;
+                            const uint32_t n2 = out_cols >> 1;
+                            for (uint32_t i = 0u; i < n2; ++i) dp32[i] = sp32[i];
+                        } else {
+                            for (uint32_t i = 0u; i < out_cols; ++i) o16[i] = s16[i];
+                        }
+                    } else {
+                        for (uint32_t i = 0u; i < out_cols; ++i) o16[i] = at_bh_pack_bf16(s32[i]);
+                    }
+                } else {
+                    const uint32_t dst_a = lyr.output_l1_addr + r_out * out_cols * 4u;
+                    const uint32_t stg_a = (tile == 0u) ? dst_a : (local_stage_addr + (dst_a & 15u));
+                    auto *dst32 = (float *)stg_a;
+                    if (in_dram) {
+                        for (uint32_t i = 0u; i < out_cols; ++i) dst32[i] = at_bf16_to_f32(s16[i]);
+                    } else {
+                        for (uint32_t i = 0u; i < out_cols; ++i) dst32[i] = s32[i];
+                    }
+                    if (tile != 0u) {
+                        FENCE_L1();
+                        noc_write_sync(c->root_coord, dst_a, stg_a, out_cols * 4u);
+                    }
+                }
+            }
+            if (!out_dram && tile == 0u) FENCE_L1();
+        }
+        if (out_dram) {
+            tier3_write_stripe(c, lyr.out_dram_base, out_stride, os, t3_out_addr);
+        }
+    }
+    if (out_dram && active > 1u) at_sync_active();
+    return out_dram;
+}
+
+// Model-agnostic Tier-3 general <=4D Transpose with 16-slot LRU input stripe cache
+// and contiguous inner-dimension copy fast path when perm[3] == 3.
+[[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static bool run_transpose_tier3(
+    uint32_t tile, uint32_t active, const volatile AuturboConfig *c,
+    const AtLayerDesc &lyr, uint32_t local_stage_addr) {
+    uint32_t in_sh[4];
+    uint32_t perm[4];
+    uint32_t out_sh[4];
+    for (uint32_t a = 0u; a < 4u; ++a) {
+        in_sh[a] = lyr.transpose_in_shape[a] ? lyr.transpose_in_shape[a] : 1u;
+        perm[a] = lyr.transpose_perm[a] & 3u;
+    }
+    for (uint32_t a = 0u; a < 4u; ++a) out_sh[a] = in_sh[perm[a]];
+
+    const uint32_t out_w = lyr.im2col_w_out ? lyr.im2col_w_out : 1u;
+    const uint32_t out_h = lyr.im2col_h_out ? lyr.im2col_h_out : (lyr.m_logical / out_w);
+    const uint32_t out_row_elems = out_w * lyr.n_logical;
+    const uint32_t in_w = lyr.im2col_w_in ? lyr.im2col_w_in : 1u;
+    const uint32_t in_c = lyr.im2col_c_in ? lyr.im2col_c_in : lyr.k_logical;
+    const uint32_t in_row_elems = in_w * in_c;
+
+    const bool in_dram = (lyr.in_in_dram != 0u);
+    const bool out_dram = (lyr.out_in_dram != 0u);
+    const uint32_t in_rps = (in_dram && lyr.in_rows_per_stripe > 0u) ? lyr.in_rows_per_stripe : 1u;
+    const uint32_t in_stride = in_dram ? lyr.in_row_stride() : 0u;
+    const uint32_t out_rps = (out_dram && lyr.out_rows_per_stripe > 0u) ? lyr.out_rows_per_stripe : 1u;
+    const uint32_t out_stride = out_dram ? lyr.out_row_stride() : 0u;
+    const uint32_t out_row_bytes = out_row_elems * 2u;
+    const uint32_t num_out_stripes = out_dram ? ((out_h + out_rps - 1u) / out_rps) : out_h;
+
+    const uint32_t s0 = (tile * num_out_stripes) / active;
+    const uint32_t s1 = ((tile + 1u) * num_out_stripes) / active;
+    if (s1 <= s0) {
+        if (out_dram && active > 1u) at_sync_active();
+        return out_dram;
+    }
+
+    uint32_t t3_in_addr = 0u, t3_in_bytes = 0u, t3_out_addr = 0u, t3_aux_addr = 0u, t3_aux_bytes = 0u;
+    const uint32_t out_req = (out_dram && out_stride <= AT_MODEL_TIER3_BUF_BYTES) ? out_stride : 0u;
+    tier3_partition_buf(out_req, 0u,
+                        t3_in_addr, t3_in_bytes, t3_out_addr, t3_aux_addr, t3_aux_bytes);
+    (void)t3_aux_addr;
+    (void)t3_aux_bytes;
+    if (out_dram && out_req == 0u) {
+        // Large output stripe (> AT_MODEL_TIER3_BUF_BYTES): stage in DRAM ping or x_tiled arena.
+        const uint32_t ping_cap = (AT_MODEL_DRAM_PING_B == AT_MODEL_DRAM_PING_A + AT_MODEL_DRAM_PING_BYTES)
+                                      ? (2u * AT_MODEL_DRAM_PING_BYTES)
+                                      : AT_MODEL_DRAM_PING_BYTES;
+        if (AT_MODEL_DRAM_PING_A != 0u && ping_cap >= out_stride) {
+            t3_out_addr = AT_MODEL_DRAM_PING_A;
+        } else {
+            t3_out_addr = AT_MODEL_X_TILED_ADDR;
+        }
+    }
+    if (in_dram && t3_in_bytes < in_stride) {
+        const uint32_t xt_start = (t3_out_addr == AT_MODEL_X_TILED_ADDR)
+                                      ? (AT_MODEL_X_TILED_ADDR + at_align64(out_stride))
+                                      : AT_MODEL_X_TILED_ADDR;
+        const uint32_t xt_end = AT_MODEL_X_TILED_ADDR + AT_MODEL_X_TILED_BYTES;
+        if (xt_end > xt_start && (xt_end - xt_start) >= in_stride) {
+            t3_in_addr = xt_start;
+            t3_in_bytes = xt_end - xt_start;
+        }
+    }
+    Tier3StripeCache in_cache{};
+    if (in_dram) {
+        tier3_cache_init(in_cache, t3_in_addr, t3_in_bytes, lyr.in_dram_base, in_stride);
+    }
+
+    const uint32_t in_s2 = in_sh[3];
+    const uint32_t in_s1 = in_sh[2] * in_s2;
+    const uint32_t in_s0 = in_sh[1] * in_s1;
+    const bool fast_id_repack = in_dram && out_dram &&
+                                (perm[0] == 0u) && (perm[1] == 1u) && (perm[2] == 2u) && (perm[3] == 3u);
+    const bool fast_inner = (perm[3] == 3u) && ((out_row_elems % out_sh[3]) == 0u);
+    const uint32_t d3 = out_sh[3];
+    const float *in32_base = (!in_dram) ? (const float *)lyr.input_l1_addr : nullptr;
+
+    if (fast_id_repack) {
+        const uint32_t in_stripe_elems = in_rps * in_row_elems;
+        for (uint32_t os = s0; os < s1; ++os) {
+            const uint32_t ho_start = os * out_rps;
+            const uint32_t ho_end = (ho_start + out_rps < out_h) ? (ho_start + out_rps) : out_h;
+            const uint32_t n_elems = (ho_end - ho_start) * out_row_elems;
+            tier3_zero_tail(t3_out_addr, n_elems * 2u, out_stride);
+            auto *o16 = (uint16_t *)t3_out_addr;
+            uint32_t flat = ho_start * out_row_elems;
+            uint32_t dst_i = 0u;
+            while (dst_i < n_elems) {
+                const uint32_t si = flat / in_stripe_elems;
+                const uint32_t s_off = flat - si * in_stripe_elems;
+                uint32_t run = n_elems - dst_i;
+                const uint32_t s_rem = in_stripe_elems - s_off;
+                if (run > s_rem) run = s_rem;
+                const auto *s16 = (const uint16_t *)tier3_cache_get(c, in_cache, si) + s_off;
+                uint32_t k = 0u;
+                for (; k + 1u < run; k += 2u) {
+                    o16[dst_i + k] = s16[k];
+                    o16[dst_i + k + 1u] = s16[k + 1u];
+                }
+                if (k < run) o16[dst_i + k] = s16[k];
+                dst_i += run;
+                flat += run;
+            }
+            tier3_write_stripe(c, lyr.out_dram_base, out_stride, os, t3_out_addr);
+        }
+        if (active > 1u) at_sync_active();
+        return true;
+    }
+
+    // Detect general batched 2D transpose [B, R, K] -> [B, K, R]:
+    //   perm == [0, 1, 3, 2]: B = in_sh[0]*in_sh[1], R = in_sh[2], K = in_sh[3]
+    //   perm == [0, 2, 3, 1]: B = in_sh[0], R = in_sh[1], K = in_sh[2]*in_sh[3]
+    //   perm == [0, 3, 1, 2]: B = in_sh[0], R = in_sh[1]*in_sh[2], K = in_sh[3]
+    bool is_b2d = false;
+    uint32_t b2d_B = 1u, b2d_R = 1u, b2d_K = 1u;
+    if (in_dram && out_dram && out_w == 1u) {
+        if (perm[0] == 0u && perm[1] == 1u && perm[2] == 3u && perm[3] == 2u) {
+            is_b2d = true; b2d_B = in_sh[0] * in_sh[1]; b2d_R = in_sh[2]; b2d_K = in_sh[3];
+        } else if (perm[0] == 0u && perm[1] == 2u && perm[2] == 3u && perm[3] == 1u) {
+            is_b2d = true; b2d_B = in_sh[0]; b2d_R = in_sh[1]; b2d_K = in_sh[2] * in_sh[3];
+        } else if (perm[0] == 0u && perm[1] == 3u && perm[2] == 1u && perm[3] == 2u) {
+            is_b2d = true; b2d_B = in_sh[0]; b2d_R = in_sh[1] * in_sh[2]; b2d_K = in_sh[3];
+        }
+    }
+
+    // Fast path B: [B, C, M] -> [B, M, C] where input rows are M (wide) and output rows divide C.
+    // Batches multiple output stripes in L1 and reads only a 2 KiB M-window per input row (C reads/batch).
+    if (is_b2d && in_row_elems == b2d_K && b2d_R >= out_row_elems && (b2d_R % out_row_elems) == 0u &&
+        out_h == b2d_B * b2d_K * (b2d_R / out_row_elems)) {
+        const uint32_t C_b = b2d_R, M_b = b2d_K;
+        const uint32_t sub_out = C_b / out_row_elems;
+        const uint32_t win_bytes = (in_rps == 1u && in_stride > 2048u) ? 2048u : in_stride;
+        const uint32_t arena_a = AT_MODEL_TIER3_BUF_ADDR;
+        const uint32_t arena_b = AT_MODEL_TIER3_BUF_BYTES;
+        if (arena_b >= win_bytes + out_stride) {
+            const uint32_t win_buf = arena_a;
+            const uint32_t out_batch_buf = arena_a + win_bytes;
+            const uint32_t batch_cap = (arena_b - win_bytes) / out_stride;
+            uint32_t os = s0;
+            while (os < s1) {
+                const uint32_t ho0 = os * out_rps;
+                const uint32_t b_cur = (ho0 / sub_out) / M_b;
+                const uint32_t m_min = (ho0 / sub_out) - b_cur * M_b;
+                uint32_t os_end = os + 1u;
+                uint32_t m_max = ((os_end * out_rps < out_h ? os_end * out_rps : out_h) - 1u) / sub_out;
+                if (m_max / M_b == b_cur) {
+                    m_max -= b_cur * M_b;
+                    while (os_end < s1 && (os_end - os) < batch_cap) {
+                        const uint32_t nxt_ho1 = ((os_end + 1u) * out_rps < out_h) ? ((os_end + 1u) * out_rps) : out_h;
+                        const uint32_t nxt_bm = (nxt_ho1 - 1u) / sub_out;
+                        if (nxt_bm / M_b != b_cur) break;
+                        const uint32_t nxt_m = nxt_bm - b_cur * M_b;
+                        if (in_rps == 1u && in_stride > 2048u && (nxt_m - m_min) >= 960u) break;
+                        m_max = nxt_m;
+                        ++os_end;
+                    }
+                    const uint32_t ho1 = (os_end * out_rps < out_h) ? (os_end * out_rps) : out_h;
+                    for (uint32_t oss = os; oss < os_end; ++oss) {
+                        const uint32_t r0 = oss * out_rps;
+                        const uint32_t r1 = (r0 + out_rps < out_h) ? (r0 + out_rps) : out_h;
+                        tier3_zero_tail(out_batch_buf + (oss - os) * out_stride, (r1 - r0) * out_row_bytes, out_stride);
+                    }
+                    uint32_t cached_si = 0xFFFFFFFFu;
+                    uint32_t byte0 = (m_min * 2u) & ~63u;
+                    if (in_rps == 1u && in_stride > 2048u && byte0 + 2048u > in_stride) byte0 = in_stride - 2048u;
+                    for (uint32_t ci = 0u; ci < C_b; ++ci) {
+                        const uint32_t h_sub = ci / out_row_elems;
+                        const uint32_t d_col = ci - h_sub * out_row_elems;
+                        const uint32_t rem0 = ho0 % sub_out;
+                        const uint32_t first_ho = ho0 + ((h_sub >= rem0) ? (h_sub - rem0) : (sub_out + h_sub - rem0));
+                        if (first_ho >= ho1) continue;
+                        const uint32_t in_r = b_cur * C_b + ci;
+                        const uint32_t si = in_r / in_rps;
+                        const uint32_t lri = in_r - si * in_rps;
+                        const uint16_t *s16 = nullptr;
+                        if (in_rps == 1u && in_stride > 2048u) {
+                            tier3_read_stripe_win(c, lyr.in_dram_base, in_stride, si, byte0, 2048u, win_buf);
+                            s16 = (const uint16_t *)(win_buf + (m_min * 2u - byte0));
+                        } else {
+                            if (si != cached_si) {
+                                tier3_read_stripe(c, lyr.in_dram_base, in_stride, si, win_buf);
+                                cached_si = si;
+                            }
+                            s16 = (const uint16_t *)(win_buf + lri * M_b * 2u) + m_min;
+                        }
+                        for (uint32_t ho = first_ho; ho < ho1; ho += sub_out) {
+                            const uint32_t m_cur = (ho / sub_out) - b_cur * M_b;
+                            const uint32_t oss = ho / out_rps;
+                            const uint32_t lro = ho - oss * out_rps;
+                            auto *o16 = (uint16_t *)(out_batch_buf + (oss - os) * out_stride + lro * out_row_bytes);
+                            o16[d_col] = s16[m_cur - m_min];
+                        }
+                    }
+                    for (uint32_t oss = os; oss < os_end; ++oss) {
+                        tier3_write_stripe(c, lyr.out_dram_base, out_stride, oss, out_batch_buf + (oss - os) * out_stride);
+                    }
+                    os = os_end;
+                    continue;
+                }
+                // Cross-batch single stripe fallback (rare boundary stripe).
+                const uint32_t ho1 = (os_end * out_rps < out_h) ? (os_end * out_rps) : out_h;
+                tier3_zero_tail(out_batch_buf, (ho1 - ho0) * out_row_bytes, out_stride);
+                for (uint32_t ho = ho0; ho < ho1; ++ho) {
+                    const uint32_t h_sub = ho % sub_out;
+                    const uint32_t bm = ho / sub_out;
+                    const uint32_t b_i = bm / M_b;
+                    const uint32_t m_i = bm - b_i * M_b;
+                    auto *o16 = (uint16_t *)(out_batch_buf + (ho - ho0) * out_row_bytes);
+                    uint32_t b0 = (m_i * 2u) & ~63u;
+                    if (in_rps == 1u && in_stride > 2048u && b0 + 2048u > in_stride) b0 = in_stride - 2048u;
+                    for (uint32_t d_col = 0u; d_col < out_row_elems; ++d_col) {
+                        const uint32_t in_r = b_i * C_b + h_sub * out_row_elems + d_col;
+                        const uint32_t si = in_r / in_rps;
+                        const uint32_t lri = in_r - si * in_rps;
+                        if (in_rps == 1u && in_stride > 2048u) {
+                            tier3_read_stripe_win(c, lyr.in_dram_base, in_stride, si, b0, 2048u, win_buf);
+                            o16[d_col] = *((const uint16_t *)(win_buf + (m_i * 2u - b0)));
+                        } else {
+                            tier3_read_stripe(c, lyr.in_dram_base, in_stride, si, win_buf);
+                            o16[d_col] = ((const uint16_t *)(win_buf + lri * M_b * 2u))[m_i];
+                        }
+                    }
+                }
+                tier3_write_stripe(c, lyr.out_dram_base, out_stride, os, out_batch_buf);
+                ++os;
+            }
+            if (active > 1u) at_sync_active();
+            return true;
+        }
+    }
+
+    // Fast path A: [B, M, C] -> [B, C, M] where output rows are M and C is a multiple or divisor of in_row_elems.
+    if (is_b2d && out_row_elems == b2d_R && out_h == b2d_B * b2d_K &&
+        ((in_row_elems >= b2d_K && (in_row_elems % b2d_K) == 0u) ||
+         (b2d_K > in_row_elems && (b2d_K % in_row_elems) == 0u))) {
+        const uint32_t M_a = b2d_R, C_a = b2d_K;
+        for (uint32_t os = s0; os < s1; ++os) {
+            const uint32_t ho_start = os * out_rps;
+            const uint32_t ho_end = (ho_start + out_rps < out_h) ? (ho_start + out_rps) : out_h;
+            tier3_zero_tail(t3_out_addr, (ho_end - ho_start) * out_row_bytes, out_stride);
+            uint32_t ho_cur = ho_start;
+            while (ho_cur < ho_end) {
+                const uint32_t b_cur = ho_cur / C_a;
+                uint32_t ho_grp_end = ho_cur + 1u;
+                while (ho_grp_end < ho_end && (ho_grp_end / C_a) == b_cur) ++ho_grp_end;
+                if (in_row_elems >= C_a) {
+                    const uint32_t pix_per_in_row = in_row_elems / C_a;
+                    const uint32_t m_base_global = b_cur * M_a;
+                    const uint32_t si0 = (m_base_global / pix_per_in_row) / in_rps;
+                    const uint32_t si1 = ((m_base_global + M_a - 1u) / pix_per_in_row) / in_rps + 1u;
+                    for (uint32_t si = si0; si < si1; ++si) {
+                        const auto *s16 = (const uint16_t *)tier3_cache_get(c, in_cache, si);
+                        const uint32_t p0 = si * in_rps * pix_per_in_row;
+                        const uint32_t p1 = (si + 1u) * in_rps * pix_per_in_row;
+                        const uint32_t m0 = (p0 > m_base_global) ? (p0 - m_base_global) : 0u;
+                        const uint32_t m1 = (p1 < m_base_global + M_a) ? (p1 - m_base_global) : M_a;
+                        for (uint32_t ho = ho_cur; ho < ho_grp_end; ++ho) {
+                            const uint32_t ci = ho - b_cur * C_a;
+                            auto *o16 = (uint16_t *)(t3_out_addr + (ho - ho_start) * out_row_bytes);
+                            for (uint32_t mi = m0; mi < m1; ++mi) {
+                                o16[mi] = s16[(m_base_global + mi - p0) * C_a + ci];
+                            }
+                        }
+                    }
+                } else {
+                    const uint32_t sub_in = C_a / in_row_elems;
+                    const uint32_t r_base_b = b_cur * M_a * sub_in;
+                    const uint32_t si0 = r_base_b / in_rps;
+                    const uint32_t si1 = (r_base_b + M_a * sub_in - 1u) / in_rps + 1u;
+                    for (uint32_t si = si0; si < si1; ++si) {
+                        const auto *s16 = (const uint16_t *)tier3_cache_get(c, in_cache, si);
+                        const uint32_t ir0 = si * in_rps;
+                        const uint32_t ir1 = (ir0 + in_rps < r_base_b + M_a * sub_in) ? (ir0 + in_rps) : (r_base_b + M_a * sub_in);
+                        const uint32_t lo = (ir0 > r_base_b) ? ir0 : r_base_b;
+                        for (uint32_t ho = ho_cur; ho < ho_grp_end; ++ho) {
+                            const uint32_t ci = ho - b_cur * C_a;
+                            const uint32_t h_sub = ci / in_row_elems;
+                            const uint32_t d_col = ci - h_sub * in_row_elems;
+                            const uint32_t rem0 = (lo - r_base_b) % sub_in;
+                            const uint32_t first_ir = lo + ((h_sub >= rem0) ? (h_sub - rem0) : (sub_in + h_sub - rem0));
+                            auto *o16 = (uint16_t *)(t3_out_addr + (ho - ho_start) * out_row_bytes);
+                            for (uint32_t ir = first_ir; ir < ir1; ir += sub_in) {
+                                const uint32_t mi = (ir - r_base_b) / sub_in;
+                                o16[mi] = s16[(ir - ir0) * in_row_elems + d_col];
+                            }
+                        }
+                    }
+                }
+                ho_cur = ho_grp_end;
+            }
+            tier3_write_stripe(c, lyr.out_dram_base, out_stride, os, t3_out_addr);
+        }
+        if (active > 1u) at_sync_active();
+        return true;
+    }
+
+    for (uint32_t os = s0; os < s1; ++os) {
+        const uint32_t ho_start = os * out_rps;
+        const uint32_t ho_end = (ho_start + out_rps < out_h) ? (ho_start + out_rps) : out_h;
+        if (out_dram) {
+            tier3_zero_tail(t3_out_addr, (ho_end - ho_start) * out_row_bytes, out_stride);
+        }
+        for (uint32_t ho = ho_start; ho < ho_end; ++ho) {
+            auto *o16_row = out_dram ? (uint16_t *)(t3_out_addr + (ho - ho_start) * out_row_bytes) : nullptr;
+            const uint32_t dst_row_a = lyr.output_l1_addr + ho * out_row_elems * 4u;
+            auto *o32_row = (!out_dram)
+                                ? ((tile == 0u) ? (float *)dst_row_a : (float *)(local_stage_addr + (dst_row_a & 15u)))
+                                : nullptr;
+
+            if (fast_inner) {
+                for (uint32_t e = 0u; e < out_row_elems; e += d3) {
+                    uint32_t tmp = (ho * out_row_elems + e) / d3;
+                    const uint32_t o2 = tmp % out_sh[2]; tmp /= out_sh[2];
+                    const uint32_t o1 = tmp % out_sh[1]; tmp /= out_sh[1];
+                    const uint32_t o0 = tmp;
+                    uint32_t ic[4] = {0u, 0u, 0u, 0u};
+                    ic[perm[0]] = o0; ic[perm[1]] = o1; ic[perm[2]] = o2;
+                    const uint32_t in_flat0 = ic[0] * in_s0 + ic[1] * in_s1 + ic[2] * in_s2;
+                    uint32_t j = 0u;
+                    while (j < d3) {
+                        const uint32_t in_f = in_flat0 + j;
+                        const uint32_t hi = in_f / in_row_elems;
+                        const uint32_t off = in_f - hi * in_row_elems;
+                        const uint32_t run = (d3 - j < in_row_elems - off) ? (d3 - j) : (in_row_elems - off);
+                        if (in_dram) {
+                            const uint32_t si = hi / in_rps;
+                            const uint32_t lri = hi - si * in_rps;
+                            const auto *s16 =
+                                (const uint16_t *)(tier3_cache_get(c, in_cache, si) + (lri * in_row_elems + off) * 2u);
+                            if (out_dram) {
+                                for (uint32_t k = 0u; k < run; ++k) o16_row[e + j + k] = s16[k];
+                            } else {
+                                for (uint32_t k = 0u; k < run; ++k) o32_row[e + j + k] = at_bf16_to_f32(s16[k]);
+                            }
+                        } else {
+                            const float *s32 = in32_base + in_f;
+                            if (out_dram) {
+                                for (uint32_t k = 0u; k < run; ++k) o16_row[e + j + k] = at_bh_pack_bf16(s32[k]);
+                            } else {
+                                for (uint32_t k = 0u; k < run; ++k) o32_row[e + j + k] = s32[k];
+                            }
+                        }
+                        j += run;
+                    }
+                }
+            } else {
+                for (uint32_t e = 0u; e < out_row_elems; ++e) {
+                    uint32_t tmp = ho * out_row_elems + e;
+                    const uint32_t o3 = tmp % out_sh[3]; tmp /= out_sh[3];
+                    const uint32_t o2 = tmp % out_sh[2]; tmp /= out_sh[2];
+                    const uint32_t o1 = tmp % out_sh[1]; tmp /= out_sh[1];
+                    const uint32_t o0 = tmp;
+                    uint32_t ic[4];
+                    ic[perm[0]] = o0; ic[perm[1]] = o1; ic[perm[2]] = o2; ic[perm[3]] = o3;
+                    const uint32_t in_flat = ic[0] * in_s0 + ic[1] * in_s1 + ic[2] * in_s2 + ic[3];
+                    if (in_dram) {
+                        const uint32_t hi = in_flat / in_row_elems;
+                        const uint32_t off = in_flat - hi * in_row_elems;
+                        const uint32_t si = hi / in_rps;
+                        const uint32_t lri = hi - si * in_rps;
+                        const uint16_t v16 =
+                            *((const uint16_t *)(tier3_cache_get(c, in_cache, si) + (lri * in_row_elems + off) * 2u));
+                        if (out_dram) o16_row[e] = v16;
+                        else o32_row[e] = at_bf16_to_f32(v16);
+                    } else {
+                        const float v32 = in32_base[in_flat];
+                        if (out_dram) o16_row[e] = at_bh_pack_bf16(v32);
+                        else o32_row[e] = v32;
+                    }
+                }
+            }
+            if (!out_dram) {
+                FENCE_L1();
+                if (tile != 0u) {
+                    noc_write_sync(c->root_coord, dst_row_a, uint32_t(o32_row), out_row_elems * 4u);
+                }
+            }
+        }
+        if (out_dram) {
+            tier3_write_stripe(c, lyr.out_dram_base, out_stride, os, t3_out_addr);
+        }
+    }
+    if (out_dram && active > 1u) at_sync_active();
+    return out_dram;
+}
+
+// Model-agnostic Tier-3 BatchedMatMul: A[H_a, M, K] @ B[H_b, K, N] (or B^T when bmm_transpose_b != 0).
+[[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static bool run_bmm_tier3(
+    uint32_t tile, uint32_t active, const volatile AuturboConfig *c,
+    const AtLayerDesc &lyr, uint32_t local_stage_addr) {
+    const uint32_t m_tot = lyr.m_logical;
+    const bool row_batched = (lyr.batch_views > 1u);
+    const uint32_t bv = row_batched ? lyr.batch_views : 1u;
+    const uint32_t m_per_v = (row_batched && bv > 0u) ? (m_tot / bv) : m_tot;
+    const uint32_t ha = row_batched ? 1u : (lyr.num_q_heads ? lyr.num_q_heads : 1u);
+    const uint32_t hb = row_batched ? 1u : (lyr.num_kv_heads ? lyr.num_kv_heads : ha);
+    const uint32_t kh = lyr.head_dim;
+    const uint32_t nh = lyr.n_logical / ha;
+    const bool tb = (lyr.bmm_transpose_b != 0u);
+    const uint32_t b_rows_per_v = row_batched ? (tb ? nh : kh) : 0u;
+    const bool has_scale = (lyr.attn_scale != 0.0f && lyr.attn_scale != 1.0f);
+
+    const bool a_dram = (lyr.in_in_dram != 0u);
+    const bool b_dram = (lyr.src1_in_dram != 0u);
+    const bool out_dram = (lyr.out_in_dram != 0u);
+    const uint32_t a_rps = (a_dram && lyr.in_rows_per_stripe > 0u) ? lyr.in_rows_per_stripe : 1u;
+    const uint32_t a_stride = a_dram ? lyr.in_row_stride() : 0u;
+    const uint32_t b_rps = (b_dram && lyr.src1_rows_per_stripe > 0u) ? lyr.src1_rows_per_stripe : 1u;
+    const uint32_t b_stride = b_dram ? lyr.src1_row_stride() : 0u;
+    const uint32_t out_rps = (out_dram && lyr.out_rows_per_stripe > 0u) ? lyr.out_rows_per_stripe : 1u;
+    const uint32_t out_stride = out_dram ? lyr.out_row_stride() : 0u;
+    const uint32_t out_row_bytes = lyr.n_logical * 2u;
+    const uint32_t num_out_stripes = out_dram ? ((m_tot + out_rps - 1u) / out_rps) : m_tot;
+
+    const uint32_t s0 = (tile * num_out_stripes) / active;
+    const uint32_t s1 = ((tile + 1u) * num_out_stripes) / active;
+    if (s1 <= s0) {
+        if (out_dram && active > 1u) at_sync_active();
+        return out_dram;
+    }
+
+    uint32_t t3_in_addr = 0u, t3_in_bytes = 0u, t3_out_addr = 0u, t3_aux_addr = 0u, t3_aux_bytes = 0u;
+    tier3_partition_buf(out_dram ? out_stride : 0u, b_dram ? b_stride : 0u,
+                        t3_in_addr, t3_in_bytes, t3_out_addr, t3_aux_addr, t3_aux_bytes);
+    (void)t3_in_bytes;
+    const uint32_t b_buf = (b_dram && t3_aux_bytes >= b_stride) ? t3_aux_addr : AT_MODEL_X_TILED_ADDR;
+    uint32_t cached_a_s = 0xFFFFFFFFu;
+    uint32_t cached_b_s = 0xFFFFFFFFu;
+    const uint32_t b_row_elems = tb ? (hb * kh) : (hb * nh);
+    const uint32_t max_nb = 6144u; // 24 KiB in local_stage_addr + 24 KiB for L1 output stage
+
+    for (uint32_t os = s0; os < s1; ++os) {
+        const uint32_t r_start = os * out_rps;
+        const uint32_t r_end = (r_start + out_rps < m_tot) ? (r_start + out_rps) : m_tot;
+        if (out_dram) {
+            tier3_zero_tail(t3_out_addr, (r_end - r_start) * out_row_bytes, out_stride);
+        }
+        for (uint32_t r = r_start; r < r_end; ++r) {
+            const uint16_t *a16 = nullptr;
+            const float *a32 = nullptr;
+            if (a_dram) {
+                const uint32_t sa = r / a_rps;
+                const uint32_t lra = r - sa * a_rps;
+                if (sa != cached_a_s) {
+                    tier3_read_stripe(c, lyr.in_dram_base, a_stride, sa, t3_in_addr);
+                    cached_a_s = sa;
+                }
+                a16 = (const uint16_t *)(t3_in_addr + lra * (ha * kh) * 2u);
+            } else {
+                a32 = (const float *)lyr.input_l1_addr + r * (ha * kh);
+            }
+            const uint32_t b_row_base = (row_batched && m_per_v > 0u) ? ((r / m_per_v) * b_rows_per_v) : 0u;
+            for (uint32_t h = 0u; h < ha; ++h) {
+                const uint32_t bh = (h * hb) / ha;
+                if (tb) {
+                    for (uint32_t n = 0u; n < nh; ++n) {
+                        const uint32_t b_row = b_row_base + n;
+                        const uint16_t *b16 = nullptr;
+                        const float *b32 = nullptr;
+                        if (b_dram) {
+                            const uint32_t sb = b_row / b_rps;
+                            const uint32_t lrb = b_row - sb * b_rps;
+                            if (sb != cached_b_s) {
+                                tier3_read_stripe(c, lyr.src1_dram_base, b_stride, sb, b_buf);
+                                cached_b_s = sb;
+                            }
+                            b16 = (const uint16_t *)(b_buf + (lrb * b_row_elems + bh * kh) * 2u);
+                        } else {
+                            b32 = (const float *)lyr.src1_l1_addr + b_row * b_row_elems + bh * kh;
+                        }
+                        float dot = 0.0f;
+                        for (uint32_t k = 0u; k < kh; ++k) {
+                            const float va = a_dram ? at_bf16_to_f32(a16[h * kh + k]) : a32[h * kh + k];
+                            const float vb = b_dram ? at_bf16_to_f32(b16[k]) : b32[k];
+                            dot = q4_fma(va, vb, dot);
+                        }
+                        if (has_scale) dot = q4_mul(dot, lyr.attn_scale);
+                        if (out_dram) {
+                            ((uint16_t *)t3_out_addr)[(r - r_start) * lyr.n_logical + h * nh + n] = at_bh_pack_bf16(dot);
+                        } else {
+                            ((float *)local_stage_addr)[n] = dot;
+                        }
+                    }
+                    if (!out_dram) {
+                        const uint32_t dst_a = lyr.output_l1_addr + (r * lyr.n_logical + h * nh) * 4u;
+                        if (tile == 0u) {
+                            auto *d32 = (float *)dst_a;
+                            const auto *s32 = (const float *)local_stage_addr;
+                            for (uint32_t n = 0u; n < nh; ++n) d32[n] = s32[n];
+                            FENCE_L1();
+                        } else {
+                            FENCE_L1();
+                            noc_write_sync(c->root_coord, dst_a, local_stage_addr, nh * 4u);
+                        }
+                    }
+                } else {
+                    for (uint32_t n0 = 0u; n0 < nh; n0 += max_nb) {
+                        const uint32_t nb = (nh - n0 < max_nb) ? (nh - n0) : max_nb;
+                        auto *acc = (float *)local_stage_addr;
+                        for (uint32_t j = 0u; j < nb; ++j) acc[j] = 0.0f;
+                        for (uint32_t k = 0u; k < kh; ++k) {
+                            const float va = a_dram ? at_bf16_to_f32(a16[h * kh + k]) : a32[h * kh + k];
+                            const uint32_t b_row = b_row_base + k;
+                            const uint16_t *b16 = nullptr;
+                            const float *b32 = nullptr;
+                            if (b_dram) {
+                                const uint32_t sb = b_row / b_rps;
+                                const uint32_t lrb = b_row - sb * b_rps;
+                                if (sb != cached_b_s) {
+                                    tier3_read_stripe(c, lyr.src1_dram_base, b_stride, sb, b_buf);
+                                    cached_b_s = sb;
+                                }
+                                b16 = (const uint16_t *)(b_buf + (lrb * b_row_elems + bh * nh + n0) * 2u);
+                            } else {
+                                b32 = (const float *)lyr.src1_l1_addr + b_row * b_row_elems + bh * nh + n0;
+                            }
+                            for (uint32_t j = 0u; j < nb; ++j) {
+                                const float vb = b_dram ? at_bf16_to_f32(b16[j]) : b32[j];
+                                acc[j] = q4_fma(va, vb, acc[j]);
+                            }
+                        }
+                        if (has_scale) {
+                            for (uint32_t j = 0u; j < nb; ++j) acc[j] = q4_mul(acc[j], lyr.attn_scale);
+                        }
+                        if (out_dram) {
+                            auto *o16 = (uint16_t *)(t3_out_addr + ((r - r_start) * lyr.n_logical + h * nh + n0) * 2u);
+                            for (uint32_t j = 0u; j < nb; ++j) o16[j] = at_bh_pack_bf16(acc[j]);
+                        } else {
+                            const uint32_t dst_a = lyr.output_l1_addr + (r * lyr.n_logical + h * nh + n0) * 4u;
+                            if (tile == 0u) {
+                                auto *d32 = (float *)dst_a;
+                                for (uint32_t j = 0u; j < nb; ++j) d32[j] = acc[j];
+                                FENCE_L1();
+                            } else {
+                                FENCE_L1();
+                                noc_write_sync(c->root_coord, dst_a, local_stage_addr, nb * 4u);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (out_dram) {
+            tier3_write_stripe(c, lyr.out_dram_base, out_stride, os, t3_out_addr);
+        }
+    }
+    if (out_dram && active > 1u) at_sync_active();
+    return out_dram;
+}
+
+// Model-agnostic Tier-3 Gather / Embedding lookup across DRAM/L1 table & index sources.
+[[gnu::noinline, gnu::optimize("Os"), maybe_unused]] static bool run_gather_tier3(
+    uint32_t tile, uint32_t active, const volatile AuturboConfig *c,
+    const AtLayerDesc &lyr, uint32_t local_stage_addr) {
+    const uint32_t m_rows = lyr.m_logical;
+    const uint32_t c_dim = lyr.n_logical;
+    const uint32_t vocab = lyr.im2col_h_in ? lyr.im2col_h_in : lyr.k_logical;
+    const uint32_t idx_mode = lyr.gated_mode;
+    const bool out_dram = (lyr.out_in_dram != 0u);
+    const uint32_t out_rps = (out_dram && lyr.out_rows_per_stripe > 0u) ? lyr.out_rows_per_stripe : 1u;
+    const uint32_t out_stride = out_dram ? lyr.out_row_stride() : 0u;
+    const uint32_t out_row_bytes = c_dim * 2u;
+    const uint32_t num_out_stripes = out_dram ? ((m_rows + out_rps - 1u) / out_rps) : m_rows;
+
+    const uint32_t s0 = (tile * num_out_stripes) / active;
+    const uint32_t s1 = ((tile + 1u) * num_out_stripes) / active;
+    if (s1 <= s0) {
+        if (out_dram && active > 1u) at_sync_active();
+        return out_dram;
+    }
+
+    if (idx_mode == 2u) {
+        // Constant-index Gather along arbitrary axis: input is dynamic table [outer, src_dim, inner],
+        // aux holds dst_dim int32 indices.
+        const uint32_t src_dim = lyr.im2col_h_in ? lyr.im2col_h_in : 1u;
+        const uint32_t dst_dim = lyr.im2col_h_out ? lyr.im2col_h_out : 1u;
+        const uint32_t outer = lyr.batch_views ? lyr.batch_views : 1u;
+        const uint32_t inner = lyr.im2col_c_in ? lyr.im2col_c_in : 1u;
+        const bool last_axis = (inner == 1u) && (m_rows == outer) && (c_dim == dst_dim);
+        const uint32_t sub_rows = (!last_axis && c_dim > 0u && inner >= c_dim) ? (inner / c_dim) : 1u;
+        const bool tbl_dram = (lyr.in_in_dram != 0u);
+        const uint32_t tbl_rps = (tbl_dram && lyr.in_rows_per_stripe > 0u) ? lyr.in_rows_per_stripe : 1u;
+        const uint32_t tbl_stride = tbl_dram ? lyr.in_row_stride() : 0u;
+        const uint32_t idx_bytes_raw = dst_dim * 4u;
+        const uint32_t idx_read_b = at_align64((idx_bytes_raw >= 2048u) ? idx_bytes_raw : 2048u);
+        const uint32_t in_need = tbl_dram ? tbl_stride : 0u;
+        const uint32_t out_need = out_dram ? out_stride : 0u;
+        uint32_t aux_req = 0u;
+        if (lyr.aux_in_dram != 0u && AT_MODEL_TIER3_BUF_BYTES > in_need + out_need) {
+            const uint32_t avail_aux = AT_MODEL_TIER3_BUF_BYTES - in_need - out_need;
+            if (avail_aux >= idx_read_b) aux_req = idx_read_b;
+        }
+        uint32_t t3_in_addr = 0u, t3_in_bytes = 0u, t3_out_addr = 0u, t3_aux_addr = 0u, t3_aux_bytes = 0u;
+        tier3_partition_buf(out_need, aux_req, t3_in_addr, t3_in_bytes, t3_out_addr, t3_aux_addr, t3_aux_bytes);
+        const uint32_t idx_buf = (lyr.aux_in_dram != 0u)
+                                     ? ((t3_aux_bytes >= idx_read_b) ? t3_aux_addr : AT_MODEL_X_TILED_ADDR)
+                                     : lyr.aux_l1_addr;
+        if (lyr.aux_in_dram != 0u) {
+            tier3_read_aux(c, tile, lyr.aux_dram_base, 0u, idx_read_b, idx_buf);
+        }
+        const auto *cidx = (const int32_t *)idx_buf;
+        Tier3StripeCache tbl_cache{};
+        if (tbl_dram) {
+            tier3_cache_init(tbl_cache, t3_in_addr, t3_in_bytes, lyr.in_dram_base, tbl_stride);
+        }
+        for (uint32_t os = s0; os < s1; ++os) {
+            const uint32_t r_start = os * out_rps;
+            const uint32_t r_end = (r_start + out_rps < m_rows) ? (r_start + out_rps) : m_rows;
+            if (out_dram) {
+                tier3_zero_tail(t3_out_addr, (r_end - r_start) * out_row_bytes, out_stride);
+            }
+            for (uint32_t r = r_start; r < r_end; ++r) {
+                if (last_axis) {
+                    const uint16_t *t16 = nullptr;
+                    const float *t32 = nullptr;
+                    if (tbl_dram) {
+                        const uint32_t st = r / tbl_rps;
+                        const uint32_t lrt = r - st * tbl_rps;
+                        t16 = (const uint16_t *)(tier3_cache_get(c, tbl_cache, st) + lrt * src_dim * 2u);
+                    } else {
+                        t32 = (const float *)lyr.input_l1_addr + r * src_dim;
+                    }
+                    if (out_dram) {
+                        auto *o16 = (uint16_t *)(t3_out_addr + (r - r_start) * out_row_bytes);
+                        for (uint32_t d = 0u; d < dst_dim; ++d) {
+                            int32_t idx = cidx[d];
+                            if (idx < 0) idx = 0;
+                            if (uint32_t(idx) >= src_dim) idx = int32_t(src_dim - 1u);
+                            o16[d] = t16 ? t16[idx] : at_bh_pack_bf16(t32[idx]);
+                        }
+                    } else {
+                        const uint32_t dst_a = lyr.output_l1_addr + r * c_dim * 4u;
+                        const uint32_t stg_a = (tile == 0u) ? dst_a : (local_stage_addr + (dst_a & 15u));
+                        auto *dst32 = (float *)stg_a;
+                        for (uint32_t d = 0u; d < dst_dim; ++d) {
+                            int32_t idx = cidx[d];
+                            if (idx < 0) idx = 0;
+                            if (uint32_t(idx) >= src_dim) idx = int32_t(src_dim - 1u);
+                            dst32[d] = t16 ? at_bf16_to_f32(t16[idx]) : t32[idx];
+                        }
+                        if (tile != 0u) {
+                            FENCE_L1();
+                            noc_write_sync(c->root_coord, dst_a, stg_a, c_dim * 4u);
+                        }
+                    }
+                } else {
+                    const uint32_t sr = (sub_rows > 1u) ? (r % sub_rows) : 0u;
+                    const uint32_t tmp = (sub_rows > 1u) ? (r / sub_rows) : r;
+                    const uint32_t o = tmp / dst_dim;
+                    const uint32_t d = tmp - o * dst_dim;
+                    int32_t idx = cidx[d];
+                    if (idx < 0) idx = 0;
+                    if (uint32_t(idx) >= src_dim) idx = int32_t(src_dim - 1u);
+                    const uint32_t src_r = (o * src_dim + uint32_t(idx)) * sub_rows + sr;
+                    const uint16_t *t16 = nullptr;
+                    const float *t32 = nullptr;
+                    if (tbl_dram) {
+                        const uint32_t st = src_r / tbl_rps;
+                        const uint32_t lrt = src_r - st * tbl_rps;
+                        t16 = (const uint16_t *)(tier3_cache_get(c, tbl_cache, st) + lrt * c_dim * 2u);
+                    } else {
+                        t32 = (const float *)lyr.input_l1_addr + src_r * c_dim;
+                    }
+                    if (out_dram) {
+                        auto *o16 = (uint16_t *)(t3_out_addr + (r - r_start) * out_row_bytes);
+                        if (t16) {
+                            for (uint32_t i = 0u; i < c_dim; ++i) o16[i] = t16[i];
+                        } else {
+                            for (uint32_t i = 0u; i < c_dim; ++i) o16[i] = at_bh_pack_bf16(t32[i]);
+                        }
+                    } else {
+                        const uint32_t dst_a = lyr.output_l1_addr + r * c_dim * 4u;
+                        const uint32_t stg_a = (tile == 0u) ? dst_a : (local_stage_addr + (dst_a & 15u));
+                        auto *dst32 = (float *)stg_a;
+                        if (t16) {
+                            for (uint32_t i = 0u; i < c_dim; ++i) dst32[i] = at_bf16_to_f32(t16[i]);
+                        } else {
+                            for (uint32_t i = 0u; i < c_dim; ++i) dst32[i] = t32[i];
+                        }
+                        if (tile != 0u) {
+                            FENCE_L1();
+                            noc_write_sync(c->root_coord, dst_a, stg_a, c_dim * 4u);
+                        }
+                    }
+                }
+            }
+            if (!out_dram && tile == 0u) FENCE_L1();
+            if (out_dram) {
+                tier3_write_stripe(c, lyr.out_dram_base, out_stride, os, t3_out_addr);
+            }
+        }
+        if (out_dram && active > 1u) at_sync_active();
+        return out_dram;
+    }
+
+    const bool tbl_in_aux_dram = (lyr.aux_in_dram != 0u);
+    const bool tbl_in_aux_l1 = (!tbl_in_aux_dram) && (lyr.aux_l1_addr != 0u);
+    const bool tbl_from_aux = tbl_in_aux_dram || tbl_in_aux_l1;
+    const bool tbl_in_dram = (!tbl_from_aux) && (lyr.in_in_dram != 0u);
+    const bool idx_in_dram = tbl_from_aux ? (lyr.in_in_dram != 0u) : (lyr.src1_in_dram != 0u);
+
+    const uint32_t idx_base = tbl_from_aux ? lyr.in_dram_base : lyr.src1_dram_base;
+    const uint32_t idx_stride = idx_in_dram ? (tbl_from_aux ? lyr.in_row_stride() : lyr.src1_row_stride()) : 0u;
+    const uint32_t idx_rps =
+        idx_in_dram ? (tbl_from_aux ? (lyr.in_rows_per_stripe ? lyr.in_rows_per_stripe : 1u)
+                                    : (lyr.src1_rows_per_stripe ? lyr.src1_rows_per_stripe : 1u))
+                    : 1u;
+    const uint32_t idx_l1_addr = tbl_from_aux ? lyr.input_l1_addr : lyr.src1_l1_addr;
+    const uint32_t tbl_rps = (tbl_in_dram && lyr.in_rows_per_stripe > 0u) ? lyr.in_rows_per_stripe : 1u;
+    const uint32_t tbl_stride = tbl_in_dram ? lyr.in_row_stride() : 0u;
+
+    const bool aux_tbl_bf16 = tbl_in_aux_dram && (lyr.aux_dram_bytes == vocab * c_dim * 2u);
+    const uint32_t aux_row_bytes = c_dim * (aux_tbl_bf16 ? 2u : 4u);
+    const uint32_t aux_total_pad =
+        tbl_in_aux_dram ? at_align64((lyr.aux_dram_bytes >= 2048u) ? lyr.aux_dram_bytes : 2048u) : 0u;
+    const uint32_t aux_chunk_cap = at_align64((aux_row_bytes + 64u > 4096u) ? (aux_row_bytes + 64u) : 4096u);
+
+    uint32_t t3_in_addr = 0u, t3_in_bytes = 0u, t3_out_addr = 0u, t3_aux_addr = 0u, t3_aux_bytes = 0u;
+    tier3_partition_buf(out_dram ? out_stride : 0u, idx_in_dram ? idx_stride : 0u,
+                        t3_in_addr, t3_in_bytes, t3_out_addr, t3_aux_addr, t3_aux_bytes);
+    const uint32_t idx_buf = (idx_in_dram && t3_aux_bytes >= idx_stride) ? t3_aux_addr : AT_MODEL_X_TILED_ADDR;
+    uint32_t cached_idx_s = 0xFFFFFFFFu;
+    Tier3StripeCache tbl_cache{};
+    if (tbl_in_dram) {
+        tier3_cache_init(tbl_cache, t3_in_addr, t3_in_bytes, lyr.in_dram_base, tbl_stride);
+    }
+
+    for (uint32_t os = s0; os < s1; ++os) {
+        const uint32_t r_start = os * out_rps;
+        const uint32_t r_end = (r_start + out_rps < m_rows) ? (r_start + out_rps) : m_rows;
+        if (out_dram) {
+            tier3_zero_tail(t3_out_addr, (r_end - r_start) * out_row_bytes, out_stride);
+        }
+        for (uint32_t r = r_start; r < r_end; ++r) {
+            int32_t idx = 0;
+            if (idx_in_dram) {
+                const uint32_t si = r / idx_rps;
+                const uint32_t lri = r - si * idx_rps;
+                if (si != cached_idx_s) {
+                    tier3_read_stripe(c, idx_base, idx_stride, si, idx_buf);
+                    cached_idx_s = si;
+                }
+                const uint16_t raw = ((const uint16_t *)idx_buf)[lri];
+                idx = (idx_mode == 1u) ? int32_t(raw) : at_f32_floor_to_i32(at_bf16_to_f32(raw));
+            } else {
+                const uint32_t raw = ((const uint32_t *)idx_l1_addr)[r];
+                idx = (idx_mode == 1u) ? int32_t(raw) : at_f32_floor_to_i32(q4_float(raw));
+            }
+            if (idx < 0) idx = 0;
+            if (vocab > 0u && uint32_t(idx) >= vocab) idx = int32_t(vocab - 1u);
+
+            const uint16_t *t16 = nullptr;
+            const float *t32 = nullptr;
+            if (tbl_in_aux_dram) {
+                const uint32_t byte_off = uint32_t(idx) * aux_row_bytes;
+                uint32_t blk_off = byte_off & ~63u;
+                uint32_t rem = (aux_total_pad > blk_off) ? (aux_total_pad - blk_off) : 0u;
+                if (rem < 2048u) {
+                    blk_off = (aux_total_pad >= 2048u) ? ((aux_total_pad - 2048u) & ~63u) : 0u;
+                    rem = aux_total_pad - blk_off;
+                }
+                uint32_t chunk_b = (rem < aux_chunk_cap) ? rem : aux_chunk_cap;
+                if (chunk_b < 2048u) chunk_b = 2048u;
+                tier3_read_aux(c, tile, lyr.aux_dram_base, blk_off, chunk_b, t3_in_addr);
+                if (aux_tbl_bf16) t16 = (const uint16_t *)(t3_in_addr + (byte_off - blk_off));
+                else t32 = (const float *)(t3_in_addr + (byte_off - blk_off));
+            } else if (tbl_in_aux_l1) {
+                t32 = (const float *)lyr.aux_l1_addr + uint32_t(idx) * c_dim;
+            } else if (tbl_in_dram) {
+                const uint32_t st = uint32_t(idx) / tbl_rps;
+                const uint32_t lrt = uint32_t(idx) - st * tbl_rps;
+                t16 = (const uint16_t *)(tier3_cache_get(c, tbl_cache, st) + lrt * c_dim * 2u);
+            } else {
+                t32 = (const float *)lyr.input_l1_addr + uint32_t(idx) * c_dim;
+            }
+
+            if (out_dram) {
+                auto *o16 = (uint16_t *)(t3_out_addr + (r - r_start) * out_row_bytes);
+                if (t16) {
+                    for (uint32_t i = 0u; i < c_dim; ++i) o16[i] = t16[i];
+                } else {
+                    for (uint32_t i = 0u; i < c_dim; ++i) o16[i] = at_bh_pack_bf16(t32[i]);
+                }
+            } else {
+                const uint32_t dst_a = lyr.output_l1_addr + r * c_dim * 4u;
+                const uint32_t stg_a = (tile == 0u) ? dst_a : (local_stage_addr + (dst_a & 15u));
+                auto *dst32 = (float *)stg_a;
+                if (t16) {
+                    for (uint32_t i = 0u; i < c_dim; ++i) dst32[i] = at_bf16_to_f32(t16[i]);
+                } else {
+                    for (uint32_t i = 0u; i < c_dim; ++i) dst32[i] = t32[i];
+                }
+                if (tile != 0u) {
+                    FENCE_L1();
+                    noc_write_sync(c->root_coord, dst_a, stg_a, c_dim * 4u);
+                }
+            }
+        }
+        if (!out_dram && tile == 0u) FENCE_L1();
+        if (out_dram) {
+            tier3_write_stripe(c, lyr.out_dram_base, out_stride, os, t3_out_addr);
+        }
+    }
+    if (out_dram && active > 1u) at_sync_active();
+    return out_dram;
+}
+
 [[gnu::noinline, gnu::optimize("Os")]] static bool run_tier3_op(
     uint32_t tile, uint32_t active, const volatile AuturboConfig *c,
     const AtLayerDesc &lyr, uint32_t local_stage_addr) {
     at_fpu_dyn_dirty = true;
+    if constexpr (at_has_op(AT_KOP_LINEAR_FUSED)) {
+        if (lyr.op_kind == AT_KOP_LINEAR_FUSED) {
+            return run_linear_tier3_ws(tile, active, c, lyr, local_stage_addr);
+        }
+    }
+    if constexpr (at_has_op(AT_KOP_FLASH_ATTN)) {
+        if (lyr.op_kind == AT_KOP_FLASH_ATTN) {
+            return run_flash_attn_tier3(tile, active, c, lyr, local_stage_addr);
+        }
+    }
+    if constexpr (at_has_op(AT_KOP_NORM)) {
+        if (lyr.op_kind == AT_KOP_NORM) {
+            return run_norm_tier3(tile, active, c, lyr, local_stage_addr);
+        }
+    }
+    if constexpr (at_has_op(AT_KOP_ADARMS_NORM)) {
+        if (lyr.op_kind == AT_KOP_ADARMS_NORM) {
+            return run_adarms_norm_tier3(tile, active, c, lyr, local_stage_addr);
+        }
+    }
+    if constexpr (at_has_op(AT_KOP_ROPE)) {
+        if (lyr.op_kind == AT_KOP_ROPE) {
+            return run_rope_tier3(tile, active, c, lyr, local_stage_addr);
+        }
+    }
+    if constexpr (at_has_op(AT_KOP_SLICE)) {
+        if (lyr.op_kind == AT_KOP_SLICE) {
+            return run_slice_tier3(tile, active, c, lyr, local_stage_addr);
+        }
+    }
+    if constexpr (at_has_op(AT_KOP_TRANSPOSE)) {
+        if (lyr.op_kind == AT_KOP_TRANSPOSE) {
+            return run_transpose_tier3(tile, active, c, lyr, local_stage_addr);
+        }
+    }
+    if constexpr (at_has_op(AT_KOP_BMM)) {
+        if (lyr.op_kind == AT_KOP_BMM) {
+            return run_bmm_tier3(tile, active, c, lyr, local_stage_addr);
+        }
+    }
+    if constexpr (at_has_op(AT_KOP_GATHER)) {
+        if (lyr.op_kind == AT_KOP_GATHER) {
+            return run_gather_tier3(tile, active, c, lyr, local_stage_addr);
+        }
+    }
     if constexpr (at_has_op(AT_KOP_CONV2D_STREAM)) {
         if (lyr.op_kind == AT_KOP_CONV2D_STREAM) {
             return run_conv2d_stream(tile, active, c, lyr, local_stage_addr);
@@ -5893,6 +9862,8 @@ struct Tier3SubSplit {
 
 #endif // AT_MODEL_HAS_TIER3_ACT
 
+static uint64_t at_last_run_cycles;
+
 [[gnu::noinline]] static void op_run_model(uint32_t dma_in_flag, uint32_t loop_arg) {
     const volatile AuturboConfig *c = at_cfg();
     const uint32_t tile = c->tile_idx;
@@ -5901,6 +9872,8 @@ struct Tier3SubSplit {
         return;
     }
     const uint32_t loops = (loop_arg > 0u) ? loop_arg : 1u;
+    uint64_t run_cyc64 = 0ULL;
+    uint32_t run_last_clk = wall_clock();
 
     // Optional zero-BAR0 host DMA input fetch on Tile 0 (Design (A) global-landed guarded).
     if constexpr (AT_MODEL_INPUT_IN_DRAM == 0u) {
@@ -5989,17 +9962,44 @@ struct Tier3SubSplit {
 
         // Prefetch layer 0 from GDDR6 DRAM on NoC0 immediately if layer 0 is DRAM-streamed.
         maybe_prefetch_dram_layer(0u);
+#if AT_MODEL_LAYERS_IN_DRAM
+        uint32_t desc_cached_blk = 0xFFFFFFFFu;
+        constexpr uint32_t AT_LAYER_DESC_CACHE_ADDR = 0x01F000u;
+        static_assert(AT_LAYER_DESC_CACHE_ADDR + 16u * sizeof(AtLayerDesc) <= AT_FAIL_SLOTS_ADDR,
+                      "layer desc cache fits in free AT_CTRL tail");
+#endif
 
     for (uint32_t l = 0u; l < AT_MODEL_NUM_LAYERS; ++l) {
         const uint32_t lt0 = wall_clock();
+        if (!tile) {
+            run_cyc64 += uint64_t(uint32_t(lt0 - run_last_clk));
+            run_last_clk = lt0;
+        }
+#if AT_MODEL_LAYERS_IN_DRAM
+        const uint32_t desc_blk = l >> 4;
+        if (desc_blk != desc_cached_blk) {
+            const uint32_t l0 = desc_blk << 4;
+            const uint32_t cnt = (AT_MODEL_NUM_LAYERS - l0 < 16u) ? (AT_MODEL_NUM_LAYERS - l0) : 16u;
+            const uint32_t raw_b = cnt * uint32_t(sizeof(AtLayerDesc));
+            const uint32_t rd_b = (raw_b >= 2048u) ? raw_b : 2048u;
+            tier3_read_aux(c, tile, AT_MODEL_LAYERS_DRAM_BASE, l0 * uint32_t(sizeof(AtLayerDesc)), rd_b,
+                           AT_LAYER_DESC_CACHE_ADDR);
+            desc_cached_blk = desc_blk;
+        }
+        const AtLayerDesc &lyr = reinterpret_cast<const AtLayerDesc *>(AT_LAYER_DESC_CACHE_ADDR)[l & 15u];
+#else
         const AtLayerDesc &lyr = AT_MODEL_LAYERS[l];
+#endif
 
 #if AT_MODEL_HAS_TIER3_ACT
         const bool is_tier3_step =
             (lyr.op_kind == AT_KOP_CONV2D_STREAM) ||
             (lyr.op_kind == AT_KOP_FOCUS_S2D) ||
+            (lyr.op_kind == AT_KOP_SLICE) ||
+            (lyr.op_kind == AT_KOP_TRANSPOSE) ||
             (lyr.in_in_dram != 0u) || (lyr.out_in_dram != 0u) ||
-            (lyr.src1_in_dram != 0u) || (lyr.res_in_dram != 0u);
+            (lyr.src1_in_dram != 0u) || (lyr.src2_in_dram != 0u) ||
+            (lyr.res_in_dram != 0u) || (lyr.aux_in_dram != 0u);
         if (!is_tier3_step && lyr.dram_base_offset == 0xFFFFFFFFu && lyr.op_kind != AT_KOP_DRAM_LOAD) {
             maybe_prefetch_dram_layer(l + 1u);
         }
@@ -6010,11 +10010,9 @@ struct Tier3SubSplit {
                     prefetched_dram_layer = 0xFFFFFFFFu;
                 }
             }
-            if (lyr.op_kind == AT_KOP_CONV2D_STREAM) {
-                last_xt_src = 0u;
-                last_xt_mg = 0u;
-                last_xt_bias = 0u;
-            }
+            last_xt_src = 0u;
+            last_xt_mg = 0u;
+            last_xt_bias = 0u;
             if (run_tier3_op(tile, active, c, lyr, local_stage_addr)) {
                 if (!tile && l < AT_MAX_PROFILE_LAYERS) {
                     const uint32_t dt = wall_clock() - lt0;
@@ -6282,9 +10280,13 @@ struct Tier3SubSplit {
                 const uint32_t xt_out_bytes = nxt_mg * nxt_kt * nxt_nt * 32u;
 
                 if (row_ag_done) {
+#if AT_MODEL_LAYERS_IN_DRAM == 0u
                     const bool need_cross_row_fence =
                         (lyr.residual_l1_addr != 0u || lyr.shared_pack == 0u) &&
                         (l + 1u < AT_MODEL_NUM_LAYERS && AT_MODEL_LAYERS[l + 1u].row_local_allgather == 0u);
+#else
+                    const bool need_cross_row_fence = (lyr.residual_l1_addr != 0u || lyr.shared_pack == 0u);
+#endif
                     if (need_cross_row_fence && active > 1u) {
                         at_sync_active();
                     }
@@ -6614,7 +10616,7 @@ struct Tier3SubSplit {
             }
         } else if (lyr.op_kind == AT_KOP_GATED_ACT) {
             if constexpr (at_has_l1_op(AT_KOP_GATED_ACT)) {
-            if (lyr.in_hs != 0u || lyr.src1_hs != 0u || lyr.out_hs != 0u) {
+            if (lyr.in_hs != 0u || lyr.src1_hs != 0u || lyr.out_hs != 0u || lyr.gated_mode == AT_GATED_SOFTMAX) {
                 const uint32_t r0 = (tile * lyr.m_logical) / active;
                 const uint32_t r1 = ((tile + 1u) * lyr.m_logical) / active;
                 const uint32_t n = lyr.n_logical;
@@ -6626,18 +10628,7 @@ struct Tier3SubSplit {
                     float *dst = (lyr.out_hs != 0u)
                                      ? ((float *)lyr.output_l1_addr + (r - r0) * n)
                                      : ((tile == 0u) ? ((float *)lyr.output_l1_addr + r * n) : (float *)local_stage_addr);
-                    for (uint32_t i = 0u; i < n; ++i) {
-                        const float va = a[ra * n + i], vb = b[rb * n + i];
-                        float y = va;
-                        if (lyr.gated_mode == 1u) y = q4_mul(q4_silu(va), vb);
-                        else if (lyr.gated_mode == 2u) y = q4_mul(at_gelu_tanh(va), vb);
-                        else if (lyr.gated_mode == 3u) y = q4_mul(va, vb);
-                        else if (lyr.gated_mode == 4u) y = q4_add(va, vb);
-                        else if (lyr.gated_mode == 5u) y = (va > 0.0f) ? va : 0.0f;
-                        else if (lyr.gated_mode == 6u) y = q4_silu(va);
-                        else if (lyr.gated_mode == 7u) y = at_gelu_tanh(va);
-                        dst[i] = y;
-                    }
+                    at_gated_act_slice(a + ra * n, b + rb * n, dst, 0u, n, lyr.gated_mode);
                     if (lyr.out_hs == 0u && tile != 0u) {
                         FENCE_L1();
                         noc_write_sync(c->root_coord, lyr.output_l1_addr + r * n * 4u, local_stage_addr, n * 4u);
@@ -6888,6 +10879,9 @@ struct Tier3SubSplit {
     }
 
     if (!tile) {
+        const uint32_t end_clk = wall_clock();
+        run_cyc64 += uint64_t(uint32_t(end_clk - run_last_clk));
+        at_last_run_cycles = run_cyc64;
         at_status()->layers_executed = AT_MODEL_NUM_LAYERS * loops;
     }
 }
@@ -6993,7 +10987,13 @@ extern "C" void brisc_main() {
 
         waypoint(0x50u);
         if (!tile) {
-            at_status()->total_cycles = wall_clock() - t0;
+            if (op == AT_OP_RUN_MODEL) {
+                at_status()->total_cycles = uint32_t(at_last_run_cycles);
+                at_status()->total_cycles_hi = uint32_t(at_last_run_cycles >> 32);
+            } else {
+                at_status()->total_cycles = wall_clock() - t0;
+                at_status()->total_cycles_hi = 0u;
+            }
             FENCE_L1();
             at_status()->done_seq = seq;
             FENCE_L1();

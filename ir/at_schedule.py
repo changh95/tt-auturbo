@@ -213,6 +213,28 @@ class FusedLayerPlan:
     conv_dh: int = 1
     conv_dw: int = 1
     post_res_act: bool = False
+    src2_in_dram: bool = False
+    src2_dram_base: int = 0
+    src2_dram_row_stride: int = 0
+    src2_dram_rows_per_stripe: int = 1
+    aux_in_dram: bool = False
+    aux_dram_base: int = 0
+    aux_dram_bytes: int = 0
+    aux_param: Optional[str] = None
+    aux_param2: Optional[str] = None
+    rope_style: str = "THETA"
+    slice_dim: int = 0
+    slice_start: int = 0
+    slice_len: int = 0
+    slice_src_rows: int = 0
+    slice_src_cols: int = 0
+    transpose_perm: List[int] = field(default_factory=list)
+    transpose_in_shape: List[int] = field(default_factory=list)
+    scalar_const: float = 0.0
+    scalar_const2: float = 0.0
+    src1_rows: int = 0
+    src1_cols: int = 0
+    batch_views: int = 1
 
 
 @dataclass
@@ -245,6 +267,9 @@ class ATSchedule:
     output_dram_row_stride: int = 0
     output_dram_rows_per_stripe: int = 1
     dram_act_total_bytes: int = 0
+    const_param_slots: List[Dict[str, Any]] = field(default_factory=list)
+    tier3_inputs: List[Dict[str, Any]] = field(default_factory=list)
+    tier3_outputs: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize the schedule to a JSON-compatible dictionary."""
@@ -276,6 +301,28 @@ class ATSchedule:
             ld["conv_dh"] = int(ld.get("conv_dh", 1))
             ld["conv_dw"] = int(ld.get("conv_dw", 1))
             ld["post_res_act"] = bool(ld.get("post_res_act", False))
+            ld["src2_in_dram"] = bool(ld.get("src2_in_dram", False))
+            ld["src2_dram_base"] = int(ld.get("src2_dram_base", 0))
+            ld["src2_dram_row_stride"] = int(ld.get("src2_dram_row_stride", 0))
+            ld["src2_dram_rows_per_stripe"] = int(ld.get("src2_dram_rows_per_stripe", 1))
+            ld["aux_in_dram"] = bool(ld.get("aux_in_dram", False))
+            ld["aux_dram_base"] = int(ld.get("aux_dram_base", 0))
+            ld["aux_dram_bytes"] = int(ld.get("aux_dram_bytes", 0))
+            ld["aux_param"] = ld.get("aux_param", None)
+            ld["aux_param2"] = ld.get("aux_param2", None)
+            ld["rope_style"] = str(ld.get("rope_style", "THETA"))
+            ld["slice_dim"] = int(ld.get("slice_dim", 0))
+            ld["slice_start"] = int(ld.get("slice_start", 0))
+            ld["slice_len"] = int(ld.get("slice_len", 0))
+            ld["slice_src_rows"] = int(ld.get("slice_src_rows", 0))
+            ld["slice_src_cols"] = int(ld.get("slice_src_cols", 0))
+            ld["transpose_perm"] = [int(x) for x in ld.get("transpose_perm", [])]
+            ld["transpose_in_shape"] = [int(x) for x in ld.get("transpose_in_shape", [])]
+            ld["scalar_const"] = float(ld.get("scalar_const", 0.0))
+            ld["scalar_const2"] = float(ld.get("scalar_const2", 0.0))
+            ld["src1_rows"] = int(ld.get("src1_rows", 0))
+            ld["src1_cols"] = int(ld.get("src1_cols", 0))
+            ld["batch_views"] = int(ld.get("batch_views", 1))
             layers.append(FusedLayerPlan(**ld))
         return cls(
             model_name=d["model_name"],
@@ -304,6 +351,9 @@ class ATSchedule:
             output_dram_row_stride=int(d.get("output_dram_row_stride", 0)),
             output_dram_rows_per_stripe=int(d.get("output_dram_rows_per_stripe", 1)),
             dram_act_total_bytes=int(d.get("dram_act_total_bytes", 0)),
+            const_param_slots=[dict(s) for s in d.get("const_param_slots", [])],
+            tier3_inputs=[dict(s) for s in d.get("tier3_inputs", [])],
+            tier3_outputs=[dict(s) for s in d.get("tier3_outputs", [])],
         )
 
     def save(self, path: Path) -> None:

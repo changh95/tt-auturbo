@@ -968,12 +968,44 @@ def _resolve_port_dram_base(
     return 0, False
 
 
-def _resolve_port_int(lyr: Any, port_names: Sequence[str], fallback_name: str) -> int:
+def _resolve_port_int(
+    lyr: Any,
+    port_names: Sequence[str],
+    fallback_name: str,
+    default_val: int = 0,
+) -> int:
     port_val = _get_first_opt_int(lyr, port_names)
     if port_val is not None:
         return port_val
     layer_val = _get_first_opt_int(lyr, (fallback_name,))
-    return layer_val if layer_val is not None else 0
+    return layer_val if layer_val is not None else default_val
+
+
+_GATED_ACT_UNARY_MODES = frozenset(
+    {
+        "RELU",
+        "SILU",
+        "GELU",
+        "SIGMOID",
+        "SOFTMAX",
+        "RSQRT",
+        "RCP",
+        "EXP",
+        "LOG",
+        "TANH",
+        "SQUARE",
+        "SCALE",
+        "ADD_CONST",
+        "CLAMP",
+        "NEG",
+    }
+)
+
+
+def _is_gated_act_unary_mode(mode: Any) -> bool:
+    if not isinstance(mode, str):
+        return False
+    return mode.strip().upper() in _GATED_ACT_UNARY_MODES
 
 
 def verify_schedule(
@@ -1505,6 +1537,103 @@ def verify_schedule_python(
                     f"Tier3RowStripeSpec {label} DRAM address span or tile stripe product overflows u64",
                 )
 
+    # Wave-2 Tier-3 GDDR6 slot lists: const_param_slots, tier3_inputs, tier3_outputs.
+    slot_groups = (
+        ("const_param", getattr(schedule, "const_param_slots", None) or []),
+        ("tier3_input", getattr(schedule, "tier3_inputs", None) or []),
+        ("tier3_output", getattr(schedule, "tier3_outputs", None) or []),
+    )
+    for slot_kind, slot_list in slot_groups:
+        for idx, item in enumerate(slot_list):
+            if not isinstance(item, dict) and not hasattr(item, "dram_base"):
+                fail(1, "TIER3_ROW_STRIPE_MALFORMED", f"Malformed {slot_kind} slot entry: {item!r}")
+                continue
+            label = str(
+                _get_field(item, "name", "")
+                or _get_field(item, "tensor_name", "")
+                or _get_field(item, "param_name", "")
+                or f"{slot_kind}_{idx}"
+            )
+            d_base_opt = _get_first_opt_int(item, ("dram_base", "base"))
+            d_stride_opt = _get_first_opt_int(item, ("row_stride",))
+            d_rps_opt = _get_first_opt_int(item, ("rows_per_stripe",))
+            n_rows_opt = _get_first_opt_int(item, ("num_rows",))
+            n_cols_opt = _get_first_opt_int(item, ("num_cols",))
+            n_ch_opt = _get_first_opt_int(item, ("channels",))
+
+            d_base = d_base_opt if d_base_opt is not None else 0
+            d_stride = d_stride_opt if d_stride_opt is not None else 0
+            d_rps = d_rps_opt if d_rps_opt is not None else 1
+            n_rows = n_rows_opt if n_rows_opt is not None else 0
+            n_cols = n_cols_opt if n_cols_opt is not None else 0
+            n_ch = n_ch_opt if n_ch_opt is not None else 0
+
+            dims_bad = (
+                d_rps < 1
+                or n_rows < 0
+                or n_cols < 0
+                or n_ch < 0
+                or (n_rows == 0 and (n_cols > 0 or n_ch > 0))
+                or sched_active_l1 == 0
+                or sched_active_l1 > usable_tiles_l1
+            )
+            if dims_bad:
+                fail(
+                    1,
+                    "TIER3_ROW_STRIPE_INVALID_DIMS",
+                    f"Tier3SlotDesc {label} ({slot_kind}) invalid dims "
+                    f"(num_rows={n_rows}, num_cols={n_cols}, channels={n_ch}, rows_per_stripe={d_rps}, active_tiles={sched_active_l1})",
+                )
+            align_bad = (
+                d_base < 0
+                or hw_dmin <= 0
+                or hw_dalign <= 0
+                or d_stride < hw_dmin
+                or (d_stride % hw_dalign) != 0
+                or (d_base % hw_dalign) != 0
+            )
+            if align_bad:
+                fail(
+                    1,
+                    "TIER3_ROW_STRIPE_SYS1419_OR_ALIGN",
+                    f"Tier3SlotDesc {label} ({slot_kind}) violates SYS-1419 >= {hw_dmin} B or {hw_dalign}-byte alignment "
+                    f"(row_stride={d_stride}, dram_base=0x{d_base:x})",
+                )
+            if n_rows > 0:
+                h_rows = n_rows
+                w_eff = n_cols if n_cols > 0 else 1
+                c_eff = n_ch if n_ch > 0 else 1
+                row_bytes = w_eff * c_eff * 2
+            else:
+                h_rows = max(1, d_rps)
+                row_bytes = 2
+            if d_rps >= 1 and d_stride >= 0:
+                stripe_payload = d_rps * row_bytes
+                if stripe_payload > _U64_MAX or stripe_payload > d_stride:
+                    fail(
+                        1,
+                        "TIER3_ROW_STRIPE_ROW_OVERFLOW",
+                        f"Tier3SlotDesc {label} ({slot_kind}) rows_per_stripe ({d_rps}) * row_bytes ({row_bytes}) "
+                        f"exceeds row_stride ({d_stride})",
+                    )
+            if d_base >= 0 and effective_weight_dram_end > 0 and d_base < effective_weight_dram_end:
+                fail(
+                    1,
+                    "TIER3_ROW_STRIPE_WEIGHT_OVERLAP",
+                    f"Tier3SlotDesc {label} ({slot_kind}) dram_base 0x{d_base:x} "
+                    f"overlaps weight DRAM [0, 0x{effective_weight_dram_end:x})",
+                )
+            if h_rows >= 1 and d_rps >= 1 and d_base >= 0 and d_stride >= 0:
+                num_stripes = ceil_div_pos(h_rows, d_rps)
+                per_ch = ceil_div_pos(num_stripes, BH_DRAM_CHANNELS)
+                ch_span = per_ch * d_stride
+                if ch_span > _U64_MAX or (d_base + ch_span) > _U64_MAX or (sched_active_l1 * num_stripes) > _U64_MAX:
+                    fail(
+                        1,
+                        "TIER3_ROW_STRIPE_ADDR_OVERFLOW",
+                        f"Tier3SlotDesc {label} ({slot_kind}) DRAM address span or tile stripe product overflows u64",
+                    )
+
     # Verify per-layer L1 buffer addresses reside inside the unified [scratch_base .. trisc0_base) data arena.
     lay = spec.l1_layout_defaults
     arena_lo, arena_hi = lay["scratch_base"], lay["trisc0_base"]
@@ -1515,7 +1644,9 @@ def verify_schedule_python(
         in_in_dram = bool(getattr(lyr, "in_in_dram", False))
         out_in_dram = bool(getattr(lyr, "out_in_dram", False))
         src1_in_dram = bool(getattr(lyr, "src1_in_dram", False))
+        src2_in_dram = bool(getattr(lyr, "src2_in_dram", False))
         res_in_dram = bool(getattr(lyr, "res_in_dram", False))
+        aux_in_dram = bool(getattr(lyr, "aux_in_dram", False))
 
         if (not in_in_dram) and not (scratch_lo <= lyr.input_l1_addr < scratch_hi):
             fail(1, "LAYER_INPUT_ADDR", f"Layer {lyr.name} input_l1_addr 0x{lyr.input_l1_addr:x} outside scratch")
@@ -1557,12 +1688,12 @@ def verify_schedule_python(
                 fail(1, "LAYER_RESIDUAL_CLOBBER", f"Layer {lyr.name} DRAM residual overlaps output 0x{out_b:x}")
         if (not src1_in_dram) and lyr.src1_l1_addr != 0 and not (scratch_lo <= lyr.src1_l1_addr < scratch_hi):
             fail(1, "LAYER_SRC1_ADDR", f"Layer {lyr.name} src1_l1_addr outside scratch")
-        if lyr.src2_l1_addr != 0 and not (scratch_lo <= lyr.src2_l1_addr < scratch_hi):
+        if (not src2_in_dram) and lyr.src2_l1_addr != 0 and not (scratch_lo <= lyr.src2_l1_addr < scratch_hi):
             fail(1, "LAYER_SRC2_ADDR", f"Layer {lyr.name} src2_l1_addr outside scratch")
         if lyr.bias_l1_bytes > 0:
             if not (handoff_lo <= lyr.bias_l1_addr and lyr.bias_l1_addr + lyr.bias_l1_bytes <= handoff_hi):
                 fail(1, "LAYER_BIAS_ADDR", f"Layer {lyr.name} bias outside handoff L1 region")
-        if lyr.aux_l1_bytes > 0:
+        if (not aux_in_dram) and lyr.aux_l1_bytes > 0:
             if not (handoff_lo <= lyr.aux_l1_addr and lyr.aux_l1_addr + lyr.aux_l1_bytes <= handoff_hi):
                 fail(1, "LAYER_AUX_ADDR", f"Layer {lyr.name} aux table outside handoff L1 region")
         for sh in lyr.shards:
@@ -2100,7 +2231,9 @@ def verify_schedule_python(
         in_in_dram = bool(getattr(lyr, "in_in_dram", False))
         out_in_dram = bool(getattr(lyr, "out_in_dram", False))
         src1_in_dram = bool(getattr(lyr, "src1_in_dram", False))
+        src2_in_dram = bool(getattr(lyr, "src2_in_dram", False))
         res_in_dram = bool(getattr(lyr, "res_in_dram", False))
+        aux_in_dram = bool(getattr(lyr, "aux_in_dram", False))
 
         # Tier-3 DRAM row-stripe SYS-1419 & alignment checks on ANY op with DRAM activation ports.
         dram_ports = (
@@ -2111,6 +2244,7 @@ def verify_schedule_python(
                 ("in_row_stride", "in_dram_row_stride", "in_dram_stride"),
                 ("in_rows_per_stripe", "in_dram_rows_per_stripe", "in_dram_rps"),
                 lyr.input_l1_addr,
+                0,
             ),
             (
                 "out",
@@ -2119,6 +2253,7 @@ def verify_schedule_python(
                 ("out_row_stride", "out_dram_row_stride", "out_dram_stride"),
                 ("out_rows_per_stripe", "out_dram_rows_per_stripe", "out_dram_rps"),
                 lyr.output_l1_addr,
+                0,
             ),
             (
                 "src1",
@@ -2127,6 +2262,16 @@ def verify_schedule_python(
                 ("src1_row_stride", "src1_dram_row_stride", "src1_dram_stride"),
                 ("src1_rows_per_stripe", "src1_dram_rows_per_stripe", "src1_dram_rps"),
                 lyr.src1_l1_addr,
+                0,
+            ),
+            (
+                "src2",
+                src2_in_dram,
+                ("src2_dram_base", "src2_dram_addr"),
+                ("src2_row_stride", "src2_dram_row_stride", "src2_dram_stride"),
+                ("src2_rows_per_stripe", "src2_dram_rows_per_stripe", "src2_dram_rps"),
+                lyr.src2_l1_addr,
+                1,
             ),
             (
                 "res",
@@ -2135,28 +2280,41 @@ def verify_schedule_python(
                 ("res_row_stride", "res_dram_row_stride", "res_dram_stride"),
                 ("res_rows_per_stripe", "res_dram_rows_per_stripe", "res_dram_rps"),
                 lyr.residual_l1_addr,
+                0,
             ),
         )
-        for port_name, enabled, base_names, stride_names, rps_names, l1_addr in dram_ports:
+        for port_name, enabled, base_names, stride_names, rps_names, l1_addr, default_rps in dram_ports:
             if not enabled:
                 continue
             d_base, _ = _resolve_port_dram_base(lyr, base_names, l1_addr)
-            d_stride = _resolve_port_int(lyr, stride_names, "row_stride")
-            d_rps = _resolve_port_int(lyr, rps_names, "rows_per_stripe")
+            d_stride = _resolve_port_int(lyr, stride_names, "row_stride", 0)
+            d_rps = _resolve_port_int(lyr, rps_names, "rows_per_stripe", default_rps)
+            port_bad = False
             if d_rps < 1:
+                port_bad = True
                 fail(
                     4,
                     "TIER3_LAYER_ROWS_PER_STRIPE_INVALID",
                     f"Layer {lyr.name} ({lyr.op_kind}) {port_name}_rows_per_stripe={d_rps} must be >= 1",
                 )
             if hw_dalign <= 0 or d_stride < hw_dmin or (d_stride % hw_dalign) != 0:
+                port_bad = True
                 fail(
                     4,
                     "TIER3_LAYER_ROW_STRIDE_INVALID",
                     f"Layer {lyr.name} ({lyr.op_kind}) {port_name}_row_stride={d_stride} "
                     f"must be >= {hw_dmin} B (SYS-1419) and {hw_dalign}-byte aligned",
                 )
+            elif d_rps >= 1 and ((d_rps * 2) > _U64_MAX or (d_rps * 2) > d_stride):
+                port_bad = True
+                fail(
+                    4,
+                    "TIER3_LAYER_ROW_STRIDE_INVALID",
+                    f"Layer {lyr.name} ({lyr.op_kind}) {port_name}_rows_per_stripe ({d_rps}) * 2 "
+                    f"exceeds {port_name}_row_stride ({d_stride})",
+                )
             if d_base < 0 or hw_dalign <= 0 or (d_base % hw_dalign) != 0:
+                port_bad = True
                 fail(
                     4,
                     "TIER3_LAYER_DRAM_BASE_UNALIGNED",
@@ -2164,30 +2322,75 @@ def verify_schedule_python(
                     f"must be non-negative and {hw_dalign}-byte aligned",
                 )
             if effective_weight_dram_end > 0 and d_base >= 0 and d_base < effective_weight_dram_end:
+                port_bad = True
                 fail(
                     4,
                     "TIER3_LAYER_WEIGHT_DRAM_OVERLAP",
                     f"Layer {lyr.name} ({lyr.op_kind}) {port_name}_dram_base 0x{d_base:x} "
                     f"overlaps weight DRAM [0, 0x{effective_weight_dram_end:x})",
                 )
+            if not port_bad:
+                h_est = max(1, lyr.m_logical)
+                num_stripes = ceil_div_pos(h_est, d_rps)
+                per_ch = ceil_div_pos(num_stripes, BH_DRAM_CHANNELS)
+                ch_span = per_ch * d_stride
+                if ch_span > _U64_MAX or (d_base + ch_span) > _U64_MAX or (sched_active_l1 * num_stripes) > _U64_MAX:
+                    fail(
+                        4,
+                        "TIER3_LAYER_ROW_STRIDE_INVALID",
+                        f"Layer {lyr.name} ({lyr.op_kind}) {port_name} DRAM address span overflows u64",
+                    )
+
+        if aux_in_dram:
+            aux_base = int(getattr(lyr, "aux_dram_base", 0))
+            aux_bytes = int(getattr(lyr, "aux_dram_bytes", 0))
+            if aux_base < 0 or hw_dalign <= 0 or (aux_base % hw_dalign) != 0:
+                fail(
+                    4,
+                    "TIER3_LAYER_DRAM_BASE_UNALIGNED",
+                    f"Layer {lyr.name} ({lyr.op_kind}) aux_dram_base={aux_base} "
+                    f"must be non-negative and {hw_dalign}-byte aligned",
+                )
+            if effective_weight_dram_end > 0 and aux_base >= 0 and aux_base < effective_weight_dram_end:
+                fail(
+                    4,
+                    "TIER3_LAYER_WEIGHT_DRAM_OVERLAP",
+                    f"Layer {lyr.name} ({lyr.op_kind}) aux_dram_base 0x{aux_base:x} "
+                    f"overlaps weight DRAM [0, 0x{effective_weight_dram_end:x})",
+                )
+            if aux_bytes < 0 or (aux_base >= 0 and (aux_base + aux_bytes) > _U64_MAX):
+                fail(
+                    4,
+                    "TIER3_LAYER_AUX_BYTES_INVALID",
+                    f"Layer {lyr.name} ({lyr.op_kind}) aux_dram_bytes={aux_bytes} must be >= 0 and not overflow u64",
+                )
 
         if lyr.op_kind == "ROPE":
             if lyr.num_q_heads <= 0 or lyr.head_dim <= 0 or (lyr.head_dim % 2) != 0:
                 fail(4, "ROPE_INVALID_SHAPE", f"Layer {lyr.name} invalid RoPE heads/dim")
-            if lyr.aux_l1_bytes < lyr.m_logical * lyr.head_dim * 4:
+            bv = max(1, int(getattr(lyr, "batch_views", 1)))
+            seq_per_view = (lyr.m_logical // bv) if (bv > 1 and lyr.m_logical > 0 and (lyr.m_logical % bv) == 0) else lyr.m_logical
+            rope_style_up = str(getattr(lyr, "rope_style", "THETA") or "THETA").strip().upper()
+            has_alt_cos_sin = (
+                aux_in_dram
+                or src1_in_dram
+                or src2_in_dram
+                or (rope_style_up != "THETA" and rope_style_up != "" and lyr.src1_l1_addr != 0)
+            )
+            if (not has_alt_cos_sin) and lyr.aux_l1_bytes < seq_per_view * lyr.head_dim * 4:
                 fail(4, "ROPE_AUX_TOO_SMALL", f"Layer {lyr.name} RoPE table smaller than seq*head_dim*4")
             continue
         if lyr.op_kind == "BMM":
             if lyr.num_q_heads <= 0 or lyr.num_kv_heads <= 0 or (lyr.num_q_heads % lyr.num_kv_heads) != 0:
                 fail(4, "BMM_INVALID_HEADS", f"Layer {lyr.name} invalid BMM heads ha={lyr.num_q_heads} hb={lyr.num_kv_heads}")
-            if lyr.src1_l1_addr == 0:
-                fail(4, "BMM_MISSING_SRC1", f"Layer {lyr.name} BMM missing RHS tensor L1 address")
+            if (not src1_in_dram) and lyr.src1_l1_addr == 0:
+                fail(4, "BMM_MISSING_SRC1", f"Layer {lyr.name} BMM missing RHS tensor address")
             continue
         if lyr.op_kind == "FLASH_ATTN":
             if lyr.num_q_heads <= 0 or lyr.num_kv_heads <= 0 or (lyr.num_q_heads % lyr.num_kv_heads) != 0:
                 fail(4, "ATTN_INVALID_GQA", f"Layer {lyr.name} invalid GQA heads hq={lyr.num_q_heads} hkv={lyr.num_kv_heads}")
-            if lyr.src1_l1_addr == 0 or lyr.src2_l1_addr == 0:
-                fail(4, "ATTN_MISSING_KV", f"Layer {lyr.name} FLASH_ATTN missing K/V L1 address")
+            if ((not src1_in_dram) and lyr.src1_l1_addr == 0) or ((not src2_in_dram) and lyr.src2_l1_addr == 0):
+                fail(4, "ATTN_MISSING_KV", f"Layer {lyr.name} FLASH_ATTN missing K/V address")
             continue
         if lyr.op_kind == "FOCUS_S2D":
             if (
@@ -2223,6 +2426,70 @@ def verify_schedule_python(
                     f"Layer {lyr.name} FOCUS_S2D m_logical={lyr.m_logical} != h_out*w_out",
                 )
             continue
+        if lyr.op_kind == "SLICE":
+            s_dim = int(getattr(lyr, "slice_dim", 0))
+            s_start = int(getattr(lyr, "slice_start", 0))
+            s_len = int(getattr(lyr, "slice_len", 0))
+            s_rows = int(getattr(lyr, "slice_src_rows", 0))
+            s_cols = int(getattr(lyr, "slice_src_cols", 0))
+            slice_bad = (
+                lyr.m_logical <= 0
+                or lyr.n_logical <= 0
+                or s_dim not in (0, 1)
+                or s_len <= 0
+                or s_start < 0
+            )
+            if not slice_bad:
+                if s_dim == 0:
+                    if s_rows < 0 or (s_rows > 0 and (s_start + s_len) > s_rows) or lyr.m_logical != s_len:
+                        slice_bad = True
+                else:
+                    if s_cols < 0 or (s_cols > 0 and (s_start + s_len) > s_cols) or lyr.n_logical != s_len:
+                        slice_bad = True
+            if slice_bad:
+                fail(
+                    4,
+                    "SLICE_INVALID_BOUNDS",
+                    f"Layer {lyr.name} SLICE invalid bounds "
+                    f"(m={lyr.m_logical} n={lyr.n_logical} dim={s_dim} start={s_start} len={s_len} "
+                    f"src=({s_rows},{s_cols}))",
+                )
+            continue
+        if lyr.op_kind == "TRANSPOSE":
+            perm = list(getattr(lyr, "transpose_perm", []) or [])
+            in_shape = list(getattr(lyr, "transpose_in_shape", []) or [])
+            ndim = len(perm)
+            trans_bad = (
+                lyr.m_logical <= 0
+                or lyr.n_logical <= 0
+                or ndim < 1
+                or ndim > 4
+                or len(in_shape) != ndim
+            )
+            if not trans_bad:
+                seen_ax: Set[int] = set()
+                for ax in perm:
+                    if (not _is_int(ax)) or ax < 0 or ax >= ndim or ax in seen_ax:
+                        trans_bad = True
+                        break
+                    seen_ax.add(ax)
+            if not trans_bad:
+                prod = 1
+                for d in in_shape:
+                    if (not _is_int(d)) or d <= 0:
+                        trans_bad = True
+                        break
+                    prod *= d
+                if not trans_bad and prod != (lyr.m_logical * lyr.n_logical):
+                    trans_bad = True
+            if trans_bad:
+                fail(
+                    4,
+                    "TRANSPOSE_INVALID_PERM",
+                    f"Layer {lyr.name} TRANSPOSE invalid perm {perm!r} / in_shape {in_shape!r} "
+                    f"for ({lyr.m_logical}, {lyr.n_logical})",
+                )
+            continue
         if lyr.op_kind in (
             "NORM",
             "GATED_ACT",
@@ -2236,7 +2503,12 @@ def verify_schedule_python(
             "DRAM_SPILL",
             "DRAM_LOAD",
         ):
-            if lyr.op_kind == "GATED_ACT" and (not src1_in_dram) and lyr.src1_l1_addr == 0:
+            if (
+                lyr.op_kind == "GATED_ACT"
+                and (not _is_gated_act_unary_mode(getattr(lyr, "gated_mode", "NONE")))
+                and (not src1_in_dram)
+                and lyr.src1_l1_addr == 0
+            ):
                 fail(4, "GATED_MISSING_SRC1", f"Layer {lyr.name} GATED_ACT missing src1")
             if lyr.op_kind == "IM2COL":
                 if lyr.im2col_kh <= 0 or lyr.im2col_kw <= 0 or lyr.im2col_sh <= 0 or lyr.im2col_sw <= 0:
@@ -2268,7 +2540,12 @@ def verify_schedule_python(
                 if lyr.m_logical != lyr.im2col_h_out * lyr.im2col_w_out:
                     fail(4, "GRID_SAMPLE_OUT_ROWS", f"Layer {lyr.name} GridSample m_logical != h_out * w_out")
             if lyr.op_kind == "GATHER":
-                if (not src1_in_dram) and lyr.src1_l1_addr == 0 and lyr.aux_l1_bytes <= 0:
+                if (
+                    (not src1_in_dram)
+                    and lyr.src1_l1_addr == 0
+                    and lyr.aux_l1_bytes <= 0
+                    and not (aux_in_dram and int(getattr(lyr, "aux_dram_bytes", 0)) > 0)
+                ):
                     fail(4, "GATHER_MISSING_SOURCE", f"Layer {lyr.name} Gather missing table/index source")
             if lyr.op_kind in ("ADARMS_NORM", "DRAM_SPILL", "DRAM_LOAD"):
                 if lyr.m_logical <= 0 or lyr.n_logical <= 0:

@@ -20,12 +20,15 @@
 
 We compared `tt-auturbo` with `tt-nn` Traced on one Tenstorrent Blackhole p150b chip (`120` Tensix tiles at `1.35 GHz`, batch 1). Both runs used identical PyTorch weights and inputs. Every `tt-auturbo` run matched its host proxy with `0` bit diffs.
 
-### Full-Resolution Real Production Models (`benchmarks/bench_real_models.py`, Tier-3 GDDR6 Streaming)
+### Full-Scale Production Models (`benchmarks/bench_real5.py`, All 5 Models / 12 Stages, `BFP8/HiFi2`)
 
-| Real Model (Exact Input / Compute) | Params | `tt-nn` Traced `BFP8/HiFi2` (Dev / E2E med) | `tt-auturbo` `BFP8/HiFi2` (Dev / E2E med) | `tt-auturbo` `BFP4/LoFi` (Dev) | Speedup vs `tt-nn` (Dev / E2E) | PCC vs FP32 (`BFP8`/`BFP4`) |
-|---|---:|---:|---:|---:|---:|---:|
-| **Real YOLOX-S** (`[1,3,640,640]`, `26.69 GF`, `[1,8400,85]`) | 8.97M | 10.45 / 26.59 ms | **6.07 / 16.14 ms** (`62.0 Hz`) | **5.72 ms** | **1.72–1.83x Dev / 1.65x E2E** | **0.99997** / 0.99994 |
-| **Real METEOR 2 Cam** (`[1,3,648,1152]`, `131.68 GF`, `8× = 1.05 TF`) | 12.22M | 10.25 / 115.81 ms | 18.13 / **42.75 ms** (`23.4 Hz`) | 17.09 ms | 0.60x Dev / **2.71x E2E** | **0.99997** / 0.99523 |
+| Full-Scale Real Model | Active Params | `tt-nn` Traced (Dev / **E2E med**) | `tt-auturbo` (Dev / **E2E med**) | **E2E Speedup** | Rate | Min Stage PCC (`tt-auturbo`) | Bit Diffs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **YOLOX-S (640×640)** | 8.97M | 10.45 / **26.58 ms** | **6.07 / 14.82 ms** | **1.79x** | **67.5 Hz** | **0.99997** | **0** |
+| **METEOR 2 (8×1152×648 + BEV)** | 19.53M | 120.35 / **1,109.48 ms** | 190.22 / **494.24 ms** | **2.24x** | **2.02 Hz** | **0.99995** | **0** |
+| **BEVFormer-Small (6×1280×736)** | 59.41M | 2,808.65 / **5,570.98 ms** | 5,385.11 / **5,584.33 ms** | **1.00x** | **0.18 Hz** | **0.99987** | **0** |
+| **Pi-0.5 (3.617B, 2cam H50 N10)** | 2.83B | 269.27 / **302.47 ms** | 1,178.82 / **1,239.96 ms** | 0.24x | 0.81 Hz | **0.99850** | **0** |
+| **GR00T-N1.7-3B (2cam×2f, 4-step H40)** | 2.52B | 292.31 / **341.68 ms** | 1,049.04 / **1,070.45 ms** | 0.32x | 0.93 Hz | **0.99950** | **0** |
 
 ### Multi-Primitive & Multi-Step Sub-Scale Suite (`benchmarks/bench_e2e.py`)
 

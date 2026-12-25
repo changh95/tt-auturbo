@@ -20,7 +20,7 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from emitter.sfpu_codegen import (
     SfpuExpr,
@@ -28,17 +28,27 @@ from emitter.sfpu_codegen import (
     add,
     add_const,
     clamp,
+    cos,
+    div,
+    erf,
+    exp,
     expr_to_dict,
     gelu_tanh,
     hard_swish,
     leaky_relu,
+    log,
     mul,
     neg,
+    pow_,
+    rcp,
     relu,
+    rsqrt,
     scale,
     sigmoid,
     silu,
+    sin,
     sub,
+    tanh,
     var,
 )
 from ir.at_graph import ATGraph, OpNode, TensorDesc
@@ -57,6 +67,7 @@ from optimizer.l1_planner import (
     align_up,
     allocate_ssa_scratch,
     allocate_tier3_dram_activations,
+    allocate_tier3_readonly_dram,
     build_base_persistent_regions,
     compute_tier3_stripe_geometry,
     plan_weights_and_handoff,
@@ -73,7 +84,7 @@ from targets.target_spec import TargetSpec
 
 @dataclass
 class _RawStep:
-    op_kind: str  # LINEAR_FUSED | CONV2D_STREAM | FOCUS_S2D | NORM | ROPE | FLASH_ATTN | GATED_ACT | IM2COL | CONCAT_C | BMM | POOL2D | RESIZE | GRID_SAMPLE | GATHER | ADARMS_NORM | DRAM_SPILL | DRAM_LOAD
+    op_kind: str  # LINEAR_FUSED | CONV2D_STREAM | FOCUS_S2D | NORM | ROPE | FLASH_ATTN | GATED_ACT | IM2COL | CONCAT_C | BMM | POOL2D | RESIZE | GRID_SAMPLE | GATHER | ADARMS_NORM | DRAM_SPILL | DRAM_LOAD | SLICE | TRANSPOSE
     source_op_ids: List[str]
     input_tensor: str
     output_tensor: str
@@ -114,6 +125,24 @@ class _RawStep:
     conv_dh: int = 1
     conv_dw: int = 1
     post_res_act: bool = False
+    aux_param: Optional[str] = None
+    aux_param2: Optional[str] = None
+    rope_style: str = "THETA"
+    slice_dim: int = 0
+    slice_start: int = 0
+    slice_len: int = 0
+    slice_src_rows: int = 0
+    slice_src_cols: int = 0
+    transpose_perm: List[int] = field(default_factory=list)
+    transpose_in_shape: List[int] = field(default_factory=list)
+    scalar_const: float = 0.0
+    scalar_const2: float = 0.0
+    src1_rows: int = 0
+    src1_cols: int = 0
+    batch_views: int = 1
+    in_logical_shape: Optional[List[int]] = None
+    src1_logical_shape: Optional[List[int]] = None
+    src2_logical_shape: Optional[List[int]] = None
 
 
 def _flash_attn_opt_tph(active_tiles: int, hq: int, seq_q: int, d_pad: int) -> int:
@@ -167,7 +196,33 @@ def _pair_attr(attrs: Dict[str, object], h_keys: Tuple[str, ...], w_keys: Tuple[
 _UNARY_SFPU_OPS = frozenset({
     "ReLU", "LeakyReLU", "GELU", "SiLU", "HardSwish", "Sigmoid",
     "Abs", "Neg", "Clamp", "Scale", "AddConst",
+    "Rcp", "Rsqrt", "Exp", "Log", "Pow", "Tanh", "Sin", "Cos", "Erf",
 })
+
+_BINARY_SFPU_OPS = frozenset({
+    "Add", "Sub", "Mul", "Div", "SwiGLU", "GeGLU",
+})
+
+
+def _pow_exponent(node: OpNode) -> Optional[float]:
+    for key in ("exponent", "exp", "power", "p"):
+        if key in node.attrs and node.attrs[key] is not None:
+            return float(node.attrs[key])
+    return None
+
+
+def _is_unary_sfpu_node(node: OpNode) -> bool:
+    if len(node.inputs) != 1:
+        return False
+    if node.op_type == "Pow":
+        return _pow_exponent(node) is not None
+    if node.op_type == "Div":
+        return "divisor" in node.attrs and float(node.attrs["divisor"]) != 0.0
+    return node.op_type in _UNARY_SFPU_OPS
+
+
+def _is_binary_sfpu_node(node: OpNode) -> bool:
+    return node.op_type in _BINARY_SFPU_OPS and len(node.inputs) == 2
 
 
 def _apply_unary_to_sfpu_expr(node: OpNode, x: SfpuExpr) -> SfpuExpr:
@@ -194,7 +249,47 @@ def _apply_unary_to_sfpu_expr(node: OpNode, x: SfpuExpr) -> SfpuExpr:
         return scale(x, float(node.attrs["alpha"]))
     if op == "AddConst":
         return add_const(x, float(node.attrs["beta"]))
+    if op == "Rcp":
+        return rcp(x)
+    if op == "Rsqrt":
+        return rsqrt(x)
+    if op == "Exp":
+        return exp(x)
+    if op == "Log":
+        return log(x)
+    if op == "Pow":
+        p = _pow_exponent(node)
+        if p is None:
+            raise ValueError(f"Pow node {node.op_id} missing scalar exponent")
+        return pow_(x, p)
+    if op == "Tanh":
+        return tanh(x)
+    if op == "Sin":
+        return sin(x)
+    if op == "Cos":
+        return cos(x)
+    if op == "Erf":
+        return erf(x)
+    if op == "Div" and "divisor" in node.attrs:
+        return scale(x, 1.0 / float(node.attrs["divisor"]))
     raise ValueError(f"Unsupported unary SFPU op {op!r}")
+
+
+def _apply_binary_to_sfpu_expr(node: OpNode, a: SfpuExpr, b: SfpuExpr) -> SfpuExpr:
+    op = node.op_type
+    if op == "Add":
+        return add(a, b)
+    if op == "Sub":
+        return sub(a, b)
+    if op == "Mul":
+        return mul(a, b)
+    if op == "Div":
+        return div(a, b)
+    if op == "SwiGLU":
+        return mul(silu(a), b)
+    if op == "GeGLU":
+        return mul(gelu_tanh(a), b)
+    raise ValueError(f"Unsupported binary SFPU op {op!r}")
 
 
 def _walk_back_to_linear(
@@ -217,11 +312,111 @@ def _walk_back_to_linear(
                 return None, []
             chain.reverse()
             return p, chain
-        if p.op_type in _UNARY_SFPU_OPS:
+        if _is_unary_sfpu_node(p):
             chain.append(p)
             cur = p.inputs[0]
             continue
         return None, []
+
+
+def _coalesce_transpose_to_4d(
+    in_shape: Sequence[int],
+    perm: Sequence[int],
+) -> Tuple[List[int], List[int]]:
+    """Coalesce >4D Transpose shape/perm down to <=4D by dropping unit dims and merging adjacent runs."""
+    sh = [int(d) for d in in_shape]
+    p = [int(a) for a in perm]
+    if len(sh) <= 4:
+        return sh, p
+
+    # Step 1: drop unit-size axes (moving size-1 axes never changes flat row-major order).
+    keep = [i for i, d in enumerate(sh) if d != 1]
+    if not keep:
+        return [1], [0]
+    old_to_new = {old: idx for idx, old in enumerate(keep)}
+    sh = [sh[i] for i in keep]
+    p = [old_to_new[a] for a in p if a in old_to_new]
+
+    # Step 2: merge adjacent axes (a, a+1) that stay adjacent in output order.
+    while len(sh) > 4:
+        merged_k = -1
+        for k in range(len(p) - 1):
+            if p[k + 1] == p[k] + 1:
+                merged_k = k
+                break
+        if merged_k < 0:
+            raise NotImplementedError(
+                f"AT-Turbo DAG scheduler: cannot coalesce >4D Transpose shape={in_shape} perm={perm} to <=4D"
+            )
+        a = p[merged_k]
+        sh[a] = sh[a] * sh[a + 1]
+        del sh[a + 1]
+        del p[merged_k + 1]
+        p = [ax - 1 if ax > a else ax for ax in p]
+    return sh, p
+
+
+def _lower_slice_params(
+    in_shape: Sequence[int],
+    attrs: Dict[str, Any],
+    in_hw: Optional[Tuple[int, int]] = None,
+) -> Tuple[int, int, int, int, int]:
+    """Lower any contiguous tensor Slice of arbitrary rank/axis to canonical 2-case (dim, start, len, rows, cols)."""
+    step = int(attrs.get("step", 1))
+    if step != 1:
+        raise NotImplementedError(f"AT-Turbo DAG scheduler: non-unit Slice step={step} must be fused")
+
+    if "nchw_dim" in attrs and "h_in" in attrs and "w_in" in attrs and "c_in" in attrs:
+        eff_shape = [1, int(attrs["h_in"]), int(attrs["w_in"]), int(attrs["c_in"])]
+        nd = int(attrs["nchw_dim"])
+        nhwc_map = {0: 0, 1: 3, 2: 1, 3: 2}
+        if nd not in nhwc_map:
+            raise NotImplementedError(f"AT-Turbo DAG scheduler: invalid nchw_dim={nd}")
+        norm_dim = nhwc_map[nd]
+    else:
+        eff_shape = [int(d) for d in in_shape]
+        norm_dim = int(attrs.get("dim", 0)) % len(eff_shape)
+
+    dim_size = eff_shape[norm_dim]
+    start = int(attrs.get("start", 0))
+    end = int(attrs.get("end", dim_size))
+    if start < 0:
+        start += dim_size
+    if end < 0:
+        end += dim_size
+    start = max(0, min(dim_size, start))
+    end = max(start, min(dim_size, end))
+
+    outer = math.prod(eff_shape[:norm_dim])
+    if outer == 1 and norm_dim < len(eff_shape) - 1:
+        inner_rows = math.prod(eff_shape[norm_dim + 1 : -1])
+        src_cols = eff_shape[-1]
+        slice_dim = 0
+        slice_src_rows = dim_size * inner_rows
+        slice_src_cols = src_cols
+        slice_start = start * inner_rows
+        slice_len = (end - start) * inner_rows
+        if in_hw is not None:
+            h_hw, w_hw = in_hw
+            if (
+                w_hw > 1
+                and h_hw * w_hw == slice_src_rows
+                and (slice_start % w_hw) == 0
+                and (slice_len % w_hw) == 0
+            ):
+                slice_src_rows = h_hw
+                slice_src_cols = w_hw * src_cols
+                slice_start //= w_hw
+                slice_len //= w_hw
+        return slice_dim, slice_start, slice_len, slice_src_rows, slice_src_cols
+
+    inner_cols = math.prod(eff_shape[norm_dim + 1 :])
+    slice_dim = 1
+    slice_src_rows = outer
+    slice_src_cols = dim_size * inner_cols
+    slice_start = start * inner_cols
+    slice_len = (end - start) * inner_cols
+    return slice_dim, slice_start, slice_len, slice_src_rows, slice_src_cols
 
 
 def _infer_tensor_spatial_hw(
@@ -231,58 +426,62 @@ def _infer_tensor_spatial_hw(
     """Infer symbolic ``(H, W)`` dimensions for every tensor purely from graph metadata and op attrs.
 
     Returns ``(hw_map, spatial_tensors)`` where ``spatial_tensors`` tracks tensors with true 2D
-    spatial provenance (falling back to ``(M, 1)`` for pure sequence tensors ``[1, M, C]``).
+    spatial provenance (falling back to ``(M, 1)`` for pure sequence tensors ``[1, M, C]``),
+    strictly preserving ``H * W * shape[-1] == numel`` for every tensor.
     """
     hw: Dict[str, Tuple[int, int]] = {}
     spatial: Set[str] = set()
 
+    def _try_set_hw(tname: str, h_v: int, w_v: int) -> bool:
+        if tname not in tensor_map or h_v <= 0 or w_v <= 0:
+            return False
+        m_v, _ = _tensor_rows_cols(tensor_map[tname].shape)
+        if h_v * w_v != m_v:
+            return False
+        hw[tname] = (h_v, w_v)
+        spatial.add(tname)
+        return True
+
     meta_hw = graph.metadata.get("tensor_spatial_hw")
     if isinstance(meta_hw, dict):
         for tname, pair in meta_hw.items():
-            if tname in tensor_map and isinstance(pair, (list, tuple)) and len(pair) == 2:
-                h_v, w_v = int(pair[0]), int(pair[1])
-                m_v, _ = _tensor_rows_cols(tensor_map[tname].shape)
-                if h_v > 0 and w_v > 0 and h_v * w_v == m_v:
-                    hw[tname] = (h_v, w_v)
-                    spatial.add(tname)
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                _try_set_hw(tname, int(pair[0]), int(pair[1]))
 
     in_nchw = graph.metadata.get("input_nchw_shape")
     if isinstance(in_nchw, (list, tuple)) and len(in_nchw) == 4 and graph.inputs:
-        t0 = graph.inputs[0]
-        if t0 in tensor_map:
-            h_v, w_v = int(in_nchw[2]), int(in_nchw[3])
-            m_v, _ = _tensor_rows_cols(tensor_map[t0].shape)
-            if h_v > 0 and w_v > 0 and h_v * w_v == m_v:
-                hw[t0] = (h_v, w_v)
-                spatial.add(t0)
+        _try_set_hw(graph.inputs[0], int(in_nchw[2]), int(in_nchw[3]))
 
     out_nchw = graph.metadata.get("output_nchw_shape")
     if isinstance(out_nchw, (list, tuple)) and len(out_nchw) == 4 and graph.outputs:
-        to0 = graph.outputs[0]
-        if to0 in tensor_map:
-            h_v, w_v = int(out_nchw[2]), int(out_nchw[3])
-            m_v, _ = _tensor_rows_cols(tensor_map[to0].shape)
-            if h_v > 0 and w_v > 0 and h_v * w_v == m_v:
-                hw[to0] = (h_v, w_v)
-                spatial.add(to0)
+        _try_set_hw(graph.outputs[0], int(out_nchw[2]), int(out_nchw[3]))
 
     for n in graph.nodes:
         if n.op_type in ("Im2Col", "Conv2d", "DepthwiseConv2d", "Pool2d", "MaxPool2d", "AvgPool2d", "Resize", "Upsample", "GridSample"):
-            if "h_in" in n.attrs and "w_in" in n.attrs and n.inputs:
+            if str(n.attrs.get("layout", "NHWC")).upper() == "NCHW" or int(n.attrs.get("n_batch", 1)) > 1:
+                continue
+            if n.inputs and n.inputs[0] in tensor_map:
                 t_in = n.inputs[0]
-                if t_in in tensor_map:
-                    hw[t_in] = (int(n.attrs["h_in"]), int(n.attrs["w_in"]))
-                    spatial.add(t_in)
-            if "h_out" in n.attrs and "w_out" in n.attrs and n.outputs:
+                if "h_in" in n.attrs and "w_in" in n.attrs:
+                    _try_set_hw(t_in, int(n.attrs["h_in"]), int(n.attrs["w_in"]))
+                else:
+                    sh_in = tensor_map[t_in].shape
+                    if len(sh_in) == 4 and sh_in[0] == 1:
+                        _try_set_hw(t_in, int(sh_in[1]), int(sh_in[2]))
+            if n.outputs and n.outputs[0] in tensor_map:
                 t_out = n.outputs[0]
-                if t_out in tensor_map:
-                    hw[t_out] = (int(n.attrs["h_out"]), int(n.attrs["w_out"]))
-                    spatial.add(t_out)
+                if "h_out" in n.attrs and "w_out" in n.attrs:
+                    _try_set_hw(t_out, int(n.attrs["h_out"]), int(n.attrs["w_out"]))
+                    if n.op_type == "GridSample" and len(n.inputs) >= 2 and n.inputs[1] in tensor_map:
+                        _try_set_hw(n.inputs[1], int(n.attrs["h_out"]), int(n.attrs["w_out"]))
+                else:
+                    sh_out = tensor_map[t_out].shape
+                    if len(sh_out) == 4 and sh_out[0] == 1:
+                        _try_set_hw(t_out, int(sh_out[1]), int(sh_out[2]))
         elif n.op_type == "Slice" and "nchw_dim" in n.attrs and "h_in" in n.attrs and "w_in" in n.attrs:
             h_in, w_in = int(n.attrs["h_in"]), int(n.attrs["w_in"])
-            if n.inputs and n.inputs[0] in tensor_map:
-                hw[n.inputs[0]] = (h_in, w_in)
-                spatial.add(n.inputs[0])
+            if n.inputs:
+                _try_set_hw(n.inputs[0], h_in, w_in)
             nd = int(n.attrs["nchw_dim"])
             st_i = int(n.attrs["start"])
             en_i = int(n.attrs["end"])
@@ -295,21 +494,55 @@ def _infer_tensor_spatial_hw(
                 w_o = len(range(st_i, en_i, sp_i))
             else:
                 h_o, w_o = h_in, w_in
-            if n.outputs and n.outputs[0] in tensor_map and h_o > 0 and w_o > 0:
-                hw[n.outputs[0]] = (h_o, w_o)
-                spatial.add(n.outputs[0])
+            if n.outputs:
+                _try_set_hw(n.outputs[0], h_o, w_o)
+
+    # Tensors directly consumed or produced by 1D token-sequence attention/RoPE ops
+    # terminate 2D spatial (H, W) propagation so attention tensors stay flat [S, C].
+    seq_only_ops = frozenset({
+        "QKNorm", "RoPE", "ScaledDotProductAttn", "CrossAttn",
+    })
+    seq_boundary: Set[str] = set()
+    for n in graph.nodes:
+        if n.op_type in seq_only_ops:
+            seq_boundary.update(n.inputs)
+            seq_boundary.update(n.outputs)
 
     # Fixed-point forward & backward propagation across shape-preserving ops.
+    # LayerNorm/RMSNorm preserve (H, W) between input and output so run_norm_tier3 sees uniform
+    # row strides on PatchEmbed -> Norm boundaries, while attention/RoPE ops stay flat [S, C].
     shape_preserving = frozenset({
         "Linear", "LayerNorm", "RMSNorm", "AdaRMSNorm",
         "GELU", "SiLU", "ReLU", "LeakyReLU", "HardSwish", "Sigmoid",
         "Abs", "Neg", "Clamp", "Scale", "AddConst", "Softmax",
-        "Add", "Sub", "Mul", "SwiGLU", "GeGLU", "Concat",
+        "Rcp", "Rsqrt", "Exp", "Log", "Pow", "Tanh", "Sin", "Cos", "Erf",
+        "Add", "Sub", "Mul", "Div", "SwiGLU", "GeGLU", "Concat",
     })
     changed = True
     while changed:
         changed = False
         for n in graph.nodes:
+            if n.op_type == "Slice" and "nchw_dim" not in n.attrs and n.inputs and n.outputs:
+                in_t, out_t = n.inputs[0], n.outputs[0]
+                if (
+                    in_t in hw
+                    and in_t in spatial
+                    and in_t not in seq_boundary
+                    and out_t not in hw
+                    and out_t not in seq_boundary
+                    and out_t in tensor_map
+                ):
+                    m_in, _ = _tensor_rows_cols(tensor_map[in_t].shape)
+                    m_out, _ = _tensor_rows_cols(tensor_map[out_t].shape)
+                    if m_out == m_in:
+                        hw[out_t] = hw[in_t]
+                        spatial.add(out_t)
+                        changed = True
+                    elif hw[in_t][1] > 1 and (m_out % hw[in_t][1]) == 0 and m_out > 0:
+                        hw[out_t] = (m_out // hw[in_t][1], hw[in_t][1])
+                        spatial.add(out_t)
+                        changed = True
+                continue
             if n.op_type not in shape_preserving:
                 continue
             if n.op_type == "Concat":
@@ -319,17 +552,17 @@ def _infer_tensor_spatial_hw(
                     continue
             out_t = n.outputs[0]
             m_out, _ = _tensor_rows_cols(tensor_map[out_t].shape)
-            if out_t not in hw:
+            if out_t not in hw and out_t not in seq_boundary:
                 for inp in n.inputs:
-                    if inp in hw and hw[inp][0] * hw[inp][1] == m_out:
+                    if inp in hw and inp not in seq_boundary and hw[inp][0] * hw[inp][1] == m_out:
                         hw[out_t] = hw[inp]
                         if inp in spatial:
                             spatial.add(out_t)
                         changed = True
                         break
-            if out_t in hw:
+            if out_t in hw and out_t not in seq_boundary:
                 for inp in n.inputs:
-                    if inp not in hw and inp in tensor_map:
+                    if inp not in hw and inp not in seq_boundary and inp in tensor_map:
                         m_in, _ = _tensor_rows_cols(tensor_map[inp].shape)
                         if hw[out_t][0] * hw[out_t][1] == m_in:
                             hw[inp] = hw[out_t]
@@ -339,12 +572,8 @@ def _infer_tensor_spatial_hw(
 
     for tname, td in tensor_map.items():
         if tname not in hw:
-            if len(td.shape) == 4:
-                hw[tname] = (int(td.shape[1]), int(td.shape[2]))
-                spatial.add(tname)
-            else:
-                m_v, _ = _tensor_rows_cols(td.shape)
-                hw[tname] = (m_v, 1)
+            m_v, _ = _tensor_rows_cols(td.shape)
+            hw[tname] = (m_v, 1)
 
     return hw, spatial
 
@@ -500,6 +729,8 @@ def _fuse_conv_tail(
     consumed_ids: Set[str],
     prod_of: Dict[str, OpNode],
     node_order: Dict[str, int],
+    tensor_map: Optional[Dict[str, TensorDesc]] = None,
+    orig_inputs_by_id: Optional[Dict[str, List[str]]] = None,
 ) -> _RawStep:
     """Fuse Conv2d/Im2Col+Linear with optional Activation (NONE|SILU|RELU|GELU) and Residual Add."""
     out_tensor = out_node.outputs[0]
@@ -521,9 +752,26 @@ def _fuse_conv_tail(
         cons = consumers.get(out_tensor, [])
         if len(cons) == 1 and cons[0].op_type == "Add" and cons[0].op_id not in consumed_ids:
             add_n = cons[0]
-            other = add_n.inputs[1] if add_n.inputs[0] == out_tensor else add_n.inputs[0]
+            other_idx = 1 if add_n.inputs[0] == out_tensor else 0
+            other = add_n.inputs[other_idx]
             other_p = prod_of.get(other)
-            if other != out_tensor and (other_p is None or node_order[other_p.op_id] < earliest_order):
+            shape_ok = True
+            if tensor_map is not None:
+                orig_inps = orig_inputs_by_id.get(add_n.op_id, add_n.inputs) if orig_inputs_by_id else add_n.inputs
+                orig_other = orig_inps[other_idx]
+                out_td = tensor_map[out_tensor]
+                other_td = tensor_map[orig_other]
+                add_out_td = tensor_map[add_n.outputs[0]]
+                shape_ok = (
+                    out_td.numel() == other_td.numel()
+                    and out_td.numel() == add_out_td.numel()
+                    and _tensor_rows_cols(out_td.shape) == _tensor_rows_cols(other_td.shape)
+                )
+            if (
+                shape_ok
+                and other != out_tensor
+                and (other_p is None or node_order[other_p.op_id] < earliest_order)
+            ):
                 residual_tensor = other
                 source_ids.append(add_n.op_id)
                 consumed_ids.add(add_n.op_id)
@@ -564,36 +812,600 @@ def _fuse_conv_tail(
     )
 
 
+def _emit_scale_steps(
+    source_op_ids: List[str],
+    src_t: str,
+    out_t: str,
+    alpha: float,
+    tensor_map: Dict[str, TensorDesc],
+    orig_in_shape: Optional[List[int]] = None,
+) -> List[_RawStep]:
+    """Lower a standalone real scalar multiply into GATED_ACT(SCALE / NEG)."""
+    _ = tensor_map
+    if abs(alpha + 1.0) < 1e-12:
+        return [
+            _RawStep(
+                op_kind="GATED_ACT",
+                source_op_ids=source_op_ids,
+                input_tensor=src_t,
+                src1_tensor=src_t,
+                output_tensor=out_t,
+                gated_mode="NEG",
+                in_logical_shape=orig_in_shape,
+            )
+        ]
+    return [
+        _RawStep(
+            op_kind="GATED_ACT",
+            source_op_ids=source_op_ids,
+            input_tensor=src_t,
+            src1_tensor=src_t,
+            output_tensor=out_t,
+            gated_mode="SCALE",
+            scalar_const=float(alpha),
+            in_logical_shape=orig_in_shape,
+        )
+    ]
+
+
+def _emit_broadcast_steps(
+    node: OpNode,
+    tensor_map: Dict[str, TensorDesc],
+    orig_in_shape: Optional[List[int]] = None,
+) -> List[_RawStep]:
+    """Lower standalone 1-input Broadcast into identity copy, CONCAT_M doubling, or RESIZE expansion(s)."""
+    if len(node.inputs) != 1:
+        raise NotImplementedError(
+            f"AT-Turbo DAG scheduler: constant/0-input Broadcast ({node.op_id}) must be registered in const_tensor_params"
+        )
+    src_t = node.inputs[0]
+    out_t = node.outputs[0]
+    in_sh = list(orig_in_shape) if orig_in_shape is not None else list(tensor_map[src_t].shape)
+    out_sh = list(tensor_map[out_t].shape)
+    in_numel = math.prod(in_sh)
+    out_numel = math.prod(out_sh)
+
+    if in_numel == out_numel:
+        return [
+            _RawStep(
+                op_kind="GATED_ACT",
+                source_op_ids=[node.op_id],
+                input_tensor=src_t,
+                src1_tensor=src_t,
+                output_tensor=out_t,
+                gated_mode="NONE",
+                in_logical_shape=in_sh,
+            )
+        ]
+
+    # Left-pad input shape with 1s to match output rank and group contiguous expanded axes.
+    rank = max(len(in_sh), len(out_sh))
+    in_pad = [1] * (rank - len(in_sh)) + in_sh
+    out_pad = [1] * (rank - len(out_sh)) + out_sh
+    exp_runs: List[Tuple[int, int]] = []
+    d = 0
+    while d < rank:
+        if in_pad[d] == 1 and out_pad[d] > 1:
+            start = d
+            while d < rank and in_pad[d] == 1 and out_pad[d] > 1:
+                d += 1
+            exp_runs.append((start, d))
+        elif in_pad[d] == out_pad[d]:
+            d += 1
+        else:
+            raise NotImplementedError(
+                f"AT-Turbo DAG scheduler: incompatible Broadcast {in_sh} -> {out_sh} ({node.op_id})"
+            )
+
+    if not exp_runs:
+        return [
+            _RawStep(
+                op_kind="GATED_ACT",
+                source_op_ids=[node.op_id],
+                input_tensor=src_t,
+                src1_tensor=src_t,
+                output_tensor=out_t,
+                gated_mode="NONE",
+                in_logical_shape=in_sh,
+            )
+        ]
+
+    out_steps: List[_RawStep] = []
+    cur_t = src_t
+    cur_sh = list(in_pad)
+    bcast_tmp_idx = 0
+    for idx, (a0, a1) in enumerate(exp_runs):
+        is_last = idx == len(exp_runs) - 1
+        outer = math.prod(cur_sh[:a0])
+        rep = math.prod(out_pad[a0:a1])
+        inner = math.prod(cur_sh[a1:])
+        nxt_sh = list(cur_sh)
+        for k in range(a0, a1):
+            nxt_sh[k] = out_pad[k]
+        nxt_t = out_t if is_last else f"{node.op_id}_bcast_{idx}"
+        if not is_last:
+            tensor_map[nxt_t] = TensorDesc(nxt_t, list(nxt_sh), tensor_map[out_t].dtype)
+
+        inner_rows = math.prod(cur_sh[a1:-1]) if a1 < rank else 1
+        c_last = cur_sh[-1]
+        # When repeating a multi-row block along the leading axis (e.g. [1, S, C] -> [B, S, C]),
+        # use O(log2(rep)) CONCAT_M doubling to preserve compact [M, C] row_stride without wide c_in.
+        if outer == 1 and a1 < rank and inner_rows > 1:
+            powers: List[Tuple[int, str]] = [(1, cur_t)]
+            cur_mult = 1
+            while cur_mult * 2 <= rep:
+                prev_m, prev_t = powers[-1]
+                dbl_m = prev_m * 2
+                is_exact_final = is_last and (dbl_m == rep)
+                dst_p = nxt_t if is_exact_final else f"{node.op_id}_bc_p{bcast_tmp_idx}"
+                bcast_tmp_idx += 1
+                if not is_exact_final:
+                    p_sh = list(cur_sh)
+                    p_sh[a1 - 1] = dbl_m * inner_rows if a1 == rank - 1 else p_sh[a1 - 1]
+                    tensor_map[dst_p] = TensorDesc(dst_p, [dbl_m * inner_rows, c_last], tensor_map[out_t].dtype)
+                out_steps.append(
+                    _RawStep(
+                        op_kind="GATED_ACT",
+                        source_op_ids=[node.op_id] if is_exact_final else [],
+                        input_tensor=prev_t,
+                        src1_tensor=prev_t,
+                        output_tensor=dst_p,
+                        gated_mode="CONCAT_M",
+                        src1_rows=prev_m * inner_rows,
+                        src1_cols=c_last,
+                    )
+                )
+                powers.append((dbl_m, dst_p))
+                cur_mult = dbl_m
+            if cur_mult < rep:
+                rem = rep
+                parts: List[Tuple[int, str]] = []
+                for pm, pt in reversed(powers):
+                    if pm <= rem:
+                        parts.append((pm, pt))
+                        rem -= pm
+                acc_m, acc_t = parts[0]
+                for pi, (pm, pt) in enumerate(parts[1:]):
+                    is_final_comb = is_last and (pi == len(parts) - 2)
+                    acc_m_new = acc_m + pm
+                    dst_c = nxt_t if is_final_comb else f"{node.op_id}_bc_c{bcast_tmp_idx}"
+                    bcast_tmp_idx += 1
+                    if not is_final_comb:
+                        tensor_map[dst_c] = TensorDesc(dst_c, [acc_m_new * inner_rows, c_last], tensor_map[out_t].dtype)
+                    out_steps.append(
+                        _RawStep(
+                            op_kind="GATED_ACT",
+                            source_op_ids=[node.op_id] if is_final_comb else [],
+                            input_tensor=acc_t,
+                            src1_tensor=pt,
+                            output_tensor=dst_c,
+                            gated_mode="CONCAT_M",
+                            src1_rows=pm * inner_rows,
+                            src1_cols=c_last,
+                        )
+                    )
+                    acc_m, acc_t = acc_m_new, dst_c
+            cur_t = nxt_t
+            cur_sh = nxt_sh
+            continue
+
+        # Row-aligned nearest-neighbor repeat: [outer, 1, inner] -> [outer * rep, 1, inner]
+        # keeps w_in == w_out == 1 so Tier-3 DRAM row geometry matches [M, C] identically.
+        if outer == 1:
+            h_in_r, w_in_r, h_out_r, w_out_r = 1, 1, rep, 1
+        elif a1 < rank:
+            h_in_r, w_in_r, h_out_r, w_out_r = outer, 1, outer * rep, 1
+        else:
+            h_in_r, w_in_r, h_out_r, w_out_r = outer, 1, outer, rep
+        out_steps.append(
+            _RawStep(
+                op_kind="RESIZE",
+                source_op_ids=[node.op_id] if is_last else [],
+                input_tensor=cur_t,
+                output_tensor=nxt_t,
+                gated_mode="NEAREST",
+                attn_scale=0.0,
+                norm_eps=0.0,
+                im2col_attrs={
+                    "h_in": h_in_r, "w_in": w_in_r, "c_in": inner,
+                    "h_out": h_out_r, "w_out": w_out_r,
+                },
+            )
+        )
+        cur_t = nxt_t
+        cur_sh = nxt_sh
+    return out_steps
+
+
+def _pick_reduce_chunk(length: int) -> int:
+    """Pick a uint8-safe pooling window <= 255 for multi-stage reduction."""
+    for cand in range(min(255, length), 1, -1):
+        if length % cand == 0:
+            return cand
+    return 128
+
+
+def _emit_reduce_steps(
+    node: OpNode,
+    tensor_map: Dict[str, TensorDesc],
+    orig_in_shape: Optional[List[int]] = None,
+    tier3_mode: bool = False,
+) -> List[_RawStep]:
+    """Lower ReduceMean, ReduceSum, and ReduceMax into uint8-safe POOL2D or outer-slice ADD stage(s)."""
+    src_t = node.inputs[0]
+    out_t = node.outputs[0]
+    in_sh = list(orig_in_shape) if orig_in_shape is not None else list(tensor_map[src_t].shape)
+    rank = len(in_sh)
+    raw_axes = node.attrs.get("axes")
+    if raw_axes is None:
+        axes = list(range(rank))
+    else:
+        axes = sorted({int(a) % rank for a in raw_axes})
+
+    # Group contiguous non-trivial reduced axes so multi-axis reductions chain cleanly.
+    axis_runs: List[Tuple[int, int]] = []
+    for ax in axes:
+        if in_sh[ax] <= 1:
+            continue
+        if axis_runs and axis_runs[-1][1] == ax:
+            axis_runs[-1] = (axis_runs[-1][0], ax + 1)
+        else:
+            axis_runs.append((ax, ax + 1))
+
+    if not axis_runs:
+        return [
+            _RawStep(
+                op_kind="GATED_ACT",
+                source_op_ids=[node.op_id],
+                input_tensor=src_t,
+                src1_tensor=src_t,
+                output_tensor=out_t,
+                gated_mode="NONE",
+                in_logical_shape=in_sh,
+            )
+        ]
+
+    is_mean = node.op_type == "ReduceMean"
+    pool_mode = "MAX" if node.op_type == "ReduceMax" else "AVG"
+    total_reduce = 1
+    for a0, a1 in axis_runs:
+        for d in in_sh[a0:a1]:
+            total_reduce *= d
+
+    out_steps: List[_RawStep] = []
+    cur_t = src_t
+    cur_sh = list(in_sh)
+    stage_idx = 0
+
+    for run_i, (a0, a1) in enumerate(axis_runs):
+        is_last_run = run_i == len(axis_runs) - 1
+        outer = math.prod(cur_sh[:a0])
+        cur_r = math.prod(cur_sh[a0:a1])
+        inner = math.prod(cur_sh[a1:])
+
+        # When reducing a leading axis over a large multi-row inner block (e.g. [R, M, C] -> [M, C]),
+        # slice the R contiguous row chunks and sum pairwise via GATED_ACT(ADD) to avoid wide c_in.
+        if (
+            outer == 1
+            and inner > 4096
+            and a1 < len(cur_sh) - 1
+            and node.op_type in ("ReduceSum", "ReduceMean")
+        ):
+            inner_rows = math.prod(cur_sh[a1:-1])
+            c_last = cur_sh[-1]
+            chunk_ts: List[str] = []
+            for r_idx in range(cur_r):
+                ct = f"{node.op_id}_rsl_{stage_idx}"
+                stage_idx += 1
+                tensor_map[ct] = TensorDesc(ct, [inner_rows, c_last], tensor_map[out_t].dtype)
+                out_steps.append(
+                    _RawStep(
+                        op_kind="SLICE",
+                        source_op_ids=[],
+                        input_tensor=cur_t,
+                        output_tensor=ct,
+                        slice_dim=0,
+                        slice_start=r_idx * inner_rows,
+                        slice_len=inner_rows,
+                        slice_src_rows=cur_r * inner_rows,
+                        slice_src_cols=c_last,
+                    )
+                )
+                chunk_ts.append(ct)
+            nxt_sh = list(cur_sh)
+            for k in range(a0, a1):
+                nxt_sh[k] = 1
+            needs_final_scale = is_mean and is_last_run
+            red_dst = f"{node.op_id}_rsum_{stage_idx}" if (needs_final_scale or not is_last_run) else out_t
+            if red_dst != out_t:
+                stage_idx += 1
+                tensor_map[red_dst] = TensorDesc(red_dst, list(nxt_sh), tensor_map[out_t].dtype)
+            # Balanced pairwise reduction tree over chunk_ts.
+            level = list(chunk_ts)
+            while len(level) > 1:
+                next_level: List[str] = []
+                for pi in range(0, len(level), 2):
+                    if pi + 1 >= len(level):
+                        next_level.append(level[pi])
+                        continue
+                    is_root_add = (len(level) == 2)
+                    dst_a = red_dst if is_root_add else f"{node.op_id}_radd_{stage_idx}"
+                    if not is_root_add:
+                        stage_idx += 1
+                        tensor_map[dst_a] = TensorDesc(dst_a, [inner_rows, c_last], tensor_map[out_t].dtype)
+                    out_steps.append(
+                        _RawStep(
+                            op_kind="GATED_ACT",
+                            source_op_ids=[node.op_id] if (is_root_add and is_last_run and not needs_final_scale) else [],
+                            input_tensor=level[pi],
+                            src1_tensor=level[pi + 1],
+                            output_tensor=dst_a,
+                            gated_mode="ADD",
+                            src1_rows=inner_rows,
+                            src1_cols=c_last,
+                        )
+                    )
+                    next_level.append(dst_a)
+                level = next_level
+            if needs_final_scale:
+                out_steps.append(
+                    _RawStep(
+                        op_kind="GATED_ACT",
+                        source_op_ids=[node.op_id],
+                        input_tensor=red_dst,
+                        src1_tensor=red_dst,
+                        output_tensor=out_t,
+                        gated_mode="SCALE",
+                        scalar_const=1.0 / float(total_reduce),
+                    )
+                )
+                cur_t = out_t
+            else:
+                cur_t = red_dst
+            cur_sh = nxt_sh
+            continue
+
+        while cur_r > 255:
+            chunk = _pick_reduce_chunk(cur_r)
+            next_r = (cur_r + chunk - 1) // chunk
+            tmp_t = f"{node.op_id}_red_{stage_idx}"
+            stage_idx += 1
+            tensor_map[tmp_t] = TensorDesc(tmp_t, [1, outer * next_r, inner], tensor_map[out_t].dtype)
+            out_steps.append(
+                _RawStep(
+                    op_kind="POOL2D",
+                    source_op_ids=[],
+                    input_tensor=cur_t,
+                    output_tensor=tmp_t,
+                    gated_mode=pool_mode,
+                    attn_scale=1.0,
+                    im2col_attrs={
+                        "h_in": outer, "w_in": cur_r, "c_in": inner,
+                        "h_out": outer, "w_out": next_r,
+                        "kh": 1, "kw": chunk, "stride_h": 1, "stride_w": chunk,
+                        "pad_h": 0, "pad_w": 0,
+                    },
+                )
+            )
+            cur_t = tmp_t
+            cur_r = next_r
+
+        nxt_sh = list(cur_sh)
+        for k in range(a0, a1):
+            nxt_sh[k] = 1
+        out_rows, out_cols = _tensor_rows_cols(tensor_map[out_t].shape)
+        needs_repack = bool(tier3_mode and is_last_run and (outer != out_rows or inner != out_cols))
+        nxt_t = (
+            f"{node.op_id}_red_{stage_idx}"
+            if (not is_last_run or needs_repack)
+            else out_t
+        )
+        if nxt_t != out_t:
+            stage_idx += 1
+            nxt_desc_sh = [outer, inner] if needs_repack else list(nxt_sh)
+            tensor_map[nxt_t] = TensorDesc(nxt_t, nxt_desc_sh, tensor_map[out_t].dtype)
+        inv_scale = (1.0 / float(total_reduce)) if (is_mean and is_last_run) else 1.0
+        out_steps.append(
+            _RawStep(
+                op_kind="POOL2D",
+                source_op_ids=[node.op_id] if (is_last_run and not needs_repack) else [],
+                input_tensor=cur_t,
+                output_tensor=nxt_t,
+                gated_mode=pool_mode,
+                attn_scale=inv_scale,
+                im2col_attrs={
+                    "h_in": outer, "w_in": cur_r, "c_in": inner,
+                    "h_out": outer, "w_out": 1,
+                    "kh": 1, "kw": cur_r, "stride_h": 1, "stride_w": cur_r,
+                    "pad_h": 0, "pad_w": 0,
+                },
+            )
+        )
+        if needs_repack:
+            out_steps.append(
+                _RawStep(
+                    op_kind="TRANSPOSE",
+                    source_op_ids=[node.op_id],
+                    input_tensor=nxt_t,
+                    output_tensor=out_t,
+                    transpose_perm=[0, 1],
+                    transpose_in_shape=[outer, inner],
+                    in_logical_shape=[outer, inner],
+                )
+            )
+            cur_t = out_t
+        else:
+            cur_t = nxt_t
+        cur_sh = nxt_sh
+
+    return out_steps
+
+
+def _encode_nd_row_broadcast(
+    out_sh: Sequence[int],
+    b_sh: Sequence[int],
+) -> Tuple[int, List[int], List[int]]:
+    """Compress arbitrary NumPy row-axis broadcasting into a <=4D (dims, flags) descriptor.
+
+    Returns ``(1, dims4, flags4)`` when any row axis (excluding the last axis) broadcasts
+    and fits in <= 4 compressed dimensions; otherwise ``(0, [], [])``.
+    """
+    if len(out_sh) <= 1:
+        return 0, [], []
+    rank = len(out_sh)
+    pb = ([1] * max(0, rank - len(b_sh))) + list(b_sh)[-rank:]
+    out_r = [int(d) for d in out_sh[:-1]]
+    b_r = [int(d) for d in pb[:-1]]
+    if out_r == b_r:
+        return 0, [], []
+    runs: List[Tuple[int, int]] = []
+    has_bcast = False
+    for od, bd in zip(out_r, b_r):
+        if od <= 1:
+            continue
+        is_bc = 1 if (bd == 1 and od > 1) else 0
+        if is_bc:
+            has_bcast = True
+        if runs and runs[-1][1] == is_bc:
+            runs[-1] = (runs[-1][0] * od, is_bc)
+        else:
+            runs.append((od, is_bc))
+    if not has_bcast or len(runs) > 4:
+        return 0, [], []
+    pad_n = 4 - len(runs)
+    dims4 = ([1] * pad_n) + [d for d, _ in runs]
+    flags4 = ([0] * pad_n) + [f for _, f in runs]
+    return 1, dims4, flags4
+
+
 def _lower_dag_to_steps(
     graph: ATGraph,
     tensor_map: Dict[str, TensorDesc],
     tier3_mode: bool = False,
+    tensor_hw: Optional[Dict[str, Tuple[int, int]]] = None,
+    const_tensor_params: Optional[Dict[str, str]] = None,
 ) -> List[_RawStep]:
     """Fuse opportunistic Linear/Conv chains while preserving arbitrary DAG branches."""
+    graph_outputs = set(graph.outputs)
+
+    # Save original un-aliased input tensor names per op_id so downstream shape queries
+    # (Slice, Transpose, Concat, GridSample, BatchedMatMul, Linear, binary ops) inspect
+    # logical shapes BEFORE zero-copy alias resolution.
+    orig_inputs_by_id: Dict[str, List[str]] = {n.op_id: list(n.inputs) for n in graph.nodes}
+
+    # Zero-copy alias elimination for internal Reshape & shape-preserving Broadcast nodes,
+    # plus static constant tensor registration for 0-input Broadcast(is_const=True).
+    alias_of: Dict[str, str] = {}
+    alias_skip_ids: Set[str] = set()
+    alias_op_sources: List[Tuple[str, str]] = []
+    const_op_sources: List[Tuple[str, str]] = []
+    if const_tensor_params is None:
+        const_tensor_params = {}
+
+    def _resolve_alias(tname: str) -> str:
+        cur = tname
+        while cur in alias_of:
+            cur = alias_of[cur]
+        return cur
+
+    def _orig_in_shape(node: OpNode, idx: int) -> List[int]:
+        orig_inps = orig_inputs_by_id.get(node.op_id, node.inputs)
+        t_orig = orig_inps[idx]
+        if t_orig in tensor_map:
+            return list(tensor_map[t_orig].shape)
+        return list(tensor_map[node.inputs[idx]].shape)
+
+    for n in graph.nodes:
+        if n.op_type == "Broadcast" and len(n.inputs) == 0 and "const" in n.params:
+            dst_t = n.outputs[0]
+            if dst_t not in graph_outputs:
+                const_tensor_params[dst_t] = n.params["const"]
+                alias_skip_ids.add(n.op_id)
+                const_op_sources.append((n.op_id, dst_t))
+            continue
+        if n.op_type == "Reshape" and len(n.inputs) == 1:
+            src_r = _resolve_alias(n.inputs[0])
+            dst_t = n.outputs[0]
+            if dst_t not in graph_outputs and src_r in tensor_map and dst_t in tensor_map:
+                # In Tier-3 8-channel row-striped GDDR6, changing (rows, cols) alters stripe
+                # geometry and requires a concrete row-repacking step rather than zero-copy aliasing.
+                same_rc = (
+                    (not tier3_mode)
+                    or (_tensor_rows_cols(tensor_map[src_r].shape) == _tensor_rows_cols(tensor_map[dst_t].shape))
+                )
+                if same_rc:
+                    alias_of[dst_t] = src_r
+                    alias_skip_ids.add(n.op_id)
+                    alias_op_sources.append((n.op_id, src_r))
+            continue
+        if n.op_type == "Broadcast" and len(n.inputs) == 1:
+            src_r = _resolve_alias(n.inputs[0])
+            dst_t = n.outputs[0]
+            if (
+                dst_t not in graph_outputs
+                and src_r in tensor_map
+                and dst_t in tensor_map
+                and tensor_map[src_r].shape == tensor_map[dst_t].shape
+            ):
+                alias_of[dst_t] = src_r
+                alias_skip_ids.add(n.op_id)
+                alias_op_sources.append((n.op_id, src_r))
+
+    if alias_of or alias_skip_ids:
+        work_nodes = [
+            OpNode(
+                op_id=n.op_id,
+                op_type=n.op_type,
+                inputs=[_resolve_alias(inp) for inp in n.inputs],
+                outputs=list(n.outputs),
+                attrs=n.attrs,
+                params=n.params,
+                precision_hint=n.precision_hint,
+            )
+            for n in graph.nodes
+            if n.op_id not in alias_skip_ids
+        ]
+        work_graph = ATGraph(
+            model_name=graph.model_name,
+            batch_size=graph.batch_size,
+            inputs=graph.inputs,
+            outputs=graph.outputs,
+            tensors=graph.tensors,
+            nodes=work_nodes,
+            folded_transforms=graph.folded_transforms,
+            metadata=graph.metadata,
+        )
+    else:
+        work_nodes = graph.nodes
+        work_graph = graph
+
     consumers: Dict[str, List[OpNode]] = defaultdict(list)
     prod_of: Dict[str, OpNode] = {}
-    for n in graph.nodes:
+    for n in work_nodes:
         for o in n.outputs:
             prod_of[o] = n
         for inp in n.inputs:
             consumers[inp].append(n)
 
     # Detect 4-way 2x2 strided-2 Slice + Concat patterns -> FOCUS_S2D.
-    graph_outputs = set(graph.outputs)
     focus_by_root, focus_skip_ids = _detect_focus_s2d_groups(
-        graph, tensor_map, prod_of, consumers, graph_outputs
+        work_graph, tensor_map, prod_of, consumers, graph_outputs
     )
 
     # General dual-DST gated binary DAG fusion: fold F(unary_chain_a(Linear(x, W_a)),
     # unary_chain_b(Linear(x, W_b))) + post_chain + residual into one dual-DST SFPU step.
-    node_order = {n.op_id: idx for idx, n in enumerate(graph.nodes)}
+    node_order = {n.op_id: idx for idx, n in enumerate(work_nodes)}
     fused_gu_gate_ids: Dict[str, Tuple[OpNode, OpNode, List[OpNode], str, Optional[Dict[str, object]], str, Optional[str]]] = {}
     fused_gu_skip_ids = set()
     fmt_rank = {"BFP4": 0, "BFP8": 1, "BF16": 2}
-    for n in graph.nodes:
+    for n in work_nodes:
         if n.op_id in focus_skip_ids or n.op_id in focus_by_root:
             continue
-        if n.op_type in ("SwiGLU", "GeGLU", "Mul", "Add", "Sub"):
+        if _is_binary_sfpu_node(n):
+            sh_a = _orig_in_shape(n, 0)
+            sh_b = _orig_in_shape(n, 1)
+            if sh_a != sh_b or sh_a != list(tensor_map[n.outputs[0]].shape):
+                continue
             pg, chain_g = _walk_back_to_linear(n.inputs[0], prod_of, consumers, graph_outputs)
             pu, chain_u = _walk_back_to_linear(n.inputs[1], prod_of, consumers, graph_outputs)
             if (
@@ -602,6 +1414,7 @@ def _lower_dag_to_steps(
                 and pg.op_id not in fused_gu_gate_ids and pg.op_id not in fused_gu_skip_ids
                 and pu.op_id not in fused_gu_gate_ids and pu.op_id not in fused_gu_skip_ids
                 and pg.inputs[0] == pu.inputs[0]
+                and _orig_in_shape(pg, 0) == _orig_in_shape(pu, 0)
                 and tensor_map[pg.outputs[0]].shape == tensor_map[pu.outputs[0]].shape
             ):
                 # Ensure `anchor` is whichever of (pg, pu) appears earlier in topological order.
@@ -614,28 +1427,30 @@ def _lower_dag_to_steps(
                 eu: SfpuExpr = var("u")
                 for u in chain_u:
                     eu = _apply_unary_to_sfpu_expr(u, eu)
-                if n.op_type == "SwiGLU":
-                    comb = mul(silu(eg), eu)
-                elif n.op_type == "GeGLU":
-                    comb = mul(gelu_tanh(eg), eu)
-                elif n.op_type == "Mul":
-                    comb = mul(eg, eu)
-                elif n.op_type == "Add":
-                    comb = add(eg, eu)
-                else:
-                    comb = sub(eg, eu)
+                comb = _apply_binary_to_sfpu_expr(n, eg, eu)
 
                 out_t = n.outputs[0]
                 post_nodes: List[OpNode] = []
-                while out_t not in graph_outputs:
-                    cons = consumers.get(out_t, [])
-                    if len(cons) == 1 and cons[0].op_type in _UNARY_SFPU_OPS:
-                        pn = cons[0]
-                        comb = _apply_unary_to_sfpu_expr(pn, comb)
-                        post_nodes.append(pn)
-                        out_t = pn.outputs[0]
-                    else:
-                        break
+                if not tier3_mode:
+                    while out_t not in graph_outputs:
+                        cons = consumers.get(out_t, [])
+                        if len(cons) == 1 and _is_unary_sfpu_node(cons[0]):
+                            pn = cons[0]
+                            comb = _apply_unary_to_sfpu_expr(pn, comb)
+                            post_nodes.append(pn)
+                            out_t = pn.outputs[0]
+                        else:
+                            break
+
+                # Keep canonical SWIGLU_GU / GEGLU_GU when exact standard pattern (zero extra TRISC1 bytes).
+                if n.op_type == "SwiGLU" and not chain_g and not chain_u and not post_nodes:
+                    act_name, dag_dict = "SWIGLU_GU", None
+                elif n.op_type == "GeGLU" and not chain_g and not chain_u and not post_nodes:
+                    act_name, dag_dict = "GEGLU_GU", None
+                else:
+                    if tier3_mode:
+                        continue
+                    act_name, dag_dict = "CUSTOM_DUAL_DAG", expr_to_dict(comb)
 
                 res_t: Optional[str] = None
                 res_node: Optional[OpNode] = None
@@ -643,30 +1458,36 @@ def _lower_dag_to_steps(
                     cons = consumers.get(out_t, [])
                     if len(cons) == 1 and cons[0].op_type == "Add":
                         add_n = cons[0]
-                        other = add_n.inputs[1] if add_n.inputs[0] == out_t else add_n.inputs[0]
+                        other_idx = 1 if add_n.inputs[0] == out_t else 0
+                        other = add_n.inputs[other_idx]
                         other_p = prod_of.get(other)
-                        if other != out_t and (other_p is None or node_order[other_p.op_id] < node_order[pg.op_id]):
+                        other_sh = _orig_in_shape(add_n, other_idx)
+                        out_sh_cur = tensor_map[out_t].shape
+                        add_out_sh = tensor_map[add_n.outputs[0]].shape
+                        same_res_shape = (
+                            math.prod(other_sh) == math.prod(out_sh_cur)
+                            and math.prod(other_sh) == math.prod(add_out_sh)
+                            and _tensor_rows_cols(other_sh) == _tensor_rows_cols(out_sh_cur)
+                        )
+                        if (
+                            same_res_shape
+                            and other != out_t
+                            and (other_p is None or node_order[other_p.op_id] < node_order[pg.op_id])
+                        ):
                             res_t = other
                             res_node = add_n
                             out_t = add_n.outputs[0]
 
                 all_extra = list(chain_g) + [pu] + list(chain_u) + [n] + post_nodes + ([res_node] if res_node else [])
-                # Keep canonical SWIGLU_GU / GEGLU_GU when exact standard pattern (zero extra TRISC1 bytes).
-                if n.op_type == "SwiGLU" and not chain_g and not chain_u and not post_nodes:
-                    act_name, dag_dict = "SWIGLU_GU", None
-                elif n.op_type == "GeGLU" and not chain_g and not chain_u and not post_nodes:
-                    act_name, dag_dict = "GEGLU_GU", None
-                else:
-                    act_name, dag_dict = "CUSTOM_DUAL_DAG", expr_to_dict(comb)
-
                 fused_gu_gate_ids[pg.op_id] = (pg, pu, all_extra, act_name, dag_dict, out_t, res_t)
                 for ex in all_extra:
                     fused_gu_skip_ids.add(ex.op_id)
 
-    consumed_ids = set()
+    consumed_ids: Set[str] = set()
+    tail_blocked_ids: Set[str] = fused_gu_skip_ids | focus_skip_ids | set(fused_gu_gate_ids.keys()) | set(focus_by_root.keys())
     steps: List[_RawStep] = []
 
-    for n in graph.nodes:
+    for n in work_nodes:
         if n.op_id in consumed_ids or n.op_id in fused_gu_skip_ids or n.op_id in focus_skip_ids:
             continue
 
@@ -692,21 +1513,99 @@ def _lower_dag_to_steps(
             )
             continue
 
-        # 1. LayerNorm / RMSNorm: fuse into Linear if single-consumer Linear; else emit shared NORM step.
-        if n.op_type in ("LayerNorm", "RMSNorm"):
-            if not n.attrs.get("affine_folded", False):
-                raise ValueError(
-                    f"Norm node {n.op_id} must be folded into downstream Linear before scheduling"
+        # 0b. Non-aliased Reshape (graph output or Tier-3 row/col stripe-geometry change).
+        if n.op_type == "Reshape":
+            consumed_ids.add(n.op_id)
+            out_t = n.outputs[0]
+            src_rows, src_cols = _tensor_rows_cols(tensor_map[n.inputs[0]].shape)
+            dst_rows, dst_cols = _tensor_rows_cols(tensor_map[out_t].shape)
+            if src_rows == dst_rows and src_cols == dst_cols:
+                steps.append(
+                    _RawStep(
+                        op_kind="SLICE",
+                        source_op_ids=[n.op_id],
+                        input_tensor=n.inputs[0],
+                        output_tensor=out_t,
+                        slice_dim=1,
+                        slice_start=0,
+                        slice_len=dst_cols,
+                        slice_src_rows=dst_rows,
+                        slice_src_cols=dst_cols,
+                        in_logical_shape=_orig_in_shape(n, 0),
+                    )
                 )
+            else:
+                steps.append(
+                    _RawStep(
+                        op_kind="TRANSPOSE",
+                        source_op_ids=[n.op_id],
+                        input_tensor=n.inputs[0],
+                        output_tensor=out_t,
+                        transpose_perm=[0, 1, 2, 3],
+                        transpose_in_shape=[1, 1, src_rows, src_cols],
+                        in_logical_shape=[1, 1, src_rows, src_cols],
+                    )
+                )
+            continue
+
+        # 0c. General contiguous Slice -> SLICE.
+        if n.op_type == "Slice":
+            consumed_ids.add(n.op_id)
+            orig_sh = _orig_in_shape(n, 0)
+            in_hw = tensor_hw.get(n.inputs[0]) if tensor_hw is not None else None
+            s_dim, s_start, s_len, s_rows, s_cols = _lower_slice_params(orig_sh, n.attrs, in_hw=in_hw)
+            steps.append(
+                _RawStep(
+                    op_kind="SLICE",
+                    source_op_ids=[n.op_id],
+                    input_tensor=n.inputs[0],
+                    output_tensor=n.outputs[0],
+                    slice_dim=s_dim,
+                    slice_start=s_start,
+                    slice_len=s_len,
+                    slice_src_rows=s_rows,
+                    slice_src_cols=s_cols,
+                    in_logical_shape=orig_sh,
+                )
+            )
+            continue
+
+        # 0d. General Transpose -> TRANSPOSE (coalesced to <=4D if >4D).
+        if n.op_type == "Transpose":
+            consumed_ids.add(n.op_id)
+            orig_sh = _orig_in_shape(n, 0)
+            sh_4d, perm_4d = _coalesce_transpose_to_4d(orig_sh, n.attrs["perm"])
+            steps.append(
+                _RawStep(
+                    op_kind="TRANSPOSE",
+                    source_op_ids=[n.op_id],
+                    input_tensor=n.inputs[0],
+                    output_tensor=n.outputs[0],
+                    transpose_perm=perm_4d,
+                    transpose_in_shape=sh_4d,
+                    in_logical_shape=orig_sh,
+                )
+            )
+            continue
+
+        # 1. LayerNorm / RMSNorm: fuse into Linear if affine-folded single-consumer Linear; else standalone NORM.
+        if n.op_type in ("LayerNorm", "RMSNorm"):
+            orig_sh = _orig_in_shape(n, 0)
             norm_out = n.outputs[0]
             norm_cons = consumers.get(norm_out, [])
             norm_kind = "LAYERNORM" if n.op_type == "LayerNorm" else "RMSNORM"
             eps = float(n.attrs.get("eps", 1e-5))
+            w_param = n.params.get("weight")
+            b_param = n.params.get("bias")
+            has_affine = (w_param is not None) or (b_param is not None)
             if (
-                len(norm_cons) == 1
+                (not has_affine)
+                and bool(n.attrs.get("affine_folded", False))
+                and len(norm_cons) == 1
                 and norm_cons[0].op_type == "Linear"
                 and norm_cons[0].op_id not in fused_gu_gate_ids
                 and norm_out not in graph_outputs
+                and _orig_in_shape(norm_cons[0], 0)[-1] == orig_sh[-1]
             ):
                 lin = norm_cons[0]
                 consumed_ids.add(n.op_id)
@@ -714,11 +1613,17 @@ def _lower_dag_to_steps(
                 steps.append(_fuse_linear_tail(
                     lin, n.inputs[0], [n.op_id, lin.op_id], norm_kind, eps,
                     consumers, graph_outputs, consumed_ids, prod_of, node_order,
+                    allow_custom_sfpu=(not tier3_mode),
+                    blocked_ids=tail_blocked_ids,
+                    tensor_map=tensor_map,
+                    orig_inputs_by_id=orig_inputs_by_id,
+                    in_logical_shape=orig_sh,
                 ))
             else:
                 consumed_ids.add(n.op_id)
                 only_linears = (
-                    (norm_out not in graph_outputs)
+                    (not has_affine)
+                    and (norm_out not in graph_outputs)
                     and bool(norm_cons)
                     and all(c.op_type == "Linear" for c in norm_cons)
                 )
@@ -731,8 +1636,35 @@ def _lower_dag_to_steps(
                         pre_norm=norm_kind,
                         norm_eps=eps,
                         norm_to_xtiled=only_linears,
+                        aux_param=w_param,
+                        aux_param2=b_param,
+                        head_dim=0,
+                        in_logical_shape=orig_sh,
                     )
                 )
+            continue
+
+        # 1b. QKNorm -> per-head RMSNORM with optional weight parameter.
+        if n.op_type == "QKNorm":
+            consumed_ids.add(n.op_id)
+            orig_sh = _orig_in_shape(n, 0)
+            _, qk_cols = _tensor_rows_cols(orig_sh)
+            dh = int(n.attrs["head_dim"])
+            n_heads = int(n.attrs.get("num_heads", qk_cols // max(1, dh)))
+            steps.append(
+                _RawStep(
+                    op_kind="NORM",
+                    source_op_ids=[n.op_id],
+                    input_tensor=n.inputs[0],
+                    output_tensor=n.outputs[0],
+                    pre_norm="RMSNORM",
+                    norm_eps=float(n.attrs.get("eps", 1e-5)),
+                    num_q_heads=n_heads,
+                    head_dim=dh,
+                    aux_param=n.params.get("weight"),
+                    in_logical_shape=orig_sh,
+                )
+            )
             continue
 
         # Fused dual-DST gated linear executed in TRISC1 32-lane SFPU.
@@ -763,23 +1695,38 @@ def _lower_dag_to_steps(
                     fidelity_hint=fid,
                     sfpu_dag=dag_dict,
                     sfpu_dual_dst=True,
+                    in_logical_shape=_orig_in_shape(pg, 0),
                 )
             )
             continue
 
-        # 2b. Standalone Linear (+ optional Act + optional Residual Add).
+        # 2b. Standalone Linear (+ optional Act/SFPU DAG + optional Residual Add).
         if n.op_type == "Linear":
             consumed_ids.add(n.op_id)
             steps.append(_fuse_linear_tail(
                 n, n.inputs[0], [n.op_id], "NONE", 1e-5,
                 consumers, graph_outputs, consumed_ids, prod_of, node_order,
                 allow_custom_sfpu=(not tier3_mode),
+                blocked_ids=tail_blocked_ids,
+                tensor_map=tensor_map,
+                orig_inputs_by_id=orig_inputs_by_id,
+                in_logical_shape=_orig_in_shape(n, 0),
             ))
             continue
 
-        # 3. RoPE
+        # 3. RoPE (both legacy theta and precomputed cos/sin table styles: HALF_SPLIT / ROTATE_HALF)
         if n.op_type == "RoPE":
             consumed_ids.add(n.op_id)
+            orig_sh = _orig_in_shape(n, 0)
+            has_tables = bool(n.attrs.get("has_tables", False)) or ("cos" in n.params and "sin" in n.params)
+            if has_tables:
+                r_style = str(n.attrs.get("rope_style", "HALF_SPLIT")).upper()
+                a_param = n.params.get("cos")
+                a_param2 = n.params.get("sin")
+            else:
+                r_style = "THETA"
+                a_param = None
+                a_param2 = None
             steps.append(
                 _RawStep(
                     op_kind="ROPE",
@@ -789,6 +1736,10 @@ def _lower_dag_to_steps(
                     num_q_heads=int(n.attrs["num_heads"]),
                     head_dim=int(n.attrs["head_dim"]),
                     rope_theta=float(n.attrs.get("theta", 10000.0)),
+                    rope_style=r_style,
+                    aux_param=a_param,
+                    aux_param2=a_param2,
+                    in_logical_shape=orig_sh,
                 )
             )
             continue
@@ -796,9 +1747,13 @@ def _lower_dag_to_steps(
         # 4. ScaledDotProductAttn / CrossAttn (Head-aligned 2D Local-SRAM or FPU FlashAttention)
         if n.op_type in ("ScaledDotProductAttn", "CrossAttn"):
             consumed_ids.add(n.op_id)
+            q_sh = _orig_in_shape(n, 0)
+            k_sh = _orig_in_shape(n, 1)
+            v_sh = _orig_in_shape(n, 2)
             hq = int(n.attrs["num_q_heads"])
             hkv = int(n.attrs.get("num_kv_heads", hq))
-            _, q_cols = _tensor_rows_cols(tensor_map[n.inputs[0]].shape)
+            _, q_cols = _tensor_rows_cols(q_sh)
+            seq_kv, k_cols = _tensor_rows_cols(k_sh)
             dh = int(n.attrs.get("head_dim", q_cols // max(1, hq)))
             scale_val = float(n.attrs.get("scale", 1.0 / math.sqrt(max(1, dh))))
             steps.append(
@@ -814,6 +1769,11 @@ def _lower_dag_to_steps(
                     head_dim=dh,
                     causal=bool(n.attrs.get("causal", False)),
                     attn_scale=scale_val,
+                    src1_rows=seq_kv,
+                    src1_cols=k_cols,
+                    in_logical_shape=q_sh,
+                    src1_logical_shape=k_sh,
+                    src2_logical_shape=v_sh,
                 )
             )
             continue
@@ -821,39 +1781,166 @@ def _lower_dag_to_steps(
         # 4b. General BatchedMatMul (3-TRISC Tensix FPU dynamic [B, H_a, M, K] @ [B, H_b, K, N])
         if n.op_type == "BatchedMatMul":
             consumed_ids.add(n.op_id)
+            a_sh = _orig_in_shape(n, 0)
+            b_sh = _orig_in_shape(n, 1)
+            b_rows, b_cols = _tensor_rows_cols(b_sh)
+            ha = int(n.attrs["num_heads_a"])
+            hb = int(n.attrs["num_heads_b"])
+            a_in_t = n.inputs[0]
+            # When LHS broadcasts across RHS heads (ha < hb, hb % ha == 0), expand LHS via
+            # O(log2(rep)) CONCAT_M doubling so BMM always satisfies ha >= hb and ha % hb == 0.
+            if ha < hb and ha > 0 and (hb % ha) == 0:
+                rep = hb // ha
+                a_rows_base, a_cols_base = _tensor_rows_cols(a_sh)
+                powers: List[Tuple[int, str]] = [(1, a_in_t)]
+                cur_m = 1
+                bmm_tmp = 0
+                while cur_m * 2 <= rep:
+                    pm, pt = powers[-1]
+                    dm = pm * 2
+                    dst_p = f"{n.op_id}_bmm_a_p{bmm_tmp}"
+                    bmm_tmp += 1
+                    tensor_map[dst_p] = TensorDesc(dst_p, [dm * a_rows_base, a_cols_base], tensor_map[n.outputs[0]].dtype)
+                    steps.append(
+                        _RawStep(
+                            op_kind="GATED_ACT",
+                            source_op_ids=[],
+                            input_tensor=pt,
+                            src1_tensor=pt,
+                            output_tensor=dst_p,
+                            gated_mode="CONCAT_M",
+                            src1_rows=pm * a_rows_base,
+                            src1_cols=a_cols_base,
+                        )
+                    )
+                    powers.append((dm, dst_p))
+                    cur_m = dm
+                if cur_m < rep:
+                    rem = rep
+                    parts: List[Tuple[int, str]] = []
+                    for pm, pt in reversed(powers):
+                        if pm <= rem:
+                            parts.append((pm, pt))
+                            rem -= pm
+                    acc_m, acc_t = parts[0]
+                    for pm, pt in parts[1:]:
+                        acc_m += pm
+                        dst_c = f"{n.op_id}_bmm_a_c{bmm_tmp}"
+                        bmm_tmp += 1
+                        tensor_map[dst_c] = TensorDesc(dst_c, [acc_m * a_rows_base, a_cols_base], tensor_map[n.outputs[0]].dtype)
+                        steps.append(
+                            _RawStep(
+                                op_kind="GATED_ACT",
+                                source_op_ids=[],
+                                input_tensor=acc_t,
+                                src1_tensor=pt,
+                                output_tensor=dst_c,
+                                gated_mode="CONCAT_M",
+                                src1_rows=pm * a_rows_base,
+                                src1_cols=a_cols_base,
+                            )
+                        )
+                        acc_t = dst_c
+                    a_in_t = acc_t
+                else:
+                    a_in_t = powers[-1][1]
+                a_sh = [rep * a_rows_base, a_cols_base]
+                ha = hb
             steps.append(
                 _RawStep(
                     op_kind="BMM",
                     source_op_ids=[n.op_id],
-                    input_tensor=n.inputs[0],
+                    input_tensor=a_in_t,
                     src1_tensor=n.inputs[1],
                     output_tensor=n.outputs[0],
-                    num_q_heads=int(n.attrs["num_heads_a"]),
-                    num_kv_heads=int(n.attrs["num_heads_b"]),
+                    num_q_heads=ha,
+                    num_kv_heads=hb,
                     head_dim=int(n.attrs["k"]),
                     attn_scale=float(n.attrs.get("scale", 1.0)),
                     bmm_transpose_b=bool(n.attrs.get("transpose_b", False)),
+                    src1_rows=b_rows,
+                    src1_cols=b_cols,
+                    batch_views=max(1, max(ha, hb)),
+                    in_logical_shape=a_sh,
+                    src1_logical_shape=b_sh,
                 )
             )
             continue
 
-        # 5. Gated / Elementwise binary or standalone activation ops
-        if n.op_type in ("SwiGLU", "GeGLU", "Mul", "Add"):
+        # 5. Gated / Elementwise binary or standalone activation/math ops
+        if n.op_type in ("SwiGLU", "GeGLU", "Mul", "Add", "Sub"):
             consumed_ids.add(n.op_id)
             mode = n.op_type.upper()
+            in0, in1 = n.inputs[0], n.inputs[1]
+            sh0, sh1 = _orig_in_shape(n, 0), _orig_in_shape(n, 1)
+            out_sh = list(tensor_map[n.outputs[0]].shape)
+            # For commutative Add/Mul, keep the full-sized operand as input_tensor and
+            # the broadcast operand as src1_tensor so src1_rows/src1_cols encode broadcast cleanly.
+            if n.op_type in ("Add", "Mul") and math.prod(sh0) < math.prod(sh1):
+                in0, in1 = in1, in0
+                sh0, sh1 = sh1, sh0
+            s1_rows, s1_cols = _tensor_rows_cols(sh1)
+            nd_bc_flag, nd_bc_dims, nd_bc_flags = (
+                _encode_nd_row_broadcast(out_sh, sh1)
+                if n.op_type in ("Mul", "Add", "Sub")
+                else (0, [], [])
+            )
             steps.append(
                 _RawStep(
                     op_kind="GATED_ACT",
                     source_op_ids=[n.op_id],
-                    input_tensor=n.inputs[0],
-                    src1_tensor=n.inputs[1],
+                    input_tensor=in0,
+                    src1_tensor=in1,
                     output_tensor=n.outputs[0],
                     gated_mode=mode,
+                    src1_rows=s1_rows,
+                    src1_cols=s1_cols,
+                    slice_start=nd_bc_flag,
+                    transpose_in_shape=nd_bc_dims,
+                    transpose_perm=nd_bc_flags,
+                    in_logical_shape=sh0,
+                    src1_logical_shape=sh1,
                 )
             )
             continue
 
-        if n.op_type in ("ReLU", "SiLU", "GELU", "Sigmoid", "Softmax"):
+        if n.op_type == "Div":
+            consumed_ids.add(n.op_id)
+            if len(n.inputs) >= 2:
+                sh0, sh1 = _orig_in_shape(n, 0), _orig_in_shape(n, 1)
+                out_sh = list(tensor_map[n.outputs[0]].shape)
+                s1_rows, s1_cols = _tensor_rows_cols(sh1)
+                nd_bc_flag, nd_bc_dims, nd_bc_flags = _encode_nd_row_broadcast(out_sh, sh1)
+                steps.append(
+                    _RawStep(
+                        op_kind="GATED_ACT",
+                        source_op_ids=[n.op_id],
+                        input_tensor=n.inputs[0],
+                        src1_tensor=n.inputs[1],
+                        output_tensor=n.outputs[0],
+                        gated_mode="DIV",
+                        src1_rows=s1_rows,
+                        src1_cols=s1_cols,
+                        slice_start=nd_bc_flag,
+                        transpose_in_shape=nd_bc_dims,
+                        transpose_perm=nd_bc_flags,
+                        in_logical_shape=sh0,
+                        src1_logical_shape=sh1,
+                    )
+                )
+            elif "divisor" in n.attrs and float(n.attrs["divisor"]) != 0.0:
+                steps.extend(
+                    _emit_scale_steps(
+                        [n.op_id], n.inputs[0], n.outputs[0],
+                        1.0 / float(n.attrs["divisor"]), tensor_map,
+                        orig_in_shape=_orig_in_shape(n, 0),
+                    )
+                )
+            else:
+                raise NotImplementedError(f"AT-Turbo DAG scheduler: invalid Div node ({n.op_id})")
+            continue
+
+        if n.op_type in ("ReLU", "SiLU", "GELU", "Sigmoid", "Softmax", "Rsqrt", "Rcp", "Exp", "Log", "Tanh"):
             consumed_ids.add(n.op_id)
             steps.append(
                 _RawStep(
@@ -863,6 +1950,345 @@ def _lower_dag_to_steps(
                     src1_tensor=n.inputs[0],
                     output_tensor=n.outputs[0],
                     gated_mode=n.op_type.upper(),
+                    in_logical_shape=_orig_in_shape(n, 0),
+                )
+            )
+            continue
+
+        if n.op_type == "AddConst":
+            consumed_ids.add(n.op_id)
+            beta = float(n.attrs.get("beta", n.attrs.get("value", 0.0)))
+            steps.append(
+                _RawStep(
+                    op_kind="GATED_ACT",
+                    source_op_ids=[n.op_id],
+                    input_tensor=n.inputs[0],
+                    src1_tensor=n.inputs[0],
+                    output_tensor=n.outputs[0],
+                    gated_mode="ADD_CONST",
+                    scalar_const=beta,
+                    in_logical_shape=_orig_in_shape(n, 0),
+                )
+            )
+            continue
+
+        if n.op_type == "Clamp":
+            consumed_ids.add(n.op_id)
+            raw_min = n.attrs.get("min")
+            raw_max = n.attrs.get("max")
+            min_v = float(raw_min) if raw_min is not None else -3.40282347e38
+            max_v = float(raw_max) if raw_max is not None else 3.40282347e38
+            steps.append(
+                _RawStep(
+                    op_kind="GATED_ACT",
+                    source_op_ids=[n.op_id],
+                    input_tensor=n.inputs[0],
+                    src1_tensor=n.inputs[0],
+                    output_tensor=n.outputs[0],
+                    gated_mode="CLAMP",
+                    scalar_const=min_v,
+                    scalar_const2=max_v,
+                    in_logical_shape=_orig_in_shape(n, 0),
+                )
+            )
+            continue
+
+        if n.op_type == "Pow":
+            consumed_ids.add(n.op_id)
+            exp_val = _pow_exponent(n) if len(n.inputs) == 1 else None
+            src_t = n.inputs[0]
+            out_t = n.outputs[0]
+            orig_sh = _orig_in_shape(n, 0)
+            if exp_val is not None:
+                if abs(exp_val - 2.0) < 1e-7:
+                    steps.append(
+                        _RawStep(
+                            op_kind="GATED_ACT",
+                            source_op_ids=[n.op_id],
+                            input_tensor=src_t,
+                            src1_tensor=src_t,
+                            output_tensor=out_t,
+                            gated_mode="SQUARE",
+                            in_logical_shape=orig_sh,
+                        )
+                    )
+                    continue
+                if abs(exp_val + 0.5) < 1e-7:
+                    steps.append(
+                        _RawStep(
+                            op_kind="GATED_ACT",
+                            source_op_ids=[n.op_id],
+                            input_tensor=src_t,
+                            src1_tensor=src_t,
+                            output_tensor=out_t,
+                            gated_mode="RSQRT",
+                            in_logical_shape=orig_sh,
+                        )
+                    )
+                    continue
+                if abs(exp_val + 1.0) < 1e-7:
+                    steps.append(
+                        _RawStep(
+                            op_kind="GATED_ACT",
+                            source_op_ids=[n.op_id],
+                            input_tensor=src_t,
+                            src1_tensor=src_t,
+                            output_tensor=out_t,
+                            gated_mode="RCP",
+                            in_logical_shape=orig_sh,
+                        )
+                    )
+                    continue
+                if abs(exp_val - 0.5) < 1e-7:
+                    tmp_t = f"{n.op_id}_rsqrt"
+                    tensor_map[tmp_t] = TensorDesc(tmp_t, list(tensor_map[out_t].shape), tensor_map[out_t].dtype)
+                    steps.append(
+                        _RawStep(
+                            op_kind="GATED_ACT",
+                            source_op_ids=[],
+                            input_tensor=src_t,
+                            src1_tensor=src_t,
+                            output_tensor=tmp_t,
+                            gated_mode="RSQRT",
+                            in_logical_shape=orig_sh,
+                        )
+                    )
+                    o_rows, o_cols = _tensor_rows_cols(tensor_map[out_t].shape)
+                    steps.append(
+                        _RawStep(
+                            op_kind="GATED_ACT",
+                            source_op_ids=[n.op_id],
+                            input_tensor=src_t,
+                            src1_tensor=tmp_t,
+                            output_tensor=out_t,
+                            gated_mode="MUL",
+                            src1_rows=o_rows,
+                            src1_cols=o_cols,
+                            in_logical_shape=orig_sh,
+                        )
+                    )
+                    continue
+                if abs(exp_val + 2.0) < 1e-7:
+                    tmp_t = f"{n.op_id}_sq"
+                    tensor_map[tmp_t] = TensorDesc(tmp_t, list(tensor_map[out_t].shape), tensor_map[out_t].dtype)
+                    steps.append(
+                        _RawStep(
+                            op_kind="GATED_ACT",
+                            source_op_ids=[],
+                            input_tensor=src_t,
+                            src1_tensor=src_t,
+                            output_tensor=tmp_t,
+                            gated_mode="SQUARE",
+                            in_logical_shape=orig_sh,
+                        )
+                    )
+                    steps.append(
+                        _RawStep(
+                            op_kind="GATED_ACT",
+                            source_op_ids=[n.op_id],
+                            input_tensor=tmp_t,
+                            src1_tensor=tmp_t,
+                            output_tensor=out_t,
+                            gated_mode="RCP",
+                        )
+                    )
+                    continue
+                if abs(exp_val - 3.0) < 1e-7:
+                    tmp_t = f"{n.op_id}_sq"
+                    tensor_map[tmp_t] = TensorDesc(tmp_t, list(tensor_map[out_t].shape), tensor_map[out_t].dtype)
+                    steps.append(
+                        _RawStep(
+                            op_kind="GATED_ACT",
+                            source_op_ids=[],
+                            input_tensor=src_t,
+                            src1_tensor=src_t,
+                            output_tensor=tmp_t,
+                            gated_mode="SQUARE",
+                            in_logical_shape=orig_sh,
+                        )
+                    )
+                    o_rows, o_cols = _tensor_rows_cols(tensor_map[out_t].shape)
+                    steps.append(
+                        _RawStep(
+                            op_kind="GATED_ACT",
+                            source_op_ids=[n.op_id],
+                            input_tensor=tmp_t,
+                            src1_tensor=src_t,
+                            output_tensor=out_t,
+                            gated_mode="MUL",
+                            src1_rows=o_rows,
+                            src1_cols=o_cols,
+                        )
+                    )
+                    continue
+                if abs(exp_val - 1.0) < 1e-7:
+                    steps.append(
+                        _RawStep(
+                            op_kind="GATED_ACT",
+                            source_op_ids=[n.op_id],
+                            input_tensor=src_t,
+                            src1_tensor=src_t,
+                            output_tensor=out_t,
+                            gated_mode="NONE",
+                            in_logical_shape=orig_sh,
+                        )
+                    )
+                    continue
+                if math.isfinite(exp_val):
+                    lg_t = f"{n.op_id}_log"
+                    sc_t = f"{n.op_id}_scl"
+                    tensor_map[lg_t] = TensorDesc(lg_t, list(tensor_map[out_t].shape), tensor_map[out_t].dtype)
+                    tensor_map[sc_t] = TensorDesc(sc_t, list(tensor_map[out_t].shape), tensor_map[out_t].dtype)
+                    steps.append(
+                        _RawStep(
+                            op_kind="GATED_ACT",
+                            source_op_ids=[],
+                            input_tensor=src_t,
+                            src1_tensor=src_t,
+                            output_tensor=lg_t,
+                            gated_mode="LOG",
+                            in_logical_shape=orig_sh,
+                        )
+                    )
+                    steps.extend(_emit_scale_steps([], lg_t, sc_t, exp_val, tensor_map))
+                    steps.append(
+                        _RawStep(
+                            op_kind="GATED_ACT",
+                            source_op_ids=[n.op_id],
+                            input_tensor=sc_t,
+                            src1_tensor=sc_t,
+                            output_tensor=out_t,
+                            gated_mode="EXP",
+                        )
+                    )
+                    continue
+            raise NotImplementedError(
+                f"AT-Turbo DAG scheduler: standalone Pow exponent={exp_val!r} ({n.op_id})"
+            )
+
+        if n.op_type == "Scale":
+            consumed_ids.add(n.op_id)
+            alpha = float(n.attrs.get("alpha", n.attrs.get("factor", n.attrs.get("scale", 1.0))))
+            steps.append(
+                _RawStep(
+                    op_kind="GATED_ACT",
+                    source_op_ids=[n.op_id],
+                    input_tensor=n.inputs[0],
+                    src1_tensor=n.inputs[0],
+                    output_tensor=n.outputs[0],
+                    gated_mode="SCALE",
+                    scalar_const=alpha,
+                    in_logical_shape=_orig_in_shape(n, 0),
+                )
+            )
+            continue
+
+        if n.op_type == "Neg":
+            consumed_ids.add(n.op_id)
+            steps.append(
+                _RawStep(
+                    op_kind="GATED_ACT",
+                    source_op_ids=[n.op_id],
+                    input_tensor=n.inputs[0],
+                    src1_tensor=n.inputs[0],
+                    output_tensor=n.outputs[0],
+                    gated_mode="NEG",
+                    in_logical_shape=_orig_in_shape(n, 0),
+                )
+            )
+            continue
+
+        if n.op_type == "Abs":
+            consumed_ids.add(n.op_id)
+            in_t = n.inputs[0]
+            out_t = n.outputs[0]
+            orig_sh = _orig_in_shape(n, 0)
+            in_td = tensor_map[in_t]
+            pos_t = f"{n.op_id}_abs_pos"
+            neg_t = f"{n.op_id}_abs_neg"
+            npos_t = f"{n.op_id}_abs_npos"
+            for syn in (pos_t, neg_t, npos_t):
+                tensor_map[syn] = TensorDesc(syn, list(orig_sh), in_td.dtype)
+            steps.append(
+                _RawStep(
+                    op_kind="GATED_ACT",
+                    source_op_ids=[],
+                    input_tensor=in_t,
+                    src1_tensor=in_t,
+                    output_tensor=pos_t,
+                    gated_mode="RELU",
+                    in_logical_shape=orig_sh,
+                )
+            )
+            steps.append(
+                _RawStep(
+                    op_kind="GATED_ACT",
+                    source_op_ids=[],
+                    input_tensor=in_t,
+                    src1_tensor=in_t,
+                    output_tensor=neg_t,
+                    gated_mode="NEG",
+                    in_logical_shape=orig_sh,
+                )
+            )
+            steps.append(
+                _RawStep(
+                    op_kind="GATED_ACT",
+                    source_op_ids=[],
+                    input_tensor=neg_t,
+                    src1_tensor=neg_t,
+                    output_tensor=npos_t,
+                    gated_mode="RELU",
+                )
+            )
+            o_rows, o_cols = _tensor_rows_cols(orig_sh)
+            steps.append(
+                _RawStep(
+                    op_kind="GATED_ACT",
+                    source_op_ids=[n.op_id],
+                    input_tensor=pos_t,
+                    src1_tensor=npos_t,
+                    output_tensor=out_t,
+                    gated_mode="ADD",
+                    src1_rows=o_rows,
+                    src1_cols=o_cols,
+                )
+            )
+            continue
+
+        if n.op_type == "Broadcast":
+            consumed_ids.add(n.op_id)
+            if len(n.inputs) == 0 and "const" in n.params:
+                # Graph-output constant tensor: stage via read-only const source + full SLICE copy.
+                dst_t = n.outputs[0]
+                dst_td = tensor_map[dst_t]
+                src_c = f"{dst_t}__const_src"
+                tensor_map[src_c] = TensorDesc(src_c, list(dst_td.shape), dst_td.dtype)
+                const_tensor_params[src_c] = n.params["const"]
+                dst_rows, dst_cols = _tensor_rows_cols(dst_td.shape)
+                steps.append(
+                    _RawStep(
+                        op_kind="SLICE",
+                        source_op_ids=[n.op_id],
+                        input_tensor=src_c,
+                        output_tensor=dst_t,
+                        slice_dim=1,
+                        slice_start=0,
+                        slice_len=dst_cols,
+                        slice_src_rows=dst_rows,
+                        slice_src_cols=dst_cols,
+                        in_logical_shape=list(dst_td.shape),
+                    )
+                )
+            else:
+                steps.extend(_emit_broadcast_steps(n, tensor_map, orig_in_shape=_orig_in_shape(n, 0)))
+            continue
+
+        if n.op_type in ("ReduceMean", "ReduceSum", "ReduceMax"):
+            consumed_ids.add(n.op_id)
+            steps.extend(
+                _emit_reduce_steps(
+                    n, tensor_map, orig_in_shape=_orig_in_shape(n, 0), tier3_mode=tier3_mode
                 )
             )
             continue
@@ -899,6 +2325,8 @@ def _lower_dag_to_steps(
                         consumed_ids,
                         prod_of,
                         node_order,
+                        tensor_map=tensor_map,
+                        orig_inputs_by_id=orig_inputs_by_id,
                     )
                 )
                 continue
@@ -920,7 +2348,8 @@ def _lower_dag_to_steps(
             if groups != 1:
                 raise NotImplementedError(f"AT-Turbo DAG scheduler: grouped Conv2d groups={groups} ({n.op_id})")
             consumed_ids.add(n.op_id)
-            h_in, w_in, c_in = _infer_hwc(tensor_map[n.inputs[0]].shape, n.attrs, "h_in", "w_in", "c_in")
+            orig_sh = _orig_in_shape(n, 0)
+            h_in, w_in, c_in = _infer_hwc(orig_sh, n.attrs, "h_in", "w_in", "c_in")
             h_out, w_out, _ = _infer_hwc(tensor_map[n.outputs[0]].shape, n.attrs, "h_out", "w_out", "c_in")
             kh, kw = _pair_attr(n.attrs, ("kh", "kernel_h"), ("kw", "kernel_w"), "kernel_size", 3)
             sh, sw = _pair_attr(n.attrs, ("stride_h", "sh"), ("stride_w", "sw"), "stride", 1)
@@ -952,48 +2381,85 @@ def _lower_dag_to_steps(
                     consumed_ids,
                     prod_of,
                     node_order,
+                    tensor_map=tensor_map,
+                    orig_inputs_by_id=orig_inputs_by_id,
                 )
             )
             continue
 
-        # 7. Family-4 Data Movement: Concat along channel dim (2-way binary concat, chained for >2)
+        # 7. Family-4 Data Movement: General Concat along any axis (2-way or balanced binary tree for >2 inputs)
         if n.op_type == "Concat":
             consumed_ids.add(n.op_id)
-            if len(n.inputs) != 2:
-                raise NotImplementedError("Concat currently supports 2 inputs per op")
-            out_sh = tensor_map[n.outputs[0]].shape
-            ax = int(n.attrs.get("axis", -1))
-            if ax not in (-1, len(out_sh) - 1):
-                steps.append(
-                    _RawStep(
-                        op_kind="GATED_ACT",
-                        source_op_ids=[n.op_id],
-                        input_tensor=n.inputs[0],
-                        src1_tensor=n.inputs[1],
-                        output_tensor=n.outputs[0],
-                        gated_mode="CONCAT_M",
-                    )
-                )
-                continue
-            c0 = tensor_map[n.inputs[0]].shape[-1]
-            c1 = tensor_map[n.inputs[1]].shape[-1]
-            steps.append(
-                _RawStep(
-                    op_kind="CONCAT_C",
-                    source_op_ids=[n.op_id],
-                    input_tensor=n.inputs[0],
-                    src1_tensor=n.inputs[1],
-                    output_tensor=n.outputs[0],
-                    concat_c0=c0,
-                    concat_c1=c1,
-                )
-            )
+            if len(n.inputs) < 2:
+                raise NotImplementedError(f"Concat requires >= 2 inputs ({n.op_id})")
+            out_t = n.outputs[0]
+            out_sh = list(tensor_map[out_t].shape)
+            norm_ax = int(n.attrs.get("axis", -1)) % len(out_sh)
+            outer = math.prod(out_sh[:norm_ax])
+            inner = math.prod(out_sh[norm_ax + 1 :])
+            is_row_concat = (outer == 1) and (norm_ax < len(out_sh) - 1)
+
+            items: List[Tuple[str, List[int]]] = [
+                (n.inputs[idx_k], _orig_in_shape(n, idx_k)) for idx_k in range(len(n.inputs))
+            ]
+            cat_tmp_idx = 0
+            while len(items) > 1:
+                next_items: List[Tuple[str, List[int]]] = []
+                for pi in range(0, len(items), 2):
+                    if pi + 1 >= len(items):
+                        next_items.append(items[pi])
+                        continue
+                    t_a, sh_a = items[pi]
+                    t_b, sh_b = items[pi + 1]
+                    is_final_cat = (len(items) == 2)
+                    comb_sh = list(sh_a)
+                    comb_sh[norm_ax] = sh_a[norm_ax] + sh_b[norm_ax]
+                    dst_c = out_t if is_final_cat else f"{n.op_id}_cat_{cat_tmp_idx}"
+                    if not is_final_cat:
+                        cat_tmp_idx += 1
+                        tensor_map[dst_c] = TensorDesc(dst_c, comb_sh, tensor_map[out_t].dtype)
+                    src_ids_c = [n.op_id] if is_final_cat else []
+                    if is_row_concat:
+                        rows_b, cols_b = _tensor_rows_cols(sh_b)
+                        steps.append(
+                            _RawStep(
+                                op_kind="GATED_ACT",
+                                source_op_ids=src_ids_c,
+                                input_tensor=t_a,
+                                src1_tensor=t_b,
+                                output_tensor=dst_c,
+                                gated_mode="CONCAT_M",
+                                src1_rows=rows_b,
+                                src1_cols=cols_b,
+                                in_logical_shape=sh_a,
+                                src1_logical_shape=sh_b,
+                            )
+                        )
+                    else:
+                        c0 = sh_a[norm_ax] * inner
+                        c1 = sh_b[norm_ax] * inner
+                        steps.append(
+                            _RawStep(
+                                op_kind="CONCAT_C",
+                                source_op_ids=src_ids_c,
+                                input_tensor=t_a,
+                                src1_tensor=t_b,
+                                output_tensor=dst_c,
+                                concat_c0=c0,
+                                concat_c1=c1,
+                                in_logical_shape=sh_a,
+                                src1_logical_shape=sh_b,
+                            )
+                        )
+                    next_items.append((dst_c, comb_sh))
+                items = next_items
             continue
 
         # 8. M3 Extended Vision/Spatial/VLA Primitives
         if n.op_type in ("Pool2d", "MaxPool2d", "AvgPool2d"):
             consumed_ids.add(n.op_id)
-            h_in, w_in, c_in = _infer_hwc(tensor_map[n.inputs[0]].shape, n.attrs, "h_in", "w_in", "c_in")
+            orig_sh = _orig_in_shape(n, 0)
+            h_in, w_in, c_in = _infer_hwc(orig_sh, n.attrs, "h_in", "w_in", "c_in")
             h_out, w_out, _ = _infer_hwc(tensor_map[n.outputs[0]].shape, n.attrs, "h_out", "w_out", "c_in")
             kh, kw = _pair_attr(n.attrs, ("kh", "kernel_h"), ("kw", "kernel_w"), "kernel_size", 2)
             sh, sw = _pair_attr(n.attrs, ("stride_h", "sh"), ("stride_w", "sw"), "stride", kh)
@@ -1018,13 +2484,15 @@ def _lower_dag_to_steps(
                         "h_out": h_out, "w_out": w_out,
                         "kh": kh, "kw": kw, "stride_h": sh, "stride_w": sw, "pad_h": ph, "pad_w": pw,
                     },
+                    in_logical_shape=orig_sh,
                 )
             )
             continue
 
         if n.op_type in ("Resize", "Upsample"):
             consumed_ids.add(n.op_id)
-            h_in, w_in, c_in = _infer_hwc(tensor_map[n.inputs[0]].shape, n.attrs, "h_in", "w_in", "c_in")
+            orig_sh = _orig_in_shape(n, 0)
+            h_in, w_in, c_in = _infer_hwc(orig_sh, n.attrs, "h_in", "w_in", "c_in")
             h_out, w_out, _ = _infer_hwc(tensor_map[n.outputs[0]].shape, n.attrs, "h_out", "w_out", "c_in")
             rmode = str(n.attrs.get("mode", "nearest")).lower()
             ac = bool(n.attrs.get("align_corners", False))
@@ -1049,18 +2517,36 @@ def _lower_dag_to_steps(
                     attn_scale=sy,
                     norm_eps=sx,
                     im2col_attrs={"h_in": h_in, "w_in": w_in, "c_in": c_in, "h_out": h_out, "w_out": w_out},
+                    in_logical_shape=orig_sh,
                 )
             )
             continue
 
         if n.op_type == "GridSample":
             consumed_ids.add(n.op_id)
-            h_in, w_in, c_in = _infer_hwc(tensor_map[n.inputs[0]].shape, n.attrs, "h_in", "w_in", "c_in")
-            h_out, w_out, _ = _infer_hwc(tensor_map[n.outputs[0]].shape, n.attrs, "h_out", "w_out", "c_in")
+            orig_in_sh = _orig_in_shape(n, 0)
+            orig_grid_sh = _orig_in_shape(n, 1)
+            out_sh = list(tensor_map[n.outputs[0]].shape)
+            layout = str(n.attrs.get("layout", "NHWC")).upper()
             pad_mode = str(n.attrs.get("padding_mode", "zeros")).lower()
             ac = bool(n.attrs.get("align_corners", False))
             is_border = pad_mode == "border"
             gmode = ("BORDER_AC" if is_border else "ZEROS_AC") if ac else ("BORDER" if is_border else "ZEROS")
+            if layout == "NCHW" and len(orig_in_sh) == 4:
+                b_views = int(n.attrs.get("n_batch", orig_in_sh[0]))
+                c_in = int(orig_in_sh[1])
+                h_in = int(n.attrs.get("h_in", orig_in_sh[2]))
+                w_in = int(n.attrs.get("w_in", orig_in_sh[3]))
+                h_out_grid = int(n.attrs.get("h_out", out_sh[2]))
+                # Encode NCHW output [N, C, H_out, W_out] as (m_logical = (N*C)*H_out, n_logical = W_out)
+                # so im2col_h_out * im2col_w_out == m_logical holds while preserving all 6 dims.
+                h_out = b_views * c_in
+                w_out = h_out_grid
+                gmode = f"{gmode}_NCHW"
+            else:
+                b_views = int(n.attrs.get("n_batch", 1))
+                h_in, w_in, c_in = _infer_hwc(orig_in_sh, n.attrs, "h_in", "w_in", "c_in")
+                h_out, w_out, _ = _infer_hwc(out_sh, n.attrs, "h_out", "w_out", "c_in")
             steps.append(
                 _RawStep(
                     op_kind="GRID_SAMPLE",
@@ -1070,6 +2556,9 @@ def _lower_dag_to_steps(
                     output_tensor=n.outputs[0],
                     gated_mode=gmode,
                     im2col_attrs={"h_in": h_in, "w_in": w_in, "c_in": c_in, "h_out": h_out, "w_out": w_out},
+                    batch_views=b_views,
+                    in_logical_shape=orig_in_sh,
+                    src1_logical_shape=orig_grid_sh,
                 )
             )
             continue
@@ -1089,14 +2578,46 @@ def _lower_dag_to_steps(
                         input_tensor=idx_t,
                         output_tensor=n.outputs[0],
                         weight_param=n.params["weight"],
+                        aux_param=n.params["weight"],
                         gated_mode=gmode,
                         im2col_attrs={"h_in": vocab, "c_in": c_dim},
                         aux_bytes=vocab * c_dim * 4,
+                        in_logical_shape=_orig_in_shape(n, 0),
+                    )
+                )
+            elif len(n.inputs) == 1 and "indices" in n.params:
+                tbl_t = n.inputs[0]
+                orig_in_sh = _orig_in_shape(n, 0)
+                out_sh = list(tensor_map[n.outputs[0]].shape)
+                dim = int(n.attrs.get("dim", 0)) % len(orig_in_sh)
+                outer = math.prod(orig_in_sh[:dim])
+                src_dim = orig_in_sh[dim]
+                dst_dim = out_sh[dim]
+                inner = math.prod(orig_in_sh[dim + 1 :])
+                steps.append(
+                    _RawStep(
+                        op_kind="GATHER",
+                        source_op_ids=[n.op_id],
+                        input_tensor=tbl_t,
+                        output_tensor=n.outputs[0],
+                        aux_param=n.params["indices"],
+                        gated_mode="CONST_IDX",
+                        im2col_attrs={
+                            "h_in": src_dim,
+                            "w_in": outer,
+                            "c_in": inner,
+                            "h_out": dst_dim,
+                            "w_out": outer,
+                        },
+                        aux_bytes=dst_dim * 4,
+                        batch_views=outer,
+                        in_logical_shape=orig_in_sh,
                     )
                 )
             else:
                 tbl_t, idx_t = n.inputs[0], n.inputs[1]
-                vocab, c_dim = _tensor_rows_cols(tensor_map[tbl_t].shape)
+                orig_tbl_sh = _orig_in_shape(n, 0)
+                vocab, c_dim = _tensor_rows_cols(orig_tbl_sh)
                 idx_dt = str(tensor_map[idx_t].dtype).upper()
                 gmode = "IDX_U32" if idx_dt in ("INT32", "I32", "UINT32", "U32", "INT64", "I64") else "IDX_FP32"
                 steps.append(
@@ -1108,6 +2629,8 @@ def _lower_dag_to_steps(
                         output_tensor=n.outputs[0],
                         gated_mode=gmode,
                         im2col_attrs={"h_in": vocab, "c_in": c_dim},
+                        in_logical_shape=orig_tbl_sh,
+                        src1_logical_shape=_orig_in_shape(n, 1),
                     )
                 )
             continue
@@ -1117,13 +2640,16 @@ def _lower_dag_to_steps(
             x_t = n.inputs[0]
             sc_t = n.inputs[1] if len(n.inputs) >= 2 else None
             sh_t = n.inputs[2] if len(n.inputs) >= 3 else None
-            m_x, k_x = _tensor_rows_cols(tensor_map[x_t].shape)
+            x_sh = _orig_in_shape(n, 0)
+            sc_sh = _orig_in_shape(n, 1) if sc_t is not None else None
+            sh_sh = _orig_in_shape(n, 2) if sh_t is not None else None
+            m_x, k_x = _tensor_rows_cols(x_sh)
             per_row = False
-            if sc_t is not None:
-                m_sc, _ = _tensor_rows_cols(tensor_map[sc_t].shape)
+            if sc_sh is not None:
+                m_sc, _ = _tensor_rows_cols(sc_sh)
                 per_row = (m_sc > 1) and (m_sc == m_x)
-            elif sh_t is not None:
-                m_sh, _ = _tensor_rows_cols(tensor_map[sh_t].shape)
+            elif sh_sh is not None:
+                m_sh, _ = _tensor_rows_cols(sh_sh)
                 per_row = (m_sh > 1) and (m_sh == m_x)
             w_param = n.params.get("weight", "")
             steps.append(
@@ -1135,16 +2661,21 @@ def _lower_dag_to_steps(
                     src2_tensor=sh_t,
                     output_tensor=n.outputs[0],
                     weight_param=w_param,
+                    aux_param=w_param if w_param else None,
                     norm_eps=float(n.attrs.get("eps", 1e-5)),
                     gated_mode="PER_ROW" if per_row else "BCAST",
                     aux_bytes=(k_x * 4) if w_param else 0,
+                    in_logical_shape=x_sh,
+                    src1_logical_shape=sc_sh,
+                    src2_logical_shape=sh_sh,
                 )
             )
             continue
 
         if n.op_type == "DepthwiseConv2d":
             consumed_ids.add(n.op_id)
-            h_in, w_in, c_in = _infer_hwc(tensor_map[n.inputs[0]].shape, n.attrs, "h_in", "w_in", "c_in")
+            orig_sh = _orig_in_shape(n, 0)
+            h_in, w_in, c_in = _infer_hwc(orig_sh, n.attrs, "h_in", "w_in", "c_in")
             h_out, w_out, _ = _infer_hwc(tensor_map[n.outputs[0]].shape, n.attrs, "h_out", "w_out", "c_in")
             kh, kw = _pair_attr(n.attrs, ("kh", "kernel_h"), ("kw", "kernel_w"), "kernel_size", 3)
             sh, sw = _pair_attr(n.attrs, ("stride_h", "sh"), ("stride_w", "sw"), "stride", 1)
@@ -1177,6 +2708,8 @@ def _lower_dag_to_steps(
                         consumed_ids,
                         prod_of,
                         node_order,
+                        tensor_map=tensor_map,
+                        orig_inputs_by_id=orig_inputs_by_id,
                     )
                 )
                 continue
@@ -1199,6 +2732,10 @@ def _lower_dag_to_steps(
                 _fuse_linear_tail(
                     n, col_t, [n.op_id], "NONE", 1e-5,
                     consumers, graph_outputs, consumed_ids, prod_of, node_order,
+                    allow_custom_sfpu=(not tier3_mode),
+                    blocked_ids=tail_blocked_ids,
+                    tensor_map=tensor_map,
+                    orig_inputs_by_id=orig_inputs_by_id,
                 )
             )
             continue
@@ -1221,6 +2758,24 @@ def _lower_dag_to_steps(
             continue
 
         raise NotImplementedError(f"AT-Turbo DAG scheduler: unsupported op {n.op_type!r} ({n.op_id})")
+
+    all_deferred_sources = alias_op_sources + const_op_sources
+    if all_deferred_sources and steps:
+        prod_step_by_out: Dict[str, _RawStep] = {}
+        for st in steps:
+            if st.output_tensor:
+                prod_step_by_out[st.output_tensor] = st
+            for et in st.extra_output_tensors:
+                prod_step_by_out[et] = st
+        cons_step_by_in: Dict[str, _RawStep] = {}
+        for st in steps:
+            for it in (st.input_tensor, st.src1_tensor, st.src2_tensor, st.residual_tensor):
+                if it is not None and it not in cons_step_by_in:
+                    cons_step_by_in[it] = st
+        for op_id, src_r in all_deferred_sources:
+            target_st = prod_step_by_out.get(src_r) or cons_step_by_in.get(src_r) or steps[0]
+            if op_id not in target_st.source_op_ids:
+                target_st.source_op_ids.append(op_id)
 
     return steps
 
@@ -1271,6 +2826,7 @@ def _fuse_horizontal_linears(
             if (
                 _eligible(cand)
                 and cand.input_tensor == st.input_tensor
+                and cand.in_logical_shape == st.in_logical_shape
                 and cand.activation == st.activation
                 and (cand.bias_param is not None) == (st.bias_param is not None)
             ):
@@ -1303,13 +2859,14 @@ def _fuse_horizontal_linears(
                 extra_weight_params=[g.weight_param for g in group[1:]],
                 extra_bias_params=[g.bias_param for g in group[1:]],
                 extra_output_tensors=[g.output_tensor for g in group[1:]],
+                in_logical_shape=st.in_logical_shape,
             )
         )
     return merged
 
 
 def _fuse_horizontal_ropes(steps: List[_RawStep], tensor_map: Dict[str, TensorDesc]) -> List[_RawStep]:
-    """General Horizontal Sibling RoPE Fusion: merge two independent RoPE steps sharing (seq, head_dim, theta)."""
+    """General Horizontal Sibling RoPE Fusion: merge two independent RoPE steps sharing (seq, head_dim, style, tables)."""
     merged: List[_RawStep] = []
     skip: set[int] = set()
     for i, st in enumerate(steps):
@@ -1331,6 +2888,9 @@ def _fuse_horizontal_ropes(steps: List[_RawStep], tensor_map: Dict[str, TensorDe
                 and not cand.extra_output_tensors
                 and cand.input_tensor != st.output_tensor
                 and cand.head_dim == st.head_dim
+                and cand.rope_style == st.rope_style
+                and cand.aux_param == st.aux_param
+                and cand.aux_param2 == st.aux_param2
                 and float(cand.rope_theta) == float(st.rope_theta)
                 and tensor_map[cand.input_tensor].shape[:-1] == tensor_map[st.input_tensor].shape[:-1]
             ):
@@ -1353,13 +2913,18 @@ def _fuse_horizontal_ropes(steps: List[_RawStep], tensor_map: Dict[str, TensorDe
                 num_kv_heads=p.num_q_heads,
                 head_dim=st.head_dim,
                 rope_theta=st.rope_theta,
+                rope_style=st.rope_style,
+                aux_param=st.aux_param,
+                aux_param2=st.aux_param2,
+                in_logical_shape=st.in_logical_shape,
+                src1_logical_shape=p.in_logical_shape,
             )
         )
     return merged
 
 
 def _fuse_single_consumer_norms(steps: List[_RawStep], graph: ATGraph) -> List[_RawStep]:
-    """After Horizontal/Dual-DST fusion, fold any NORM step whose output now feeds a single LINEAR_FUSED."""
+    """After Horizontal/Dual-DST fusion, fold any parameter-free NORM step feeding a single LINEAR_FUSED."""
     graph_outputs = set(graph.outputs)
     step_consumers: Dict[str, List[Tuple[int, str]]] = defaultdict(list)
     for idx, st in enumerate(steps):
@@ -1373,14 +2938,26 @@ def _fuse_single_consumer_norms(steps: List[_RawStep], graph: ATGraph) -> List[_
 
     remove_idx: set[int] = set()
     for i, st in enumerate(steps):
-        if st.op_kind != "NORM" or st.output_tensor in graph_outputs:
+        if (
+            st.op_kind != "NORM"
+            or st.output_tensor in graph_outputs
+            or st.aux_param is not None
+            or st.aux_param2 is not None
+            or st.head_dim > 0
+        ):
             continue
         cons = step_consumers.get(st.output_tensor, [])
         if len(cons) == 1:
             cidx, role = cons[0]
             target = steps[cidx]
-            if role == "input" and target.op_kind == "LINEAR_FUSED" and target.pre_norm == "NONE":
+            same_k = (
+                st.in_logical_shape is None
+                or target.in_logical_shape is None
+                or st.in_logical_shape[-1] == target.in_logical_shape[-1]
+            )
+            if role == "input" and target.op_kind == "LINEAR_FUSED" and target.pre_norm == "NONE" and same_k:
                 target.input_tensor = st.input_tensor
+                target.in_logical_shape = st.in_logical_shape
                 target.pre_norm = st.pre_norm
                 target.norm_eps = st.norm_eps
                 target.source_op_ids = list(st.source_op_ids) + list(target.source_op_ids)
@@ -1437,7 +3014,15 @@ def _mark_xtiled_producer_consumer(
         m_out_st, _ = _tensor_rows_cols(tensor_map[st.output_tensor].shape)
         if st.op_kind == "NORM":
             cons_biases = {steps[cidx].bias_in_k for cidx, _ in cons} if all_lin_input else set()
-            st.norm_to_xtiled = all_lin_input and (not xt_clobbered) and (m_out_st <= 64) and (len(cons_biases) == 1)
+            st.norm_to_xtiled = (
+                all_lin_input
+                and (not xt_clobbered)
+                and (m_out_st <= 64)
+                and (len(cons_biases) == 1)
+                and (st.aux_param is None)
+                and (st.aux_param2 is None)
+                and (st.head_dim == 0)
+            )
             st.next_bias_in_k = next(iter(cons_biases)) if st.norm_to_xtiled else False
         elif st.op_kind == "IM2COL":
             # Fuse IM2COL directly into BF16 x_tiled when immediately feeding a single <=64-row LINEAR_FUSED.
@@ -1482,57 +3067,125 @@ def _fuse_linear_tail(
     prod_of: Dict[str, OpNode],
     node_order: Dict[str, int],
     allow_custom_sfpu: bool = True,
+    blocked_ids: Optional[Set[str]] = None,
+    tensor_map: Optional[Dict[str, TensorDesc]] = None,
+    orig_inputs_by_id: Optional[Dict[str, List[str]]] = None,
+    in_logical_shape: Optional[List[int]] = None,
 ) -> _RawStep:
     out_tensor = lin.outputs[0]
     activation = "NONE"
     sfpu_dag: Optional[Dict[str, object]] = None
-    has_bias = "bias" in lin.params
+    blocked = consumed_ids if blocked_ids is None else (consumed_ids | blocked_ids)
 
-    # Greedily fuse any single-consumer chain of unary/scalar SFPU ops.
-    chain: List[OpNode] = []
-    cur = out_tensor
-    while cur not in graph_outputs:
-        cons = consumers.get(cur, [])
-        if len(cons) != 1:
-            break
-        nxt = cons[0]
-        if has_bias or not allow_custom_sfpu:
-            # With bias present or CONV2D_STREAM mode, epilogue supports single GELU/SiLU/ReLU.
-            if not chain and nxt.op_type in ("GELU", "SiLU", "ReLU"):
-                chain.append(nxt)
-                cur = nxt.outputs[0]
-            break
-        if nxt.op_type in _UNARY_SFPU_OPS:
-            chain.append(nxt)
-            cur = nxt.outputs[0]
-        else:
-            break
+    if not allow_custom_sfpu:
+        # In Tier-3 / CONV2D_STREAM mode, epilogue supports single canonical GELU/SiLU/ReLU.
+        if out_tensor not in graph_outputs:
+            cons = consumers.get(out_tensor, [])
+            if len(cons) == 1 and cons[0].op_type in ("GELU", "SiLU", "ReLU") and cons[0].op_id not in blocked:
+                act = cons[0]
+                activation = act.op_type.upper()
+                source_ids.append(act.op_id)
+                consumed_ids.add(act.op_id)
+                out_tensor = act.outputs[0]
+    else:
+        # General single-root elementwise SFPU DAG fuser: fuses arbitrary-depth unary chains AND
+        # reconvergent single-root diamond DAGs (e.g. Linear -> Clamp -> Log(x / (1 - x)),
+        # exact Erf GELU, sqrt, Pow) into ONE 32-lane hardware SFPU kernel with zero L1 roundtrips.
+        root_t = out_tensor
+        if root_t not in graph_outputs:
+            expr_map: Dict[str, SfpuExpr] = {root_t: var("x")}
+            dag_nodes: List[OpNode] = []
+            dag_id_set: Set[str] = set()
+            best_nodes: List[OpNode] = []
+            best_exit: str = root_t
+            best_expr: SfpuExpr = var("x")
 
-    if len(chain) == 1 and chain[0].op_type in ("GELU", "SiLU", "ReLU"):
-        act = chain[0]
-        activation = act.op_type.upper()
-        source_ids.append(act.op_id)
-        consumed_ids.add(act.op_id)
-        out_tensor = act.outputs[0]
-    elif len(chain) >= 1:
-        expr: SfpuExpr = var("x")
-        for u in chain:
-            expr = _apply_unary_to_sfpu_expr(u, expr)
-            source_ids.append(u.op_id)
-            consumed_ids.add(u.op_id)
-        activation = "CUSTOM_UNARY_DAG"
-        sfpu_dag = expr_to_dict(expr)
-        out_tensor = chain[-1].outputs[0]
+            def _find_single_exit() -> Optional[str]:
+                exits: List[str] = []
+                for t in expr_map:
+                    ext = [c for c in consumers.get(t, []) if c.op_id not in dag_id_set]
+                    if t in graph_outputs or ext:
+                        exits.append(t)
+                if len(exits) == 1 and exits[0] != root_t:
+                    return exits[0]
+                return None
 
-    # Fuse single-consumer residual Add only if the other operand is already produced earlier in SSA order.
+            while len(dag_nodes) < 24:
+                cands: List[OpNode] = []
+                seen_cand: Set[str] = set()
+                for t in expr_map:
+                    for nd in consumers.get(t, []):
+                        oid = nd.op_id
+                        if oid in seen_cand or oid in dag_id_set or oid in blocked:
+                            continue
+                        seen_cand.add(oid)
+                        if not nd.outputs:
+                            continue
+                        out_nd = nd.outputs[0]
+                        if out_nd not in graph_outputs and not consumers.get(out_nd):
+                            continue
+                        if _is_unary_sfpu_node(nd) and nd.inputs[0] in expr_map:
+                            cands.append(nd)
+                        elif _is_binary_sfpu_node(nd) and nd.inputs[0] in expr_map and nd.inputs[1] in expr_map:
+                            cands.append(nd)
+                if not cands:
+                    break
+                cands.sort(key=lambda nd: node_order[nd.op_id])
+                nxt = cands[0]
+                if _is_unary_sfpu_node(nxt):
+                    new_expr = _apply_unary_to_sfpu_expr(nxt, expr_map[nxt.inputs[0]])
+                else:
+                    new_expr = _apply_binary_to_sfpu_expr(nxt, expr_map[nxt.inputs[0]], expr_map[nxt.inputs[1]])
+                dag_nodes.append(nxt)
+                dag_id_set.add(nxt.op_id)
+                expr_map[nxt.outputs[0]] = new_expr
+                ex = _find_single_exit()
+                if ex is not None:
+                    best_nodes = list(dag_nodes)
+                    best_exit = ex
+                    best_expr = expr_map[ex]
+
+            if len(best_nodes) == 1 and best_nodes[0].op_type in ("GELU", "SiLU", "ReLU"):
+                act = best_nodes[0]
+                activation = act.op_type.upper()
+                source_ids.append(act.op_id)
+                consumed_ids.add(act.op_id)
+                out_tensor = act.outputs[0]
+            elif len(best_nodes) >= 1:
+                for u in best_nodes:
+                    source_ids.append(u.op_id)
+                    consumed_ids.add(u.op_id)
+                activation = "CUSTOM_UNARY_DAG"
+                sfpu_dag = expr_to_dict(best_expr)
+                out_tensor = best_exit
+
+    # Fuse single-consumer residual Add only if the other operand is already produced earlier in SSA order
+    # and matches the output tensor's exact elementwise shape (never fuse broadcast Add).
     residual_tensor: Optional[str] = None
     if out_tensor not in graph_outputs:
         cons = consumers.get(out_tensor, [])
-        if len(cons) == 1 and cons[0].op_type == "Add":
+        if len(cons) == 1 and cons[0].op_type == "Add" and cons[0].op_id not in blocked:
             add_n = cons[0]
-            other = add_n.inputs[1] if add_n.inputs[0] == out_tensor else add_n.inputs[0]
+            other_idx = 1 if add_n.inputs[0] == out_tensor else 0
+            other = add_n.inputs[other_idx]
             other_p = prod_of.get(other)
-            if other != out_tensor and (other_p is None or node_order[other_p.op_id] < node_order[lin.op_id]):
+            shape_ok = True
+            if tensor_map is not None:
+                orig_inps = orig_inputs_by_id.get(add_n.op_id, add_n.inputs) if orig_inputs_by_id else add_n.inputs
+                orig_other = orig_inps[other_idx]
+                out_td = tensor_map[out_tensor]
+                other_td = tensor_map[orig_other]
+                add_out_td = tensor_map[add_n.outputs[0]]
+                shape_ok = (
+                    out_td.numel() == other_td.numel()
+                    and out_td.numel() == add_out_td.numel()
+                    and _tensor_rows_cols(out_td.shape) == _tensor_rows_cols(other_td.shape)
+                )
+            if (
+                shape_ok
+                and other != out_tensor
+                and (other_p is None or node_order[other_p.op_id] < node_order[lin.op_id])
+            ):
                 residual_tensor = other
                 source_ids.append(add_n.op_id)
                 consumed_ids.add(add_n.op_id)
@@ -1553,6 +3206,7 @@ def _fuse_linear_tail(
         fidelity_hint=int(lin.attrs["fidelity_hint"]) if "fidelity_hint" in lin.attrs else None,
         sfpu_dag=sfpu_dag,
         sfpu_dual_dst=False,
+        in_logical_shape=in_logical_shape,
     )
 
 
@@ -1584,8 +3238,9 @@ def _estimate_tier3_step_cycles(
     src1_slot: Optional[DramActSlot],
     res_slot: Optional[DramActSlot],
     spec: TargetSpec,
+    src2_slot: Optional[DramActSlot] = None,
 ) -> float:
-    """Physics-grounded cycle estimator for Tier-3 DRAM-streaming and spatial ops."""
+    """Physics-grounded cycle estimator for Tier-3 DRAM-streaming, linear, and spatial ops."""
     nt = max(1, active_tiles)
     dram_b_per_cyc = max(1.0, spec.memory.dram_sustained_gbps / max(0.1, spec.clock_ghz))
 
@@ -1615,20 +3270,46 @@ def _estimate_tier3_step_cycles(
         dram_cyc = float(act_io + w_io) / dram_b_per_cyc
         return max(fpu_cyc, dram_cyc) + 1200.0
 
+    if st.op_kind == "LINEAR_FUSED":
+        gu_mult = 2 if st.weight_param2 is not None else 1
+        n_strips = max(1, n_pad // spec.compute.tile_dim)
+        max_strips_t = (n_strips + nt - 1) // nt
+        macs_per_t = m_log * k_pad * (max_strips_t * spec.compute.tile_dim) * gu_mult
+        eff_macs_cyc = max(1.0, float(spec.compute.fpu_macs_per_cycle_lofi) / float(max(1, l_fid)))
+        fpu_cyc = macs_per_t / eff_macs_cyc
+
+        act_io = 0
+        if in_slot is not None:
+            act_io += in_slot.num_stripes * in_slot.row_stride
+        if out_slot is not None:
+            act_io += out_slot.num_stripes * out_slot.row_stride
+        if res_slot is not None:
+            act_io += res_slot.num_stripes * res_slot.row_stride
+        # Column-sharded weight-stationary Tier-3 Linear reads weights exactly 1x from GDDR6.
+        w_io = 0 if l1_pinned else (n_strips * spec.strip_bytes(l_fmt, k_pad) * gu_mult)
+        dram_cyc = float(act_io + w_io) / dram_b_per_cyc
+        return max(fpu_cyc, dram_cyc) + 1200.0
+
     act_io = 0
     if in_slot is not None:
         act_io += in_slot.num_stripes * in_slot.row_stride
     if src1_slot is not None:
         act_io += src1_slot.num_stripes * src1_slot.row_stride
+    if src2_slot is not None:
+        act_io += src2_slot.num_stripes * src2_slot.row_stride
     if out_slot is not None:
         act_io += out_slot.num_stripes * out_slot.row_stride
     dram_cyc = float(act_io) / dram_b_per_cyc
     elems_per_t = (m_log * max(1, n_pad) + nt - 1) // nt
-    work_cyc = float(elems_per_t) * (4.0 if st.op_kind in ("FOCUS_S2D", "CONCAT_C", "RESIZE") else 8.0)
+    work_cyc = float(elems_per_t) * (4.0 if st.op_kind in ("FOCUS_S2D", "CONCAT_C", "RESIZE", "SLICE", "TRANSPOSE") else 8.0)
     return max(dram_cyc, work_cyc) + 1000.0
 
 
-_UNARY_GATED_MODES = frozenset({"RELU", "SILU", "GELU", "SIGMOID", "SOFTMAX"})
+_UNARY_GATED_MODES = frozenset({
+    "NONE", "RELU", "SILU", "GELU", "SIGMOID", "SOFTMAX",
+    "RSQRT", "RCP", "EXP", "LOG", "TANH", "SQUARE",
+    "SCALE", "ADD_CONST", "CLAMP", "NEG",
+})
 
 
 def _fuse_tier3_conv_post_ops(
@@ -1750,44 +3431,76 @@ def _schedule_graph_tier3(
     precision_map: Optional[Dict[str, Tuple[str, int]]] = None,
     force_tier3: bool = False,
 ) -> ATSchedule:
-    """Automatic Tier-3 large-activation scheduler using row-striped BF16 GDDR6 and CONV2D_STREAM."""
+    """Universal model-agnostic Tier-3 GDDR6 activation engine scheduler across all primitive op families."""
+    _ = force_tier3
     wfmt_default = weight_format or spec.compute.default_weight_format
     fid_default = fidelity or spec.compute.default_fidelity
     fmt_rank = {"BFP4": 0, "BFP8": 1, "BF16": 2}
     tensor_map: Dict[str, TensorDesc] = dict(graph.tensors)
     tensor_hw, spatial_tensors = _infer_tensor_spatial_hw(graph, tensor_map)
+    const_tensor_params: Dict[str, str] = {}
 
-    steps = _lower_dag_to_steps(graph, tensor_map, tier3_mode=True)
+    steps = _lower_dag_to_steps(
+        graph,
+        tensor_map,
+        tier3_mode=True,
+        tensor_hw=tensor_hw,
+        const_tensor_params=const_tensor_params,
+    )
     if not steps:
         raise ValueError("Graph contains zero schedulable steps")
 
-    # Classify tensors promoted to Tier-3 DRAM_RESIDENT BF16 purely from hardware capacity & spatial topology.
-    tier3_act_threshold = min(256 * 1024, spec.l1_layout_defaults["scratch_bytes"])
-    l1_only_ops = frozenset({"NORM", "ROPE", "FLASH_ATTN", "BMM", "GATHER", "ADARMS_NORM"})
-    tier3_capable_ops = frozenset({
-        "CONV2D_STREAM", "FOCUS_S2D", "POOL2D", "RESIZE", "CONCAT_C", "GATED_ACT", "GRID_SAMPLE",
-    })
-
-    step_prods: Dict[str, _RawStep] = {}
-    step_cons: Dict[str, List[_RawStep]] = defaultdict(list)
+    # Populate spatial (H, W) entries for any synthetic intermediate or const tensors created during lowering.
+    # Never overwrite 1D sequence-attention/RoPE/AdaRMS/BMM tensors with 2D spatial (H, W).
+    seq_step_ops = frozenset({"FLASH_ATTN", "ROPE", "ADARMS_NORM", "BMM"})
+    seq_locked: Set[str] = set()
     for st in steps:
-        for ot in [st.output_tensor, *st.extra_output_tensors]:
-            step_prods[ot] = st
-        for it in (st.input_tensor, st.src1_tensor, st.src2_tensor, st.residual_tensor):
-            if it is not None:
-                step_cons[it].append(st)
+        if st.op_kind in seq_step_ops:
+            for t in (st.input_tensor, st.output_tensor, st.src1_tensor, st.src2_tensor, *st.extra_output_tensors):
+                if t is not None:
+                    seq_locked.add(t)
+    # Propagate sequence-flat lock downstream from sequence ops through non-spatial layers.
+    spatial_step_ops = frozenset({"CONV2D_STREAM", "FOCUS_S2D", "POOL2D", "RESIZE", "GRID_SAMPLE"})
+    changed_seq = True
+    while changed_seq:
+        changed_seq = False
+        for st in steps:
+            if st.op_kind in spatial_step_ops:
+                continue
+            if st.input_tensor in seq_locked:
+                for ot in (st.output_tensor, *st.extra_output_tensors):
+                    if ot not in seq_locked:
+                        seq_locked.add(ot)
+                        changed_seq = True
+    for tname in seq_locked:
+        if tname in tensor_map:
+            m_t, _ = _tensor_rows_cols(tensor_map[tname].shape)
+            tensor_hw[tname] = (m_t, 1)
+            spatial_tensors.discard(tname)
 
-    def _can_convert_linear_to_conv(st: _RawStep) -> bool:
-        return (
-            st.op_kind == "LINEAR_FUSED"
-            and st.pre_norm == "NONE"
-            and st.weight_param2 is None
-            and not st.extra_output_tensors
-            and st.activation in ("NONE", "SILU", "RELU", "GELU")
-        )
-
-    def _op_supports_dram(st: _RawStep) -> bool:
-        return st.op_kind in tier3_capable_ops or _can_convert_linear_to_conv(st)
+    for tname, td in tensor_map.items():
+        if tname not in tensor_hw:
+            m_t, _ = _tensor_rows_cols(td.shape)
+            tensor_hw[tname] = (m_t, 1)
+    for st in steps:
+        if st.op_kind in seq_step_ops:
+            continue
+        for ot in (st.output_tensor, *st.extra_output_tensors):
+            if ot in tensor_map and ot not in spatial_tensors and ot not in seq_locked:
+                m_ot, _ = _tensor_rows_cols(tensor_map[ot].shape)
+                in_hw = tensor_hw.get(st.input_tensor)
+                if st.input_tensor in spatial_tensors and in_hw is not None and in_hw[0] * in_hw[1] == m_ot:
+                    tensor_hw[ot] = in_hw
+                    spatial_tensors.add(ot)
+                elif (
+                    st.op_kind in spatial_step_ops
+                    and st.batch_views == 1
+                    and "h_out" in st.im2col_attrs
+                    and "w_out" in st.im2col_attrs
+                ):
+                    h_o, w_o = int(st.im2col_attrs["h_out"]), int(st.im2col_attrs["w_out"])
+                    if h_o > 0 and w_o > 0 and h_o * w_o == m_ot:
+                        tensor_hw[ot] = (h_o, w_o)
 
     all_active_tensors: Set[str] = set(graph.inputs) | set(graph.outputs)
     for st in steps:
@@ -1798,96 +3511,153 @@ def _schedule_graph_tier3(
             if it is not None:
                 all_active_tensors.add(it)
 
-    dram_tensors: Set[str] = set()
-    for tname in all_active_tensors:
-        td = tensor_map[tname]
-        fp32_bytes = td.numel() * 4
-        prod_st = step_prods.get(tname)
-        cons_sts = step_cons.get(tname, [])
-        has_l1_only_user = any(c.op_kind in l1_only_ops for c in cons_sts) or (
-            prod_st is not None and prod_st.op_kind in l1_only_ops
+    # Universal Tier-3 residency: every active non-const tensor lives in mutable row-striped BF16 GDDR6,
+    # and every referenced static constant tensor lives in read-only row-striped BF16 GDDR6.
+    referenced_consts: Set[str] = {t for t in const_tensor_params if t in all_active_tensors}
+    dram_tensors: Set[str] = all_active_tensors - referenced_consts
+
+    def _can_convert_linear_to_conv(st: _RawStep) -> bool:
+        return (
+            st.op_kind == "LINEAR_FUSED"
+            and st.pre_norm == "NONE"
+            and st.weight_param2 is None
+            and not st.extra_output_tensors
+            and st.activation in ("NONE", "SILU", "RELU", "GELU")
         )
-        if fp32_bytes > tier3_act_threshold:
-            dram_tensors.add(tname)
-        elif force_tier3 and not has_l1_only_user:
-            dram_tensors.add(tname)
-        elif tname in spatial_tensors and not has_l1_only_user:
-            # Promote all spatial feature maps in a Tier-3 spatial graph to uniform DRAM_RESIDENT BF16.
-            if (prod_st is None or _op_supports_dram(prod_st)) and all(_op_supports_dram(c) for c in cons_sts):
-                dram_tensors.add(tname)
 
-    # Propagate DRAM residency across binary spatial ops (CONCAT_C, GATED_ACT) so operands stay uniform.
-    changed = True
-    while changed:
-        changed = False
-        for st in steps:
-            if st.op_kind in ("CONCAT_C", "GATED_ACT"):
-                related = [t for t in (st.input_tensor, st.src1_tensor, st.output_tensor) if t is not None]
-                if any(t in dram_tensors for t in related):
-                    for t in related:
-                        if t not in dram_tensors:
-                            p_st = step_prods.get(t)
-                            c_sts = step_cons.get(t, [])
-                            if (p_st is None or _op_supports_dram(p_st)) and all(_op_supports_dram(c) for c in c_sts):
-                                dram_tensors.add(t)
-                                changed = True
+    # Smart physics-based LINEAR_FUSED vs CONV2D_STREAM(1x1) selection:
+    #   - Pure spatial 1x1 convs (2D spatial feature maps) use CONV2D_STREAM(1x1) to stream
+    #     native (H, W, C) rows and unlock post-residual activation fusion, except oversized
+    #     weights (> single-tile L1 pin budget) inside attention/transformer graphs which stay
+    #     LINEAR_FUSED for 1x GDDR6 weight reads instead of 120x weight replication.
+    #   - Non-spatial Linears stay LINEAR_FUSED (column-sharded, 1x GDDR6 weight read!) unless
+    #     m_logical >= 256, n_strips < active_tiles, and small weights fit comfortably in L1 pin budget.
+    tile_d = spec.compute.tile_dim
+    active_cap = spec.grid.usable_tiles if max_tiles is None else min(spec.grid.usable_tiles, max(1, max_tiles))
+    has_transformer_ops = any(st.op_kind in ("FLASH_ATTN", "ROPE", "NORM", "ADARMS_NORM") for st in steps)
+    pin_bytes_cap = spec.l1_layout_defaults["pin_bytes"]
+    nonspatial_conv_budget = (
+        0
+        if (max_pin_bytes_per_tile is not None and max_pin_bytes_per_tile <= 0)
+        else min(
+            pin_bytes_cap // 2,
+            max_pin_bytes_per_tile if max_pin_bytes_per_tile is not None else pin_bytes_cap // 2,
+        )
+    )
+    nonspatial_conv_used = 0
+    nonspatial_conv_steps: Set[int] = set()
 
-    # Lower 1x1 Conv2d / DRAM-touching Linear steps directly into CONV2D_STREAM (kh=1, kw=1).
-    for st in steps:
-        if _can_convert_linear_to_conv(st):
-            touches_dram = (
-                st.input_tensor in dram_tensors
-                or st.output_tensor in dram_tensors
-                or (st.residual_tensor is not None and st.residual_tensor in dram_tensors)
-            )
-            if touches_dram:
-                h_in, w_in = tensor_hw[st.input_tensor]
-                h_out, w_out = tensor_hw[st.output_tensor]
-                _, c_in = _tensor_rows_cols(tensor_map[st.input_tensor].shape)
-                st.op_kind = "CONV2D_STREAM"
-                st.im2col_attrs = {
-                    "h_in": h_in,
-                    "w_in": w_in,
-                    "c_in": c_in,
-                    "h_out": h_out,
-                    "w_out": w_out,
-                    "kh": 1,
-                    "kw": 1,
-                    "stride_h": 1,
-                    "stride_w": 1,
-                    "pad_h": 0,
-                    "pad_w": 0,
-                }
-                st.conv_dh = 1
-                st.conv_dw = 1
-                st.bias_in_k = False
+    for idx_s, st in enumerate(steps):
+        if not _can_convert_linear_to_conv(st):
+            continue
+        in_sh_log = st.in_logical_shape if st.in_logical_shape is not None else list(tensor_map[st.input_tensor].shape)
+        m_in_log, k_in_log = _tensor_rows_cols(in_sh_log)
+        m_out_log, n_out_log = _tensor_rows_cols(tensor_map[st.output_tensor].shape)
+        _, k_in_phys = _tensor_rows_cols(tensor_map[st.input_tensor].shape)
+        h_in, w_in = tensor_hw[st.input_tensor]
+        h_out, w_out = tensor_hw[st.output_tensor]
+        if k_in_phys != k_in_log or h_in * w_in != m_in_log or h_out * w_out != m_out_log:
+            continue
+
+        n_pad_est = spec.pad_n(n_out_log)
+        k_pad_est = spec.pad_k(k_in_log + (1 if st.bias_param is not None else 0))
+        n_strips_est = n_pad_est // tile_d
+        fmt_est = st.precision_hint or wfmt_default
+        w_total_est = n_strips_est * spec.strip_bytes(fmt_est, k_pad_est)
+
+        is_spatial_1x1 = (st.input_tensor in spatial_tensors) and (st.output_tensor in spatial_tensors)
+        convert = False
+        if is_spatial_1x1:
+            if (not has_transformer_ops) or (w_total_est <= pin_bytes_cap):
+                convert = True
+        elif m_out_log >= 256:
+            # Roofline-based Height-Sharded 1x1 selection: when column-sharding would leave >=50%
+            # of tiles idle (n_strips < active_cap // 2) and weights fit cleanly in a single L1
+            # batch (<= 192 KiB), CONV2D_STREAM(1x1) eliminates all inter-tile mcast/scatter traffic
+            # while activating 100% of tiles (L1-pinned when within budget, else 1x DRAM/tile).
+            if n_strips_est < max(1, active_cap // 2) and w_total_est <= 192 * 1024:
+                convert = True
+                if (
+                    nonspatial_conv_budget > 0
+                    and (nonspatial_conv_used + align_up(w_total_est, spec.memory.l1_align_bytes))
+                    <= nonspatial_conv_budget
+                ):
+                    nonspatial_conv_used += align_up(w_total_est, spec.memory.l1_align_bytes)
+                    nonspatial_conv_steps.add(idx_s)
+            elif (
+                nonspatial_conv_budget > 0
+                and n_strips_est < active_cap
+                and w_total_est <= 128 * 1024
+                and (nonspatial_conv_used + align_up(w_total_est, spec.memory.l1_align_bytes))
+                <= nonspatial_conv_budget
+            ):
+                convert = True
+                nonspatial_conv_used += align_up(w_total_est, spec.memory.l1_align_bytes)
+                nonspatial_conv_steps.add(idx_s)
+
+        if convert:
+            st.op_kind = "CONV2D_STREAM"
+            st.im2col_attrs = {
+                "h_in": h_in,
+                "w_in": w_in,
+                "c_in": k_in_log,
+                "h_out": h_out,
+                "w_out": w_out,
+                "kh": 1,
+                "kw": 1,
+                "stride_h": 1,
+                "stride_w": 1,
+                "pad_h": 0,
+                "pad_w": 0,
+            }
+            st.conv_dh = 1
+            st.conv_dw = 1
+            st.bias_in_k = False
 
     # Fuse deferred residual Add and post-residual ReLU/SiLU/GELU patterns into CONV2D_STREAM.
     steps = _fuse_tier3_conv_post_ops(steps, graph, tensor_map)
 
-    # Populate spatial (H, W, C) attrs on CONCAT_C and GATED_ACT for row-striped DRAM streaming.
+    # Populate (H, W, C) attrs on CONCAT_C, GATED_ACT, LINEAR_FUSED, and NORM for row-striped DRAM streaming.
     for st in steps:
-        if st.op_kind in ("CONCAT_C", "GATED_ACT") and not st.im2col_attrs:
+        if st.op_kind == "CONCAT_C" and not st.im2col_attrs:
             h_in, w_in = tensor_hw[st.input_tensor]
             h_out, w_out = tensor_hw[st.output_tensor]
-            _, c_in = _tensor_rows_cols(tensor_map[st.input_tensor].shape)
+            m_out_c, n_out_c = _tensor_rows_cols(tensor_map[st.output_tensor].shape)
+            c_tot = st.concat_c0 + st.concat_c1
+            if c_tot > 0 and c_tot != n_out_c and (m_out_c * n_out_c) % c_tot == 0:
+                rows_eff = (m_out_c * n_out_c) // c_tot
+                h_in, w_in, h_out, w_out = rows_eff, 1, rows_eff, 1
+                c_in_eff = st.concat_c0
+            else:
+                c_in_eff = st.concat_c0 if st.concat_c0 > 0 else tensor_map[st.input_tensor].shape[-1]
             st.im2col_attrs = {
                 "h_in": h_in,
                 "w_in": w_in,
-                "c_in": c_in,
+                "c_in": c_in_eff,
+                "h_out": h_out,
+                "w_out": w_out,
+            }
+        elif st.op_kind in ("GATED_ACT", "LINEAR_FUSED", "NORM") and not st.im2col_attrs:
+            h_out, w_out = tensor_hw[st.output_tensor]
+            h_in, w_in = tensor_hw[st.input_tensor]
+            _, c_out = _tensor_rows_cols(tensor_map[st.output_tensor].shape)
+            st.im2col_attrs = {
+                "h_in": h_in,
+                "w_in": w_in,
+                "c_in": c_out,
                 "h_out": h_out,
                 "w_out": w_out,
             }
 
-    # Preserve non-DRAM Linear/RoPE/Norm fusions for hybrid CNN+Transformer models.
-    if any(st.op_kind == "LINEAR_FUSED" for st in steps):
-        steps = _fuse_horizontal_linears(steps, tensor_map, spec)
-    steps = _fuse_horizontal_ropes(steps, tensor_map)
+    # Fold any remaining single-consumer parameter-free NORM onto downstream LINEAR_FUSED.
+    # Horizontal multi-output fusion is skipped when outputs are DRAM-resident because each
+    # FusedLayerPlan carries a single out_dram_base slot.
     steps = _fuse_single_consumer_norms(steps, graph)
+
     # Fold bias homogeneously into column k_logical of W for LINEAR_FUSED and CONV2D_STREAM
     # (within the 256-k_tile single-substrip limit for CONV2D_STREAM) to unlock 32-lane HW SFPU
     # activations, direct hardware PACR BF16 output, and zero bias L1 handoff overhead.
-    substrip_k_cap = 256 * spec.compute.tile_dim
+    substrip_k_cap = 256 * tile_d
     for st in steps:
         if st.op_kind == "LINEAR_FUSED" and st.bias_param is not None and st.weight_param2 is None:
             st.bias_in_k = True
@@ -1902,14 +3672,16 @@ def _schedule_graph_tier3(
         (i for i, st in enumerate(steps) if st.op_kind in ("CONV2D_STREAM", "LINEAR_FUSED")),
         default=-1,
     )
+    arena_total_bytes = spec.l1_layout_defaults["trisc0_base"] - spec.l1_layout_defaults["scratch_base"]
 
     step_dims: List[Tuple[int, int, int, int, int, int, str, int, List[int]]] = []
     max_parallelism = 1
-    max_k_padded = spec.compute.tile_dim * spec.compute.k_tile_multiple
+    max_k_padded = tile_d * spec.compute.k_tile_multiple
     max_m_padded = spec.compute.min_m_group_rows
 
     for i, st in enumerate(steps):
-        m_in, k_log = _tensor_rows_cols(tensor_map[st.input_tensor].shape)
+        in_sh_eff = st.in_logical_shape if st.in_logical_shape is not None else list(tensor_map[st.input_tensor].shape)
+        m_in, k_log = _tensor_rows_cols(in_sh_eff)
         m_out, n0_log = _tensor_rows_cols(tensor_map[st.output_tensor].shape)
         extra_n_logs = [_tensor_rows_cols(tensor_map[et].shape)[1] for et in st.extra_output_tensors]
         n_log = n0_log + sum(extra_n_logs)
@@ -1930,10 +3702,41 @@ def _schedule_graph_tier3(
             m_log = h_out * w_out
             k_log = c_in
         elif st.op_kind == "FLASH_ATTN" and st.src1_tensor is not None:
-            seq_kv, _ = _tensor_rows_cols(tensor_map[st.src1_tensor].shape)
+            k_sh_eff = st.src1_logical_shape if st.src1_logical_shape is not None else list(tensor_map[st.src1_tensor].shape)
+            seq_kv, _ = _tensor_rows_cols(k_sh_eff)
             k_log = seq_kv
+        elif st.op_kind == "SLICE":
+            if st.slice_dim == 0:
+                m_log = st.slice_len
+                n_log = st.slice_src_cols
+                k_log = st.slice_src_cols
+            else:
+                m_log = st.slice_src_rows
+                n_log = st.slice_len
+                k_log = st.slice_src_cols
+        elif st.op_kind == "BMM":
+            k_log = max(1, int(st.head_dim))
         elif st.op_kind == "GATHER":
-            k_log = min(65535, int(st.im2col_attrs.get("h_in", k_log)))
+            k_log = max(1, int(st.im2col_attrs.get("h_in", k_log)))
+        elif st.op_kind == "GRID_SAMPLE" and st.batch_views > 1:
+            h_o = max(1, int(st.im2col_attrs.get("h_out", 1)))
+            w_o = max(1, int(st.im2col_attrs.get("w_out", 1)))
+            c_i = max(1, int(st.im2col_attrs.get("c_in", n0_log)))
+            m_log = h_o * w_o
+            if not str(st.gated_mode).upper().endswith("_NCHW"):
+                n_log = c_i
+        elif st.op_kind == "CONCAT_C":
+            c_tot = st.concat_c0 + st.concat_c1
+            if c_tot > 0 and c_tot != n0_log and (m_out * n0_log) % c_tot == 0:
+                n_log = c_tot
+                m_log = (m_out * n0_log) // c_tot
+        elif st.op_kind in ("POOL2D", "RESIZE"):
+            h_o = int(st.im2col_attrs.get("h_out", 0))
+            w_o = int(st.im2col_attrs.get("w_out", 0))
+            c_i = int(st.im2col_attrs.get("c_in", 0))
+            if h_o > 0 and w_o > 0 and c_i > 0 and h_o * w_o * c_i == m_out * n0_log:
+                m_log = h_o * w_o
+                n_log = c_i
 
         m_pad = spec.pad_m(m_log)
         if st.op_kind in ("LINEAR_FUSED", "CONV2D_STREAM") and st.bias_in_k:
@@ -1961,18 +3764,27 @@ def _schedule_graph_tier3(
                 if st.precision_hint:
                     l_fmt = st.precision_hint
                 elif protect_last_layer_bf16 and i == last_weight_idx:
-                    l_fmt = "BF16"
+                    gu_m = 2 if (st.op_kind == "LINEAR_FUSED" and st.weight_param2 is not None) else 1
+                    bf16_ping = align_up(
+                        spec.strip_bytes("BF16", k_pad) * gu_m + spec.memory.dram_min_req_bytes,
+                        spec.memory.dram_align_bytes,
+                    )
+                    min_xt_bf16 = max(4, k_pad // tile_d) * 256
+                    if (2 * bf16_ping + min_xt_bf16 + 64 * 1024) <= arena_total_bytes:
+                        l_fmt = "BF16"
+                    else:
+                        l_fmt = wfmt_default
                 else:
                     l_fmt = wfmt_default
                 l_fid = st.fidelity_hint if st.fidelity_hint is not None else fid_default
-            max_parallelism = max(max_parallelism, m_log * max(1, n_pad // spec.compute.tile_dim))
+            max_parallelism = max(max_parallelism, m_log * max(1, n_pad // tile_d))
             max_k_padded = max(max_k_padded, k_pad)
             max_m_padded = max(max_m_padded, m_pad)
         else:
             l_fmt = "BF16"
             l_fid = 2 if st.op_kind in ("BMM", "FLASH_ATTN") else 1
             if st.op_kind in ("FLASH_ATTN", "ROPE", "BMM"):
-                max_parallelism = max(max_parallelism, st.num_q_heads * m_log)
+                max_parallelism = max(max_parallelism, max(1, st.num_q_heads) * m_log)
             else:
                 max_parallelism = max(max_parallelism, m_log)
 
@@ -1986,10 +3798,16 @@ def _schedule_graph_tier3(
         dram_channels=spec.memory.dram_channels,
     )
 
-    # Exact SSA lifetimes across the lowered DAG (inputs stay immutable across repeated runs).
+    # Exact SSA lifetimes across the lowered DAG (graph inputs stay immutable across repeated runs;
+    # static constant tensors live read-only from step 0 through their final consuming step).
     birth: Dict[str, int] = {inp: 0 for inp in graph.inputs}
     last_use: Dict[str, int] = {inp: len(steps) - 1 for inp in graph.inputs}
     ordered_tensors: List[str] = list(graph.inputs)
+    for c_t in sorted(referenced_consts):
+        birth[c_t] = 0
+        last_use[c_t] = 0
+        if c_t not in ordered_tensors:
+            ordered_tensors.append(c_t)
     for i, st in enumerate(steps):
         for t in (st.input_tensor, st.src1_tensor, st.src2_tensor, st.residual_tensor):
             if t is not None:
@@ -2002,28 +3820,63 @@ def _schedule_graph_tier3(
     for out_t in graph.outputs:
         last_use[out_t] = len(steps) - 1
 
-    # Precompute row_stride and stripe counts for every DRAM_RESIDENT tensor purely from (H, W, C, spec).
+    # Precompute row_stride and stripe counts for every DRAM tensor (both mutable and read-only consts).
     dram_row_strides: Dict[str, int] = {}
     dram_num_stripes: Dict[str, int] = {}
     for tname in ordered_tensors:
-        if tname in dram_tensors:
+        if tname in dram_tensors or tname in referenced_consts:
             h_t, w_t = tensor_hw[tname]
             c_t = tensor_map[tname].shape[-1]
             _rps, r_stride, n_stripes_t, _pcb = compute_tier3_stripe_geometry(h_t, w_t, c_t, spec)
             dram_row_strides[tname] = r_stride
             dram_num_stripes[tname] = n_stripes_t
 
-    # Compute exact tight per-layer L1 row-staging requirement (kh-slot LRU cache + output + residual)
-    # inside scratch_fpu_dyn so L1 weight pinning is never starved by oversized global staging.
-    tier3_staging_bytes = spec.memory.dram_min_req_bytes if dram_tensors else 0
+    # Collect deduplicated replicated read-only aux DRAM blobs (ROPE cos/sin, NORM/QKNorm gamma/beta,
+    # AdaRMSNorm gamma, Gather index/embedding tables) so zero aux bytes consume precious L1 SRAM.
+    step_aux_key: Dict[int, str] = {}
+    aux_specs_map: Dict[str, int] = {}
+    aux_specs: List[Tuple[str, int]] = []
+
+    def _reg_aux(step_i: int, akey: str, raw_b: int) -> None:
+        step_aux_key[step_i] = akey
+        if akey not in aux_specs_map:
+            aux_specs_map[akey] = raw_b
+            aux_specs.append((akey, raw_b))
+
+    for i, st in enumerate(steps):
+        m_log, _mp, k_log, _kp, _n_log, _np, _lf, _fid, _ex = step_dims[i]
+        if st.op_kind == "ROPE":
+            raw_b = (2 * m_log * st.head_dim * 4) if st.rope_style == "ROTATE_HALF" else (m_log * st.head_dim * 4)
+            akey = f"rope:{st.rope_style}:{st.aux_param}:{st.aux_param2}:{m_log}:{st.head_dim}:{st.rope_theta}"
+            _reg_aux(i, akey, raw_b)
+        elif st.op_kind == "NORM" and (st.aux_param is not None or st.aux_param2 is not None):
+            vec_len = st.head_dim if st.head_dim > 0 else k_log
+            raw_b = (2 * vec_len * 4) if (st.aux_param2 is not None) else (vec_len * 4)
+            akey = f"norm:{st.aux_param}:{st.aux_param2}:{vec_len}"
+            _reg_aux(i, akey, raw_b)
+        elif st.op_kind == "ADARMS_NORM" and (st.aux_param or st.weight_param):
+            w_p = st.aux_param or st.weight_param
+            raw_b = k_log * 4
+            akey = f"adarms:{w_p}:{k_log}"
+            _reg_aux(i, akey, raw_b)
+        elif st.op_kind == "GATHER" and (st.aux_param or st.weight_param) and st.aux_bytes > 0:
+            a_p = st.aux_param or st.weight_param
+            akey = f"gather:{a_p}:{st.aux_bytes}"
+            _reg_aux(i, akey, st.aux_bytes)
+
+    # Compute exact tight per-layer L1 row-staging requirement inside scratch_fpu_dyn.
+    tier3_staging_bytes = spec.memory.dram_min_req_bytes if (dram_tensors or referenced_consts) else 0
     for i, st in enumerate(steps):
         in_rs = dram_row_strides.get(st.input_tensor, 0)
         out_rs = dram_row_strides.get(st.output_tensor, 0)
         src1_rs = dram_row_strides.get(st.src1_tensor, 0) if st.src1_tensor else 0
+        src2_rs = dram_row_strides.get(st.src2_tensor, 0) if st.src2_tensor else 0
         res_rs = dram_row_strides.get(st.residual_tensor, 0) if st.residual_tensor else 0
         if st.op_kind == "CONV2D_STREAM":
             kh = max(1, int(st.im2col_attrs.get("kh", 1)))
             need = min(kh, 8) * in_rs + out_rs + res_rs
+        elif st.op_kind == "LINEAR_FUSED":
+            need = in_rs + out_rs + res_rs
         elif st.op_kind == "FOCUS_S2D":
             need = 2 * in_rs + out_rs
         elif st.op_kind == "POOL2D":
@@ -2033,17 +3886,17 @@ def _schedule_graph_tier3(
             need = 2 * in_rs + out_rs
         elif st.op_kind == "GRID_SAMPLE":
             need = 2 * in_rs + src1_rs + out_rs
-        elif st.op_kind in ("CONCAT_C", "GATED_ACT"):
+        elif st.op_kind in ("FLASH_ATTN", "ADARMS_NORM"):
+            need = in_rs + src1_rs + src2_rs + out_rs
+        elif st.op_kind in ("CONCAT_C", "GATED_ACT", "BMM"):
             need = in_rs + src1_rs + out_rs
         else:
-            need = in_rs + out_rs
+            need = in_rs + src1_rs + out_rs
         tier3_staging_bytes = max(tier3_staging_bytes, need)
     if tier3_staging_bytes > 0:
         tier3_staging_bytes = align_up(tier3_staging_bytes, 4096)
 
-    # Precompute per-layer DRAM ping-pong slot size and exact x_tiled requirement so L1 weight
-    # pinning priority accurately models single-load vs multi-batch DRAM reload physics.
-    tile_d = spec.compute.tile_dim
+    # Precompute per-layer DRAM ping-pong slot size and exact x_tiled requirement.
     min_m = spec.compute.min_m_group_rows
     xt_unit = tile_d * min_m * 2
     max_slot_bytes = spec.memory.dram_min_req_bytes
@@ -2068,7 +3921,8 @@ def _schedule_graph_tier3(
                 max_slot_bytes,
                 align_up(strip_b + spec.memory.dram_min_req_bytes, spec.memory.dram_align_bytes),
             )
-            nt_i = align_up(min(64, m_pad), min_m)
+            mb_cap_i = min(m_pad, 16) if k_pad > 4096 else min(64, m_pad)
+            nt_i = align_up(mb_cap_i, min_m)
             kt_i = max(4, k_pad // tile_d)
             xt_est_64 = max(xt_est_64, kt_i * (nt_i // min_m) * xt_unit)
 
@@ -2077,10 +3931,9 @@ def _schedule_graph_tier3(
 
     # Build per-step shards and L1 weight/handoff requirements.
     # CONV2D_STREAM uses HEIGHT_SHARDED (m_groups=active_tiles, n_groups=1): every tile gets ALL n_strips.
+    # LINEAR_FUSED uses WIDTH_SHARDED (m_groups=1, n_groups=active_tiles): 1x GDDR6 weight read across tiles.
     per_step_shards: List[List[Tuple[int, int, int]]] = []
     handoff_weight_reqs: List[Tuple[int, int, int, int, int]] = []
-    rope_table_owner: Dict[Tuple[int, int, float], int] = {}
-    rope_shared_from: Dict[int, int] = {}
     base_reuse = int(graph.metadata.get("reuse_steps", 1))
 
     for i, st in enumerate(steps):
@@ -2090,8 +3943,6 @@ def _schedule_graph_tier3(
             strip_b = spec.strip_bytes(l_fmt, k_pad)
             per_step_shards.append([(t, 0, n_strips) for t in range(active_tiles)])
             bias_bytes = (n_pad * 4) if (st.bias_param is not None and not st.bias_in_k) else 0
-            # Prioritize conv layers with the highest DRAM weight reloads saved per L1 byte
-            # (multi-batch high-res spatial reuse first, then highest h_out * w_out reuse).
             h_out_i = max(1, int(st.im2col_attrs.get("h_out", m_log)))
             w_out_i = max(1, int(st.im2col_attrs.get("w_out", 1)))
             max_b = max(1, ping_cap_est // max(1, strip_b))
@@ -2128,25 +3979,15 @@ def _schedule_graph_tier3(
             per_step_shards.append(shards_raw)
             bias_bytes = (n_pad * 4) if (st.bias_param is not None and not st.bias_in_k) else 0
             handoff_weight_reqs.append((i, max_s * strip_b, bias_bytes, 0, base_reuse))
-        elif st.op_kind == "ROPE":
-            per_step_shards.append([(t, 0, 0) for t in range(active_tiles)])
-            rkey = (m_log, st.head_dim, float(st.rope_theta))
-            if rkey in rope_table_owner:
-                rope_shared_from[i] = rope_table_owner[rkey]
-                handoff_weight_reqs.append((i, 0, 0, 0, base_reuse))
-            else:
-                rope_table_owner[rkey] = i
-                handoff_weight_reqs.append((i, 0, 0, m_log * st.head_dim * 4, base_reuse))
         else:
             per_step_shards.append([(t, 0, 0) for t in range(active_tiles)])
-            handoff_weight_reqs.append((i, 0, 0, st.aux_bytes, base_reuse))
+            handoff_weight_reqs.append((i, 0, 0, 0, base_reuse))
 
-    # Every DRAM_RESIDENT tensor gets a tiny 16 B SSA tag slot in L1 scratch (disjoint non-zero addresses),
-    # while any remaining L1-resident tensor gets its full FP32 size.
+    # Every DRAM tensor (mutable or read-only const) gets a compact 16 B SSA tag slot in L1 scratch.
     l1_tensor_lifetimes: List[Tuple[str, int, int, int]] = []
     for tname in ordered_tensors:
         td = tensor_map[tname]
-        if tname in dram_tensors:
+        if tname in dram_tensors or tname in referenced_consts:
             nbytes = spec.memory.l1_align_bytes
         else:
             nbytes = td.numel() * 4
@@ -2170,24 +4011,37 @@ def _schedule_graph_tier3(
             _m_log, m_pad, _k_log, k_pad, _n_log, n_pad, _l_fmt, _l_fid, _ex = step_dims[i]
             if st.op_kind == "CONV2D_STREAM":
                 w_out_i = max(1, int(st.im2col_attrs.get("w_out", 1)))
+                kh_i = max(1, int(st.im2col_attrs.get("kh", 1)))
+                kw_i = max(1, int(st.im2col_attrs.get("kw", 1)))
                 mb_cap_i = min(m_chunk_cap, 16) if k_pad > 2048 else m_chunk_cap
-                nt_i = align_up(min(mb_cap_i, w_out_i), min_m)
+                rows_eff_i = m_pad if (w_out_i == 1 and kh_i == 1 and kw_i == 1) else w_out_i
+                nt_i = align_up(min(mb_cap_i, rows_eff_i), min_m)
                 kt_i = max(4, k_pad // tile_d)
                 conv_xt_req = max(conv_xt_req, kt_i * (nt_i // min_m) * xt_unit)
                 conv_so_bytes = max(conv_so_bytes, (n_pad // tile_d) * nt_i * tile_d * 4)
             elif st.op_kind == "LINEAR_FUSED":
                 nt_i = align_up(min(m_chunk_cap, m_pad), min_m)
-                kt_i = max(4, k_pad // tile_d)
+                # Cap x_tiled sizing at split-K block width (256 K-tiles = 4096) matching run_linear_tier3_ws.
+                kt_i = min(256, max(4, k_pad // tile_d))
                 lin_xt_req = max(lin_xt_req, kt_i * (nt_i // min_m) * xt_unit)
                 lin_so_strips = max(lin_so_strips, max((sc for _, _, sc in per_step_shards[i]), default=0))
-        exact_xt_b = max(1024, conv_xt_req, lin_xt_req)
+        fa_xt_req = 73728 if any(st.op_kind == "FLASH_ATTN" for st in steps) else 0
+        exact_xt_b = max(1024, conv_xt_req, lin_xt_req, fa_xt_req)
         strip_chunk_bytes = max(1, eff_max_m * tile_d * 4)
         conv_so_strips = (
             max(4, (min(conv_so_bytes, 65536) + strip_chunk_bytes - 1) // strip_chunk_bytes)
             if conv_so_bytes > 0
             else 4
         )
-        eff_so_strips = max(conv_so_strips, lin_so_strips)
+        # Ensure strip_out holds at least 32 KiB when FLASH_ATTN/LINEAR_FUSED are present so
+        # HW 32-lane SFPU Attention (6 * 32 * 64 = 12 KiB) and multi-strip linear chunks fit cleanly.
+        has_fa_or_lin = any(st.op_kind in ("FLASH_ATTN", "LINEAR_FUSED") for st in steps)
+        min_so_strips = (
+            max(4, (32768 + strip_chunk_bytes - 1) // strip_chunk_bytes)
+            if has_fa_or_lin
+            else 4
+        )
+        eff_so_strips = max(conv_so_strips, lin_so_strips, min_so_strips)
         try:
             cand_scratch = allocate_ssa_scratch(
                 spec=spec,
@@ -2199,13 +4053,23 @@ def _schedule_graph_tier3(
                 fpu_dyn_bytes=tier3_staging_bytes,
                 exact_x_tiled_bytes=exact_xt_b,
             )
+            # Prioritize single-chunk weight-stationary ping capacity (2 * ping >= max_tile_shard)
+            # whenever all DRAM-streamed LINEAR_FUSED layers would otherwise suffer n_w_chunks > 1.
+            avail_w_arena = spec.l1_layout_defaults["trisc0_base"] - cand_scratch.scratch_end_addr
+            max_lin_tile_w = max(
+                (w_b for idx_w, w_b, _, _, _ in handoff_weight_reqs if steps[idx_w].op_kind == "LINEAR_FUSED"),
+                default=0,
+            )
+            eff_min_ping = min_dram_ping_bytes
+            if max_lin_tile_w > 2 * eff_min_ping and max_lin_tile_w + 8192 <= avail_w_arena:
+                eff_min_ping = align_up((max_lin_tile_w + 1) // 2, spec.memory.l1_align_bytes)
             cand_wa, cand_wr = plan_weights_and_handoff(
                 spec,
                 handoff_weight_reqs,
                 arena_start=cand_scratch.scratch_end_addr,
                 active_tiles=active_tiles,
                 max_pin_bytes_per_tile=max_pin_bytes_per_tile,
-                min_dram_ping_bytes=min_dram_ping_bytes,
+                min_dram_ping_bytes=eff_min_ping,
                 dram_mapping=dram_mapping,
             )
             scratch = cand_scratch
@@ -2221,7 +4085,10 @@ def _schedule_graph_tier3(
 
     ping_a_reg = next((r for r in weight_regions if r.name == "dram_ping_a"), None)
 
-    # Strictly disjoint Activation DRAM starts at align_up(max_weight_dram_end, 4096).
+    # Strictly disjoint 3-band GDDR6 layout:
+    #   Band 1: Weight DRAM         [0, max_weight_dram_end)
+    #   Band 2: Read-only Const/Aux [align_up(max_weight_dram_end, 4096), readonly_dram_end)
+    #   Band 3: Mutable Activations [align_up(readonly_dram_end, 4096), ...)
     max_weight_dram_end = 0
     for wa in weight_allocs:
         if not wa.l1_pinned and wa.dram_bytes > 0:
@@ -2229,8 +4096,35 @@ def _schedule_graph_tier3(
                 max_weight_dram_end = max(max_weight_dram_end, max(wa.dram_tile_offsets) + wa.dram_bytes)
             else:
                 max_weight_dram_end = max(max_weight_dram_end, wa.dram_offset + wa.dram_bytes)
-    dram_act_start = align_up(max_weight_dram_end, 4096)
 
+    # Deduplicate read-only constant tensors by (param_key, H, W, C) to eliminate redundant GDDR6 copies.
+    const_dedup_key_of: Dict[str, str] = {}
+    const_dedup_rep: Dict[str, Tuple[str, str]] = {}
+    const_specs: List[Tuple[str, int, int, int]] = []
+    for c_t in ordered_tensors:
+        if c_t not in referenced_consts:
+            continue
+        p_key = const_tensor_params[c_t]
+        h_c, w_c = tensor_hw[c_t]
+        c_c = tensor_map[c_t].shape[-1]
+        dkey = f"{p_key}@{h_c}x{w_c}x{c_c}"
+        const_dedup_key_of[c_t] = dkey
+        if dkey not in const_dedup_rep:
+            const_dedup_rep[dkey] = (c_t, p_key)
+            const_specs.append((dkey, h_c, w_c, c_c))
+
+    ro_const_by_key, aux_dram_map, readonly_dram_end = allocate_tier3_readonly_dram(
+        const_specs=const_specs,
+        aux_specs=aux_specs,
+        weight_dram_end=max_weight_dram_end,
+        spec=spec,
+    )
+    const_dram_slots: Dict[str, DramActSlot] = {
+        c_t: ro_const_by_key[const_dedup_key_of[c_t]]
+        for c_t in const_dedup_key_of
+    }
+
+    dram_act_start = align_up(readonly_dram_end, 4096)
     dram_tensor_specs: List[Tuple[str, int, int, int, int, int]] = []
     for tname in ordered_tensors:
         if tname in dram_tensors:
@@ -2240,6 +4134,7 @@ def _schedule_graph_tier3(
     dram_act_slots, dram_act_total_bytes = allocate_tier3_dram_activations(
         dram_tensor_specs, dram_act_start, spec
     )
+    all_dram_slots: Dict[str, DramActSlot] = {**const_dram_slots, **dram_act_slots}
 
     layers: List[FusedLayerPlan] = []
     noc_transfers: List[NoCTransfer] = []
@@ -2266,15 +4161,21 @@ def _schedule_graph_tier3(
         src2_addr = scratch.tensor_addrs[st.src2_tensor] if st.src2_tensor else 0
         res_addr = scratch.tensor_addrs[st.residual_tensor] if st.residual_tensor else 0
 
-        in_slot = dram_act_slots.get(st.input_tensor)
+        in_slot = all_dram_slots.get(st.input_tensor)
         out_slot = dram_act_slots.get(st.output_tensor)
-        src1_slot = dram_act_slots.get(st.src1_tensor) if st.src1_tensor else None
-        res_slot = dram_act_slots.get(st.residual_tensor) if st.residual_tensor else None
+        src1_slot = all_dram_slots.get(st.src1_tensor) if st.src1_tensor else None
+        src2_slot = all_dram_slots.get(st.src2_tensor) if st.src2_tensor else None
+        res_slot = all_dram_slots.get(st.residual_tensor) if st.residual_tensor else None
 
         in_in_dram = in_slot is not None
         out_in_dram = out_slot is not None
         src1_in_dram = src1_slot is not None
+        src2_in_dram = src2_slot is not None
         res_in_dram = res_slot is not None
+
+        aux_key_i = step_aux_key.get(i)
+        aux_in_dram = aux_key_i is not None
+        aux_dram_base, aux_dram_bytes = aux_dram_map[aux_key_i] if aux_key_i is not None else (0, 0)
 
         staging_l1_addr = scratch.fpu_dyn_addr if scratch.fpu_dyn_addr > 0 else scratch.x_tiled_addr
 
@@ -2311,6 +4212,22 @@ def _schedule_graph_tier3(
                     used_after=True,
                 )
             )
+        if src2_slot is not None:
+            noc_transfers.append(
+                NoCTransfer(
+                    transfer_id=f"s{i}_tier3_src2_read",
+                    step_idx=i,
+                    direction="READ",
+                    noc_id=spec.noc.read_noc,
+                    src_space="DRAM",
+                    dst_space="L1",
+                    addr=staging_l1_addr,
+                    size_bytes=src2_slot.row_stride,
+                    guard_kind="GLOBAL_LANDED_NOC0",
+                    bounded_wait=True,
+                    used_after=True,
+                )
+            )
         if res_slot is not None:
             noc_transfers.append(
                 NoCTransfer(
@@ -2322,6 +4239,22 @@ def _schedule_graph_tier3(
                     dst_space="L1",
                     addr=staging_l1_addr,
                     size_bytes=res_slot.row_stride,
+                    guard_kind="GLOBAL_LANDED_NOC0",
+                    bounded_wait=True,
+                    used_after=True,
+                )
+            )
+        if aux_in_dram and aux_dram_bytes > 0:
+            noc_transfers.append(
+                NoCTransfer(
+                    transfer_id=f"s{i}_tier3_aux_read",
+                    step_idx=i,
+                    direction="READ",
+                    noc_id=spec.noc.read_noc,
+                    src_space="DRAM",
+                    dst_space="L1",
+                    addr=staging_l1_addr,
+                    size_bytes=aux_dram_bytes,
                     guard_kind="GLOBAL_LANDED_NOC0",
                     bounded_wait=True,
                     used_after=True,
@@ -2356,8 +4289,8 @@ def _schedule_graph_tier3(
                         tile_idx=tile_idx,
                         strip_start=s_start,
                         strip_count=s_cnt,
-                        n_start=s_start * spec.compute.tile_dim,
-                        n_count=s_cnt * spec.compute.tile_dim,
+                        n_start=s_start * tile_d,
+                        n_count=s_cnt * tile_d,
                         pin_l1_addr=wa.pin_l1_addr if (wa.l1_pinned and s_cnt > 0) else 0,
                         pin_l1_bytes=p_bytes,
                         dram_channel=d_ch,
@@ -2416,7 +4349,10 @@ def _schedule_graph_tier3(
                 placement_i = "WIDTH_SHARDED"
                 m_groups_i = 1
                 n_groups_i = active_tiles
-                template = f"L1_PINNED_{placement_i}" if wa.l1_pinned else f"DRAM_STREAMED_{placement_i}"
+                if in_in_dram or out_in_dram:
+                    template = "TIER3_LINEAR_WS_L1W" if wa.l1_pinned else "TIER3_LINEAR_WS_DRAMW"
+                else:
+                    template = f"L1_PINNED_{placement_i}" if wa.l1_pinned else f"DRAM_STREAMED_{placement_i}"
         else:
             for t in range(active_tiles):
                 tile_shards.append(TileShard(t, 0, 0, 0, 0, 0, 0, 0, 0, 0))
@@ -2425,6 +4361,10 @@ def _schedule_graph_tier3(
             n_groups_i = 1
             if st.op_kind == "FOCUS_S2D":
                 template = "TIER3_FOCUS_S2D_DRAM" if out_in_dram else "L1_FOCUS_S2D"
+            elif st.op_kind == "SLICE":
+                template = "TIER3_SLICE_DRAM" if out_in_dram else "L1_SLICE"
+            elif st.op_kind == "TRANSPOSE":
+                template = "TIER3_TRANSPOSE_DRAM" if out_in_dram else "L1_TRANSPOSE"
             elif st.op_kind in ("POOL2D", "RESIZE", "GRID_SAMPLE", "GATHER", "ADARMS_NORM"):
                 template = (
                     f"TIER3_{st.op_kind}_{st.gated_mode}" if out_in_dram else f"L1_{st.op_kind}_{st.gated_mode}"
@@ -2432,18 +4372,20 @@ def _schedule_graph_tier3(
             elif st.op_kind == "CONCAT_C":
                 template = "TIER3_CONCAT_C_DRAM" if out_in_dram else "L1_CONCAT_REPLICATED"
             elif st.op_kind == "ROPE":
-                template = "L1_ROPE_REPLICATED"
+                template = f"TIER3_ROPE_{st.rope_style}_DRAM" if out_in_dram else "L1_ROPE_REPLICATED"
             elif st.op_kind == "NORM":
-                template = f"L1_{st.pre_norm}_REPLICATED"
+                template = f"TIER3_{st.pre_norm}_DRAM" if out_in_dram else f"L1_{st.pre_norm}_REPLICATED"
             elif st.op_kind == "FLASH_ATTN":
-                template = "L1_FLASH_ATTN_HEAD_SHARDED"
+                template = "TIER3_FLASH_ATTN_DRAM" if out_in_dram else "L1_FLASH_ATTN_HEAD_SHARDED"
+            elif st.op_kind == "BMM":
+                template = "TIER3_BMM_DRAM" if out_in_dram else "L1_BMM_FPU_STRIP"
             else:
                 template = (
                     f"TIER3_{st.gated_mode}_DRAM" if out_in_dram else f"L1_{st.gated_mode}_REPLICATED"
                 )
             step_cyc = _estimate_tier3_step_cycles(
                 st, m_log, k_pad, n_pad, l_fmt, l_fid, active_tiles,
-                True, in_slot, out_slot, src1_slot, res_slot, spec,
+                True, in_slot, out_slot, src1_slot, res_slot, spec, src2_slot=src2_slot,
             )
             total_epilogue_cyc += step_cyc
 
@@ -2549,6 +4491,22 @@ def _schedule_graph_tier3(
             else (CollectiveKind.TILE0_GATHER_MCAST.value if active_tiles > 1 else CollectiveKind.NONE.value)
         )
 
+        h_in_emit = st.im2col_attrs.get("h_in", 0)
+        w_in_emit = st.im2col_attrs.get("w_in", 0)
+        c_in_emit = st.im2col_attrs.get("c_in", 0)
+        h_out_emit = st.im2col_attrs.get("h_out", 0)
+        w_out_emit = st.im2col_attrs.get("w_out", 0)
+        if st.op_kind == "TRANSPOSE":
+            if in_slot is not None:
+                h_in_emit, w_in_emit, c_in_emit = in_slot.num_rows, in_slot.num_cols, in_slot.channels
+            if out_slot is not None:
+                h_out_emit, w_out_emit = out_slot.num_rows, out_slot.num_cols
+        elif st.op_kind == "SLICE":
+            if in_slot is not None and in_slot.channels == (st.slice_src_cols or k_log):
+                h_in_emit, w_in_emit, c_in_emit = in_slot.num_rows, in_slot.num_cols, in_slot.channels
+            if out_slot is not None and out_slot.channels == n_log and out_slot.num_rows * out_slot.num_cols == m_log:
+                h_out_emit, w_out_emit = out_slot.num_rows, out_slot.num_cols
+
         layers.append(
             FusedLayerPlan(
                 step_idx=i,
@@ -2583,8 +4541,8 @@ def _schedule_graph_tier3(
                 op_kind=st.op_kind,
                 src1_l1_addr=src1_addr,
                 src2_l1_addr=src2_addr,
-                aux_l1_addr=weight_allocs[rope_shared_from[i]].aux_l1_addr if i in rope_shared_from else wa.aux_l1_addr,
-                aux_l1_bytes=weight_allocs[rope_shared_from[i]].aux_l1_bytes if i in rope_shared_from else wa.aux_l1_bytes,
+                aux_l1_addr=wa.aux_l1_addr,
+                aux_l1_bytes=wa.aux_l1_bytes,
                 num_q_heads=st.num_q_heads,
                 num_kv_heads=st.num_kv_heads,
                 head_dim=st.head_dim,
@@ -2592,11 +4550,11 @@ def _schedule_graph_tier3(
                 attn_scale=st.attn_scale,
                 rope_theta=st.rope_theta,
                 gated_mode=st.gated_mode,
-                im2col_h_in=st.im2col_attrs.get("h_in", 0),
-                im2col_w_in=st.im2col_attrs.get("w_in", 0),
-                im2col_c_in=st.im2col_attrs.get("c_in", 0),
-                im2col_h_out=st.im2col_attrs.get("h_out", 0),
-                im2col_w_out=st.im2col_attrs.get("w_out", 0),
+                im2col_h_in=h_in_emit,
+                im2col_w_in=w_in_emit,
+                im2col_c_in=c_in_emit,
+                im2col_h_out=h_out_emit,
+                im2col_w_out=w_out_emit,
                 im2col_kh=st.im2col_attrs.get("kh", 0),
                 im2col_kw=st.im2col_attrs.get("kw", 0),
                 im2col_sh=st.im2col_attrs.get("stride_h", 1),
@@ -2612,7 +4570,7 @@ def _schedule_graph_tier3(
                 extra_output_tensors=list(st.extra_output_tensors),
                 extra_output_l1_addrs=extra_out_addrs,
                 extra_output_n_logical=extra_ns,
-                attn_fpu=False,
+                attn_fpu=(st.op_kind == "FLASH_ATTN" and k_log >= 16 and 0 < st.head_dim <= 256),
                 bmm_transpose_b=st.bmm_transpose_b,
                 placement=placement_i,
                 m_groups=m_groups_i,
@@ -2651,6 +4609,28 @@ def _schedule_graph_tier3(
                 conv_dh=st.conv_dh,
                 conv_dw=st.conv_dw,
                 post_res_act=st.post_res_act,
+                src2_in_dram=src2_in_dram,
+                src2_dram_base=src2_slot.base if src2_slot is not None else 0,
+                src2_dram_row_stride=src2_slot.row_stride if src2_slot is not None else 0,
+                src2_dram_rows_per_stripe=src2_slot.rows_per_stripe if src2_slot is not None else 1,
+                aux_in_dram=aux_in_dram,
+                aux_dram_base=aux_dram_base,
+                aux_dram_bytes=aux_dram_bytes,
+                aux_param=st.aux_param,
+                aux_param2=st.aux_param2,
+                rope_style=st.rope_style,
+                slice_dim=st.slice_dim,
+                slice_start=st.slice_start,
+                slice_len=st.slice_len,
+                slice_src_rows=st.slice_src_rows,
+                slice_src_cols=st.slice_src_cols,
+                transpose_perm=list(st.transpose_perm),
+                transpose_in_shape=list(st.transpose_in_shape),
+                scalar_const=st.scalar_const,
+                scalar_const2=st.scalar_const2,
+                src1_rows=st.src1_rows,
+                src1_cols=st.src1_cols,
+                batch_views=st.batch_views,
             )
         )
 
@@ -2695,6 +4675,61 @@ def _schedule_graph_tier3(
         for slot in dram_act_slots.values()
     ]
 
+    const_param_slots: List[Dict[str, Any]] = []
+    for dkey, (rep_tname, p_key) in const_dedup_rep.items():
+        slot = ro_const_by_key[dkey]
+        const_param_slots.append(
+            {
+                "tensor_name": rep_tname,
+                "param_key": p_key,
+                "shape": list(tensor_map[rep_tname].shape),
+                "dram_base": slot.base,
+                "row_stride": slot.row_stride,
+                "rows_per_stripe": slot.rows_per_stripe,
+                "num_rows": slot.num_rows,
+                "num_cols": slot.num_cols,
+                "channels": slot.channels,
+                "h": slot.num_rows,
+                "w": slot.num_cols,
+                "c": slot.channels,
+                "h_rows": slot.num_rows,
+                "row_elems": slot.num_cols * slot.channels,
+                "elems": slot.num_rows * slot.num_cols * slot.channels,
+                "num_stripes": slot.num_stripes,
+                "per_channel_bytes": slot.per_channel_bytes,
+            }
+        )
+
+    def _build_io_slot_dict(tname: str) -> Dict[str, Any]:
+        slot = all_dram_slots.get(tname)
+        hw_t = tensor_hw.get(tname, _tensor_rows_cols(graph.tensors[tname].shape))
+        h_v = slot.num_rows if slot is not None else hw_t[0]
+        w_v = slot.num_cols if slot is not None else hw_t[1]
+        c_v = slot.channels if slot is not None else graph.tensors[tname].shape[-1]
+        return {
+            "tensor_name": tname,
+            "shape": list(graph.tensors[tname].shape),
+            "in_dram": slot is not None,
+            "dram_base": slot.base if slot is not None else 0,
+            "row_stride": slot.row_stride if slot is not None else 0,
+            "rows_per_stripe": slot.rows_per_stripe if slot is not None else 1,
+            "num_rows": h_v,
+            "num_cols": w_v,
+            "channels": c_v,
+            "h": h_v,
+            "w": w_v,
+            "c": c_v,
+            "h_rows": h_v,
+            "row_elems": w_v * c_v,
+            "elems": h_v * w_v * c_v,
+            "num_stripes": slot.num_stripes if slot is not None else 0,
+            "per_channel_bytes": slot.per_channel_bytes if slot is not None else 0,
+            "l1_addr": scratch.tensor_addrs.get(tname, 0),
+        }
+
+    tier3_inputs = [_build_io_slot_dict(tname) for tname in graph.inputs]
+    tier3_outputs = [_build_io_slot_dict(tname) for tname in graph.outputs]
+
     weight_layers = [lyr for lyr in layers if lyr.op_kind in ("CONV2D_STREAM", "LINEAR_FUSED")]
     conv_stream_layers = [lyr for lyr in layers if lyr.op_kind == "CONV2D_STREAM"]
     pinned_layers = sum(1 for lyr in weight_layers if lyr.l1_pinned)
@@ -2702,8 +4737,10 @@ def _schedule_graph_tier3(
     peak_scratch_used = max_scratch_end - arena_base
     persistent_used = sum(r.size for r in base_regions + weight_regions)
 
-    in_top = dram_act_slots.get(graph.inputs[0])
-    out_top = dram_act_slots.get(graph.outputs[0])
+    in_top = all_dram_slots.get(graph.inputs[0])
+    out_top = all_dram_slots.get(graph.outputs[0])
+    readonly_start = align_up(max_weight_dram_end, 4096) if (const_specs or aux_specs) else max_weight_dram_end
+    readonly_bytes_per_ch = max(0, readonly_dram_end - readonly_start)
 
     summary = {
         "num_fused_layers": len(layers),
@@ -2730,6 +4767,12 @@ def _schedule_graph_tier3(
         "dram_baseline_avg_resp_hops": dram_mapping.baseline_avg_resp_hops,
         "dram_hop_reduction_pct": dram_mapping.hop_reduction_pct,
         "tier3_mode": True,
+        "weight_dram_end": max_weight_dram_end,
+        "readonly_dram_start_offset": readonly_start,
+        "readonly_dram_end_offset": readonly_dram_end,
+        "readonly_dram_per_channel_bytes": readonly_bytes_per_ch,
+        "const_param_slot_count": len(const_param_slots),
+        "aux_dram_blob_count": len(aux_dram_map),
         "dram_act_start_offset": dram_act_start,
         "dram_act_per_channel_bytes": dram_act_total_bytes,
         "dram_act_total_bytes_8ch": dram_act_total_bytes * spec.memory.dram_channels,
@@ -2764,6 +4807,9 @@ def _schedule_graph_tier3(
         output_dram_row_stride=out_top.row_stride if out_top is not None else 0,
         output_dram_rows_per_stripe=out_top.rows_per_stripe if out_top is not None else 1,
         dram_act_total_bytes=dram_act_total_bytes,
+        const_param_slots=const_param_slots,
+        tier3_inputs=tier3_inputs,
+        tier3_outputs=tier3_outputs,
     )
 
 
@@ -2797,10 +4843,54 @@ def schedule_graph(
     fid_default = fidelity or spec.compute.default_fidelity
     fmt_rank = {"BFP4": 0, "BFP8": 1, "BF16": 2}
     tensor_map: Dict[str, TensorDesc] = dict(graph.tensors)
+    const_tensor_params: Dict[str, str] = {}
 
-    steps = _lower_dag_to_steps(graph, tensor_map)
+    steps = _lower_dag_to_steps(
+        graph,
+        tensor_map,
+        tier3_mode=False,
+        const_tensor_params=const_tensor_params,
+    )
     if not steps:
         raise ValueError("Graph contains zero schedulable steps")
+
+    def _step_requires_tier3(st: _RawStep) -> bool:
+        if st.op_kind in ("SLICE", "TRANSPOSE"):
+            return True
+        if st.op_kind == "ROPE" and st.rope_style != "THETA":
+            return True
+        if st.op_kind == "NORM" and (
+            st.aux_param is not None or st.aux_param2 is not None or st.head_dim > 0
+        ):
+            return True
+        if st.op_kind == "GATHER" and st.aux_param is not None and not st.weight_param:
+            return True
+        if st.op_kind == "GRID_SAMPLE" and (st.batch_views > 1 or str(st.gated_mode).upper().endswith("_NCHW")):
+            return True
+        if st.op_kind == "GATED_ACT" and st.gated_mode in ("SCALE", "ADD_CONST", "CLAMP", "NEG"):
+            return True
+        if st.op_kind == "GATED_ACT" and st.gated_mode in ("ADD", "MUL", "SUB", "DIV"):
+            m_o, n_o = _tensor_rows_cols(tensor_map[st.output_tensor].shape)
+            if (st.src1_rows > 0 and st.src1_rows != m_o) or (st.src1_cols > 0 and st.src1_cols != n_o):
+                return True
+        return False
+
+    if (
+        bool(const_tensor_params)
+        or len(graph.outputs) > 1
+        or any(_step_requires_tier3(st) for st in steps)
+    ):
+        return _schedule_graph_tier3(
+            graph=graph,
+            spec=spec,
+            weight_format=weight_format,
+            fidelity=fidelity,
+            max_tiles=max_tiles,
+            protect_last_layer_bf16=protect_last_layer_bf16,
+            max_pin_bytes_per_tile=max_pin_bytes_per_tile,
+            precision_map=precision_map,
+            force_tier3=True,
+        )
     steps = _fuse_horizontal_linears(steps, tensor_map, spec)
     steps = _fuse_horizontal_ropes(steps, tensor_map)
     steps = _fuse_single_consumer_norms(steps, graph)
@@ -2831,7 +4921,8 @@ def schedule_graph(
     max_m_padded = spec.compute.min_m_group_rows
 
     for i, st in enumerate(steps):
-        m_in, k_log = _tensor_rows_cols(tensor_map[st.input_tensor].shape)
+        in_sh_eff = st.in_logical_shape if st.in_logical_shape is not None else list(tensor_map[st.input_tensor].shape)
+        m_in, k_log = _tensor_rows_cols(in_sh_eff)
         m_out, n0_log = _tensor_rows_cols(tensor_map[st.output_tensor].shape)
         extra_n_logs = [_tensor_rows_cols(tensor_map[et].shape)[1] for et in st.extra_output_tensors]
         n_log = n0_log + sum(extra_n_logs)
@@ -2851,10 +4942,34 @@ def schedule_graph(
             m_log = h_out * w_out
             k_log = c_in
         elif st.op_kind == "FLASH_ATTN" and st.src1_tensor is not None:
-            seq_kv, _ = _tensor_rows_cols(tensor_map[st.src1_tensor].shape)
+            k_sh_eff = st.src1_logical_shape if st.src1_logical_shape is not None else list(tensor_map[st.src1_tensor].shape)
+            seq_kv, _ = _tensor_rows_cols(k_sh_eff)
             k_log = seq_kv
+        elif st.op_kind == "SLICE":
+            if st.slice_dim == 0:
+                m_log = st.slice_len
+                n_log = st.slice_src_cols
+                k_log = st.slice_src_cols
+            else:
+                m_log = st.slice_src_rows
+                n_log = st.slice_len
+                k_log = st.slice_src_cols
+        elif st.op_kind == "BMM":
+            k_log = max(1, int(st.head_dim))
         elif st.op_kind == "GATHER":
-            k_log = min(65535, int(st.im2col_attrs.get("h_in", k_log)))
+            k_log = max(1, int(st.im2col_attrs.get("h_in", k_log)))
+        elif st.op_kind == "CONCAT_C":
+            c_tot = st.concat_c0 + st.concat_c1
+            if c_tot > 0 and c_tot != n0_log and (m_out * n0_log) % c_tot == 0:
+                n_log = c_tot
+                m_log = (m_out * n0_log) // c_tot
+        elif st.op_kind in ("POOL2D", "RESIZE"):
+            h_o = int(st.im2col_attrs.get("h_out", 0))
+            w_o = int(st.im2col_attrs.get("w_out", 0))
+            c_i = int(st.im2col_attrs.get("c_in", 0))
+            if h_o > 0 and w_o > 0 and c_i > 0 and h_o * w_o * c_i == m_out * n0_log:
+                m_log = h_o * w_o
+                n_log = c_i
         m_pad = spec.pad_m(m_log)
         if st.op_kind in ("LINEAR_FUSED", "CONV2D_STREAM") and st.bias_in_k:
             k_pad = spec.pad_k(k_log + 1)
@@ -3883,6 +5998,14 @@ def schedule_graph(
                 conv_dh=st.conv_dh,
                 conv_dw=st.conv_dw,
                 post_res_act=st.post_res_act,
+                aux_param=st.aux_param,
+                aux_param2=st.aux_param2,
+                rope_style=st.rope_style,
+                scalar_const=st.scalar_const,
+                scalar_const2=st.scalar_const2,
+                src1_rows=st.src1_rows,
+                src1_cols=st.src1_cols,
+                batch_views=st.batch_views,
             )
         )
 

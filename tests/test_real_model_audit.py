@@ -159,7 +159,8 @@ def test_real_model_audit_cli_json_and_markdown(tmp_path: Path) -> None:
     assert m2_cam["peak_activation_fp32_bytes"] == 64 * 324 * 576 * 4
     assert m2_cam["tensors_over_512kib_fp32"] > 50
     assert "aten.softmax.int" in m2_cam["supported_aten_ops"]
-    assert "aten.softmax.int" in m2_cam["exporter_gap_aten_ops"]
+    assert m2_cam["exporter_gap_aten_ops"] == {}
+    assert m2_cam["exporter_op_coverage_pct"] == 100.0
 
 
 def test_model_agnostic_audit_on_unseen_custom_module() -> None:
@@ -175,6 +176,8 @@ def test_model_agnostic_audit_on_unseen_custom_module() -> None:
             h = torch.relu(self.conv(x))
             h = torch.cos(h) / 2.0
             h = torch.exp(h)
+            h = torch.lgamma(h + 1.5)
+            h = torch.atan2(h, h + 0.5)
             pooled = h.mean(dim=(2, 3))
             return self.fc(pooled)
 
@@ -187,11 +190,13 @@ def test_model_agnostic_audit_on_unseen_custom_module() -> None:
     assert "aten.conv2d.default" in rep.supported_aten_ops
     assert "aten.linear.default" in rep.supported_aten_ops
     assert "aten.relu.default" in rep.supported_aten_ops
-    assert "aten.cos.default" in rep.unsupported_aten_ops
-    assert "aten.exp.default" in rep.unsupported_aten_ops
-    assert "aten.div.Tensor" in rep.unsupported_aten_ops
-    assert "aten.mean.dim" in rep.unsupported_aten_ops
-    assert rep.unsupported_op_instances == 4
+    assert "aten.cos.default" in rep.supported_aten_ops
+    assert "aten.exp.default" in rep.supported_aten_ops
+    assert "aten.div.Tensor" in rep.supported_aten_ops
+    assert "aten.mean.dim" in rep.supported_aten_ops
+    assert "aten.lgamma.default" in rep.unsupported_aten_ops
+    assert "aten.atan2.default" in rep.unsupported_aten_ops
+    assert rep.unsupported_op_instances == 2
 
 
 def test_real5_registry_metadata_and_meta_billion_param_audit(tmp_path: Path) -> None:
@@ -217,7 +222,10 @@ def test_real5_registry_metadata_and_meta_billion_param_audit(tmp_path: Path) ->
     assert pi05_rep.total_checkpoint_params == 3_616_757_520
     assert pi05_rep.physics_sol.bottleneck_hifi2 == "dram_bw"
     assert pi05_rep.physics_sol.l1_pin_feasible_bfp8 is False
-    assert "aten.rsqrt.default" in pi05_rep.unsupported_aten_ops
+    assert pi05_rep.unsupported_aten_ops == {}
+    assert pi05_rep.ir_op_coverage_pct == 100.0
+    assert pi05_rep.exporter_op_coverage_pct == 100.0
+    assert "RMSNorm" in pi05_rep.atgraph_op_counts
     assert "CrossAttn" in pi05_rep.atgraph_op_counts
     assert "ScaledDotProductAttn" in pi05_rep.atgraph_op_counts
 
