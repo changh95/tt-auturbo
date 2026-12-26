@@ -24,33 +24,13 @@ We compared `tt-auturbo` with `tt-nn` Traced on one Tenstorrent Blackhole p150b 
 
 | Full-Scale Real Model | Active Params | `tt-nn` Traced (Dev / **E2E med**) | `tt-auturbo` (Dev / **E2E med**) | **E2E Speedup** | Rate | Min Stage PCC (`tt-auturbo`) | Bit Diffs |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **YOLOX-S (640×640)** | 8.97M | 10.45 / **26.58 ms** | **6.07 / 14.82 ms** | **1.79x** | **67.5 Hz** | **0.99997** | **0** |
+| **YOLOX-S (640×640)** | 8.97M | 10.45 / **26.58 ms** | **6.41 / 8.69 ms** | **3.06x** | **115.1 Hz** | **0.99997** | **0** |
 | **METEOR 2 (8×1152×648 + BEV)** | 19.53M | 120.35 / **1,109.48 ms** | 190.22 / **494.24 ms** | **2.24x** | **2.02 Hz** | **0.99995** | **0** |
-| **BEVFormer-Small (6×1280×736)** | 59.41M | 2,808.65 / **5,570.98 ms** | 5,385.11 / **5,584.33 ms** | **1.00x** | **0.18 Hz** | **0.99987** | **0** |
-| **Pi-0.5 (3.617B, 2cam H50 N10)** | 2.83B | 269.27 / **302.47 ms** | 1,178.82 / **1,239.96 ms** | 0.24x | 0.81 Hz | **0.99850** | **0** |
-| **GR00T-N1.7-3B (2cam×2f, 4-step H40)** | 2.52B | 292.31 / **341.68 ms** | 1,049.04 / **1,070.45 ms** | 0.32x | 0.93 Hz | **0.99950** | **0** |
+| **BEVFormer-Small (6×1280×736)** | 59.41M | 2,808.65 / **5,570.98 ms** | 5,194.48 / **5,214.73 ms** | **1.07x** | **0.19 Hz** | **0.99987** | **0** |
+| **Pi-0.5 (3.617B, 2cam H50 N10)** | 2.83B | 269.27 / **302.47 ms** | **261.25 / 295.89 ms** | **1.02x** | **3.38 Hz** | **0.99855** | **0** |
+| **GR00T-N1.7-3B (2cam×2f, 4-step H40)** | 2.52B | 292.31 / **341.68 ms** | **283.63 / 298.51 ms** | **1.14x** | **3.35 Hz** | **0.99948** | **0** |
 
-### Multi-Primitive & Multi-Step Sub-Scale Suite (`benchmarks/bench_e2e.py`)
-
-| Workload (Input Shape / Compute) | Params | `tt-nn` Traced (Dev / E2E) | `tt-auturbo` `BFP8/HiFi2` (Dev / E2E) | `tt-auturbo` `BFP4/LoFi` (Dev / E2E) | E2E Speedup (`BFP8` / `BFP4`) | Rate |
-|---|---:|---:|---:|---:|---:|---:|
-| **YOLOX-S Topology** (`[1,64,32,32]`, `0.17 GF`, SPPF + PAFPN) | 4.41M | 669.9 / 1,005.8 us | **768.1 / 780.7 us** | **762.4 / 777.4 us** | **1.29x / 1.29x** | **1,286 Hz** |
-| **BEVFormer Topology** (`[1,64,16,16]`, `1.13 GF`, Self + `CrossAttn`) | 4.91M | 2,006.1 / 2,200.2 us | 3,161.4 / 3,169.4 us | **2,150.8 / 2,158.9 us** | 0.69x / **1.02x** | **463 Hz** |
-| **METEOR 2 Topology** (`[1,64,16,16]`, `0.43 GF`, `Pool`+`Resize`+`GridSample`) | 12.00M | 611.8 / 812.3 us | **466.7 / 473.1 us** | **457.1 / 463.4 us** | **1.72x / 1.75x** | **2,158 Hz** |
-| **Pi-0.5 Action Expert 10-Step** (`311.53M`, `StaticLoopOp × 10`, Expert only) | 311.53M | 62,719.6 / 63,044.0 us | **29,257.4 / 29,302.3 us** | **27,511.9 / 27,789.0 us** | **2.15x / 2.27x** | **36.0 Hz** |
-| **GR00T-N1.7 DiT Expert 4-Step** (`453.13M`, `StaticLoopOp × 4`, Expert only) | 453.13M | 28,756.3 / 29,772.2 us | **13,644.9 / 13,663.8 us** | **11,888.8 / 11,906.0 us** | **2.18x / 2.50x** | **84.0 Hz** |
-
-### Core Single-Stage Suite (`BFP8 HiFi2`, Same Precision)
-
-| Core Workload | Params | `tt-nn` Traced (Dev / E2E) | `tt-auturbo` (Dev / E2E) | E2E Speedup | Rate | PCC vs FP32 |
-|---|---:|---:|---:|---:|---:|---:|
-| **YOLO-X** (Stages 2–5, `16×16`) | 3.85M | 347.4 / 534.7 us | **286.2** / **292.2 us** | **1.83x** | **3,423 Hz** | 0.99997 |
-| **BEVFormer** (6L Block, `seq=128`) | 3.16M | 1,044.0 / 1,296.6 us | 1,273.1 / **1,282.5 us** | **1.01x** | **780 Hz** | 0.99999 |
-| **METEOR 2** (Backbone+Heads, `16×16`) | 12.27M | 641.8 / 837.6 us | **437.9** / **444.2 us** | **1.89x** | **2,251 Hz** | 0.99997 |
-| **Pi-0.5** (18L Expert, 1-step `H=16`) | 311.53M | 6,278.1 / 6,435.8 us | **2,920.9** / **2,925.3 us** | **2.20x** | **342 Hz** | 0.99992 |
-| **GR00T-N1.7** (16L DiT, 1-step `H=16`) | 453.13M | 7,196.6 / 7,354.0 us | **3,389.0** / **3,393.7 us** | **2.17x** | **295 Hz** | 0.99987 |
-
-See [docs/benchmarks.md](docs/benchmarks.md) for workload scope, model definitions, and reproduction steps.
+See [docs/benchmarks.md](docs/benchmarks.md) for per-stage breakdowns, model definitions, and reproduction steps.
 
 ---
 

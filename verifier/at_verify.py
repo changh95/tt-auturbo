@@ -1672,6 +1672,21 @@ def verify_schedule_python(
                     fail(1, "LAYER_EXTRA_OUT_ADDR", f"Layer {lyr.name} extra_output_l1_addr 0x{ea:x} outside scratch")
                 if (not in_in_dram) and ea == lyr.input_l1_addr:
                     fail(1, "LAYER_INPLACE_CLOBBER", f"Layer {lyr.name} input aliases extra output 0x{ea:x}")
+        extra_out_dram_bases = list(getattr(lyr, "extra_out_dram_bases", []) or [])
+        if out_in_dram and extra_out_dram_bases:
+            out_b0, _ = _resolve_port_dram_base(
+                lyr, ("out_dram_base", "out_dram_addr", "output_dram_base", "output_dram_addr"), lyr.output_l1_addr
+            )
+            all_dram_outs = [out_b0] + [int(x) for x in extra_out_dram_bases]
+            if len(set(all_dram_outs)) != len(all_dram_outs):
+                fail(1, "LAYER_MULTI_OUT_ALIAS", f"Layer {lyr.name} horizontal fanout outputs alias in DRAM")
+            if in_in_dram:
+                in_b0, _ = _resolve_port_dram_base(
+                    lyr, ("in_dram_base", "in_dram_addr", "input_dram_base", "input_dram_addr"), lyr.input_l1_addr
+                )
+                for eb in extra_out_dram_bases:
+                    if int(eb) == in_b0:
+                        fail(1, "LAYER_INPLACE_CLOBBER", f"Layer {lyr.name} DRAM input aliases extra output 0x{int(eb):x}")
         if (not res_in_dram) and lyr.residual_l1_addr != 0:
             if (not out_in_dram) and lyr.residual_l1_addr == lyr.output_l1_addr:
                 fail(1, "LAYER_RESIDUAL_CLOBBER", f"Layer {lyr.name} residual overlaps output 0x{lyr.output_l1_addr:x}")
@@ -2340,6 +2355,22 @@ def verify_schedule_python(
                         "TIER3_LAYER_ROW_STRIDE_INVALID",
                         f"Layer {lyr.name} ({lyr.op_kind}) {port_name} DRAM address span overflows u64",
                     )
+
+        if out_in_dram:
+            ex_bases = list(getattr(lyr, "extra_out_dram_bases", []) or [])
+            ex_strides = list(getattr(lyr, "extra_out_dram_row_strides", []) or [])
+            ex_rps = list(getattr(lyr, "extra_out_dram_rows_per_stripe", []) or [])
+            for ei, eb in enumerate(ex_bases):
+                e_stride = int(ex_strides[ei]) if ei < len(ex_strides) else 0
+                e_rps = int(ex_rps[ei]) if ei < len(ex_rps) else 0
+                if e_rps < 1:
+                    fail(4, "TIER3_LAYER_ROWS_PER_STRIPE_INVALID", f"Layer {lyr.name} extra_out[{ei}] rps={e_rps} < 1")
+                if hw_dalign <= 0 or e_stride < hw_dmin or (e_stride % hw_dalign) != 0:
+                    fail(4, "TIER3_LAYER_ROW_STRIDE_INVALID", f"Layer {lyr.name} extra_out[{ei}] stride={e_stride} invalid")
+                if int(eb) < 0 or hw_dalign <= 0 or (int(eb) % hw_dalign) != 0:
+                    fail(4, "TIER3_LAYER_DRAM_BASE_UNALIGNED", f"Layer {lyr.name} extra_out[{ei}] base={eb} unaligned")
+                if effective_weight_dram_end > 0 and int(eb) >= 0 and int(eb) < effective_weight_dram_end:
+                    fail(4, "TIER3_LAYER_WEIGHT_DRAM_OVERLAP", f"Layer {lyr.name} extra_out[{ei}] overlaps weight DRAM")
 
         if aux_in_dram:
             aux_base = int(getattr(lyr, "aux_dram_base", 0))

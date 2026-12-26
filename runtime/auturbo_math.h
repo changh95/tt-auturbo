@@ -14,9 +14,11 @@
 #ifdef __riscv
 #define AT_STACK_HELPER [[maybe_unused, gnu::noinline]] static
 #define AT_EXT_STACK_HELPER [[maybe_unused, gnu::noinline, gnu::optimize("Os")]] static
+#define AT_EXT_FAST_HELPER [[maybe_unused, gnu::noinline, gnu::optimize("O2")]] static
 #else
 #define AT_STACK_HELPER [[maybe_unused]] static inline
 #define AT_EXT_STACK_HELPER [[maybe_unused]] static inline
+#define AT_EXT_FAST_HELPER [[maybe_unused]] static inline
 #endif
 
 static inline uint16_t at_pack_bf16(float x) {
@@ -1085,7 +1087,7 @@ AT_EXT_STACK_HELPER void at_adarms_norm_row(const float *in, const float *scale,
 
 // Table-driven RoPE on one BF16 token row [num_heads * head_dim] using FP32 cos/sin row slices.
 // rope_style: 1 = HALF_SPLIT, 2 = ROTATE_HALF (0 = THETA shares ROTATE_HALF with tbl_dim == head_dim/2).
-AT_EXT_STACK_HELPER void at_apply_rope_table_row(const uint16_t *in_bf16, uint16_t *out_bf16,
+AT_EXT_FAST_HELPER void at_apply_rope_table_row(const uint16_t *in_bf16, uint16_t *out_bf16,
                                                  uint32_t num_heads, uint32_t head_dim,
                                                  const float *cos_row, const float *sin_row,
                                                  uint32_t tbl_dim, uint32_t rope_style) {
@@ -1099,8 +1101,9 @@ AT_EXT_STACK_HELPER void at_apply_rope_table_row(const uint16_t *in_bf16, uint16
                 const float x2 = at_bf16_to_f32(xh[half + j]);
                 const float cv = cos_row[j];
                 const float sv = sin_row[j];
-                yh[j] = at_bh_pack_bf16(q4_sub(q4_mul(x1, cv), q4_mul(x2, sv)));
-                yh[half + j] = at_bh_pack_bf16(q4_add(q4_mul(x1, sv), q4_mul(x2, cv)));
+                const float nsv = q4_float(q4_bits(sv) ^ 0x80000000u);
+                yh[j] = at_bh_pack_bf16(q4_fma(x1, cv, q4_mul(x2, nsv)));
+                yh[half + j] = at_bh_pack_bf16(q4_fma(x2, cv, q4_mul(x1, sv)));
             }
         } else {
             for (uint32_t j = 0u; j < half; ++j) {
@@ -1108,10 +1111,11 @@ AT_EXT_STACK_HELPER void at_apply_rope_table_row(const uint16_t *in_bf16, uint16
                 const float x2 = at_bf16_to_f32(xh[half + j]);
                 const float c1 = cos_row[j];
                 const float s1 = sin_row[j];
+                const float ns1 = q4_float(q4_bits(s1) ^ 0x80000000u);
                 const float c2 = (tbl_dim >= head_dim) ? cos_row[half + j] : c1;
                 const float s2 = (tbl_dim >= head_dim) ? sin_row[half + j] : s1;
-                yh[j] = at_bh_pack_bf16(q4_sub(q4_mul(x1, c1), q4_mul(x2, s1)));
-                yh[half + j] = at_bh_pack_bf16(q4_add(q4_mul(x2, c2), q4_mul(x1, s2)));
+                yh[j] = at_bh_pack_bf16(q4_fma(x1, c1, q4_mul(x2, ns1)));
+                yh[half + j] = at_bh_pack_bf16(q4_fma(x2, c2, q4_mul(x1, s2)));
             }
         }
         if ((head_dim & 1u) != 0u) {
@@ -1122,8 +1126,8 @@ AT_EXT_STACK_HELPER void at_apply_rope_table_row(const uint16_t *in_bf16, uint16
 
 // Exact LayerNorm (norm_kind == 1) or RMSNorm (norm_kind != 1) on one BF16 vector with optional FP32 gamma/beta.
 AT_EXT_STACK_HELPER void at_norm_bf16_row(const uint16_t *in_bf16, uint16_t *out_bf16,
-                                          uint32_t dim, uint32_t norm_kind, float eps,
-                                          const float *gamma, const float *beta) {
+                                         uint32_t dim, uint32_t norm_kind, float eps,
+                                         const float *gamma, const float *beta) {
     if (dim == 0u) return;
     const float inv_d = q4_recip(float(dim));
     if (dim <= 512u) {
@@ -1169,22 +1173,23 @@ AT_EXT_STACK_HELPER void at_norm_bf16_row(const uint16_t *in_bf16, uint16_t *out
     if (norm_kind == 1u) {
         float sum = 0.0f;
         uint32_t i = 0u;
-        if ((uintptr_t(in_bf16) & 3u) == 0u) {
+        if (((dim & 7u) == 0u) && ((uintptr_t(in_bf16) & 3u) == 0u)) {
             const auto *p32 = reinterpret_cast<const uint32_t *>(in_bf16);
-            for (; i + 8u <= dim; i += 8u) {
-                const uint32_t w0 = p32[(i >> 1) + 0u];
-                const uint32_t w1 = p32[(i >> 1) + 1u];
-                const uint32_t w2 = p32[(i >> 1) + 2u];
-                const uint32_t w3 = p32[(i >> 1) + 3u];
-                sum = q4_add(sum, at_bf16_to_f32(uint16_t(w0)));
-                sum = q4_add(sum, at_bf16_to_f32(uint16_t(w0 >> 16)));
-                sum = q4_add(sum, at_bf16_to_f32(uint16_t(w1)));
-                sum = q4_add(sum, at_bf16_to_f32(uint16_t(w1 >> 16)));
-                sum = q4_add(sum, at_bf16_to_f32(uint16_t(w2)));
-                sum = q4_add(sum, at_bf16_to_f32(uint16_t(w2 >> 16)));
-                sum = q4_add(sum, at_bf16_to_f32(uint16_t(w3)));
-                sum = q4_add(sum, at_bf16_to_f32(uint16_t(w3 >> 16)));
+            const uint32_t n_pairs = dim >> 1;
+            float part[4] = {};
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                const uint32_t j0 = (q * n_pairs) >> 2;
+                const uint32_t j1 = ((q + 1u) * n_pairs) >> 2;
+                float s0 = 0.0f, s1 = 0.0f;
+                for (uint32_t j = j0; j < j1; ++j) {
+                    const uint32_t w = p32[j];
+                    s0 = q4_add(s0, at_bf16_to_f32(uint16_t(w)));
+                    s1 = q4_add(s1, at_bf16_to_f32(uint16_t(w >> 16)));
+                }
+                part[q] = q4_add(s0, s1);
             }
+            sum = q4_add(q4_add(part[0], part[1]), q4_add(part[2], part[3]));
+            i = dim;
         }
         for (; i < dim; ++i) {
             sum = q4_add(sum, at_bf16_to_f32(in_bf16[i]));
@@ -1192,126 +1197,70 @@ AT_EXT_STACK_HELPER void at_norm_bf16_row(const uint16_t *in_bf16, uint16_t *out
         const float mean = q4_mul(sum, inv_d);
         float var_sum = 0.0f;
         i = 0u;
-        if ((uintptr_t(in_bf16) & 3u) == 0u) {
+        if (((dim & 7u) == 0u) && ((uintptr_t(in_bf16) & 3u) == 0u)) {
             const auto *p32 = reinterpret_cast<const uint32_t *>(in_bf16);
-            for (; i + 8u <= dim; i += 8u) {
-                const uint32_t w0 = p32[(i >> 1) + 0u];
-                const uint32_t w1 = p32[(i >> 1) + 1u];
-                const uint32_t w2 = p32[(i >> 1) + 2u];
-                const uint32_t w3 = p32[(i >> 1) + 3u];
-                const float d0 = q4_sub(at_bf16_to_f32(uint16_t(w0)), mean);
-                const float d1 = q4_sub(at_bf16_to_f32(uint16_t(w0 >> 16)), mean);
-                const float d2 = q4_sub(at_bf16_to_f32(uint16_t(w1)), mean);
-                const float d3 = q4_sub(at_bf16_to_f32(uint16_t(w1 >> 16)), mean);
-                const float d4 = q4_sub(at_bf16_to_f32(uint16_t(w2)), mean);
-                const float d5 = q4_sub(at_bf16_to_f32(uint16_t(w2 >> 16)), mean);
-                const float d6 = q4_sub(at_bf16_to_f32(uint16_t(w3)), mean);
-                const float d7 = q4_sub(at_bf16_to_f32(uint16_t(w3 >> 16)), mean);
-                var_sum = q4_fma(d0, d0, var_sum);
-                var_sum = q4_fma(d1, d1, var_sum);
-                var_sum = q4_fma(d2, d2, var_sum);
-                var_sum = q4_fma(d3, d3, var_sum);
-                var_sum = q4_fma(d4, d4, var_sum);
-                var_sum = q4_fma(d5, d5, var_sum);
-                var_sum = q4_fma(d6, d6, var_sum);
-                var_sum = q4_fma(d7, d7, var_sum);
+            const uint32_t n_pairs = dim >> 1;
+            float part[4] = {};
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                const uint32_t j0 = (q * n_pairs) >> 2;
+                const uint32_t j1 = ((q + 1u) * n_pairs) >> 2;
+                float v0 = 0.0f, v1 = 0.0f;
+                for (uint32_t j = j0; j < j1; ++j) {
+                    const uint32_t w = p32[j];
+                    const float d0 = q4_sub(at_bf16_to_f32(uint16_t(w)), mean);
+                    const float d1 = q4_sub(at_bf16_to_f32(uint16_t(w >> 16)), mean);
+                    v0 = q4_fma(d0, d0, v0);
+                    v1 = q4_fma(d1, d1, v1);
+                }
+                part[q] = q4_add(v0, v1);
             }
+            var_sum = q4_add(q4_add(part[0], part[1]), q4_add(part[2], part[3]));
+            i = dim;
         }
         for (; i < dim; ++i) {
             const float d = q4_sub(at_bf16_to_f32(in_bf16[i]), mean);
             var_sum = q4_fma(d, d, var_sum);
         }
         const float rstd = q4_rsqrt(q4_add(q4_mul(var_sum, inv_d), eps));
-        i = 0u;
-        if (((uintptr_t(in_bf16) | uintptr_t(out_bf16)) & 3u) == 0u) {
-            const auto *p32 = reinterpret_cast<const uint32_t *>(in_bf16);
-            auto *o32 = reinterpret_cast<uint32_t *>(out_bf16);
-            for (; i + 4u <= dim; i += 4u) {
-                const uint32_t w0 = p32[(i >> 1) + 0u];
-                const uint32_t w1 = p32[(i >> 1) + 1u];
-                float y0 = q4_mul(q4_sub(at_bf16_to_f32(uint16_t(w0)), mean), rstd);
-                float y1 = q4_mul(q4_sub(at_bf16_to_f32(uint16_t(w0 >> 16)), mean), rstd);
-                float y2 = q4_mul(q4_sub(at_bf16_to_f32(uint16_t(w1)), mean), rstd);
-                float y3 = q4_mul(q4_sub(at_bf16_to_f32(uint16_t(w1 >> 16)), mean), rstd);
-                if (gamma) {
-                    const float g0 = gamma[i + 0u], g1 = gamma[i + 1u], g2 = gamma[i + 2u], g3 = gamma[i + 3u];
-                    y0 = q4_mul(y0, g0); y1 = q4_mul(y1, g1); y2 = q4_mul(y2, g2); y3 = q4_mul(y3, g3);
-                }
-                if (beta) {
-                    const float b0 = beta[i + 0u], b1 = beta[i + 1u], b2 = beta[i + 2u], b3 = beta[i + 3u];
-                    y0 = q4_add(y0, b0); y1 = q4_add(y1, b1); y2 = q4_add(y2, b2); y3 = q4_add(y3, b3);
-                }
-                o32[(i >> 1) + 0u] = uint32_t(at_bh_pack_bf16(y0)) | (uint32_t(at_bh_pack_bf16(y1)) << 16);
-                o32[(i >> 1) + 1u] = uint32_t(at_bh_pack_bf16(y2)) | (uint32_t(at_bh_pack_bf16(y3)) << 16);
-            }
-        }
-        for (; i < dim; ++i) {
-            float y = q4_mul(q4_sub(at_bf16_to_f32(in_bf16[i]), mean), rstd);
-            if (gamma) y = q4_mul(y, gamma[i]);
-            if (beta) y = q4_add(y, beta[i]);
-            out_bf16[i] = at_bh_pack_bf16(y);
+        for (uint32_t k = 0u; k < dim; ++k) {
+            float y = q4_mul(q4_sub(at_bf16_to_f32(in_bf16[k]), mean), rstd);
+            if (gamma) y = q4_mul(y, gamma[k]);
+            if (beta) y = q4_add(y, beta[k]);
+            out_bf16[k] = at_bh_pack_bf16(y);
         }
     } else {
         float sq_sum = 0.0f;
         uint32_t i = 0u;
-        if ((uintptr_t(in_bf16) & 3u) == 0u) {
+        if (((dim & 7u) == 0u) && ((uintptr_t(in_bf16) & 3u) == 0u)) {
             const auto *p32 = reinterpret_cast<const uint32_t *>(in_bf16);
-            for (; i + 8u <= dim; i += 8u) {
-                const uint32_t w0 = p32[(i >> 1) + 0u];
-                const uint32_t w1 = p32[(i >> 1) + 1u];
-                const uint32_t w2 = p32[(i >> 1) + 2u];
-                const uint32_t w3 = p32[(i >> 1) + 3u];
-                const float v0 = at_bf16_to_f32(uint16_t(w0));
-                const float v1 = at_bf16_to_f32(uint16_t(w0 >> 16));
-                const float v2 = at_bf16_to_f32(uint16_t(w1));
-                const float v3 = at_bf16_to_f32(uint16_t(w1 >> 16));
-                const float v4 = at_bf16_to_f32(uint16_t(w2));
-                const float v5 = at_bf16_to_f32(uint16_t(w2 >> 16));
-                const float v6 = at_bf16_to_f32(uint16_t(w3));
-                const float v7 = at_bf16_to_f32(uint16_t(w3 >> 16));
-                sq_sum = q4_fma(v0, v0, sq_sum);
-                sq_sum = q4_fma(v1, v1, sq_sum);
-                sq_sum = q4_fma(v2, v2, sq_sum);
-                sq_sum = q4_fma(v3, v3, sq_sum);
-                sq_sum = q4_fma(v4, v4, sq_sum);
-                sq_sum = q4_fma(v5, v5, sq_sum);
-                sq_sum = q4_fma(v6, v6, sq_sum);
-                sq_sum = q4_fma(v7, v7, sq_sum);
+            const uint32_t n_pairs = dim >> 1;
+            float part[4] = {};
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                const uint32_t j0 = (q * n_pairs) >> 2;
+                const uint32_t j1 = ((q + 1u) * n_pairs) >> 2;
+                float s0 = 0.0f, s1 = 0.0f;
+                for (uint32_t j = j0; j < j1; ++j) {
+                    const uint32_t w = p32[j];
+                    const float v0 = at_bf16_to_f32(uint16_t(w));
+                    const float v1 = at_bf16_to_f32(uint16_t(w >> 16));
+                    s0 = q4_fma(v0, v0, s0);
+                    s1 = q4_fma(v1, v1, s1);
+                }
+                part[q] = q4_add(s0, s1);
             }
+            sq_sum = q4_add(q4_add(part[0], part[1]), q4_add(part[2], part[3]));
+            i = dim;
         }
         for (; i < dim; ++i) {
             const float v = at_bf16_to_f32(in_bf16[i]);
             sq_sum = q4_fma(v, v, sq_sum);
         }
         const float rstd = q4_rsqrt(q4_add(q4_mul(sq_sum, inv_d), eps));
-        i = 0u;
-        if (((uintptr_t(in_bf16) | uintptr_t(out_bf16)) & 3u) == 0u) {
-            const auto *p32 = reinterpret_cast<const uint32_t *>(in_bf16);
-            auto *o32 = reinterpret_cast<uint32_t *>(out_bf16);
-            for (; i + 4u <= dim; i += 4u) {
-                const uint32_t w0 = p32[(i >> 1) + 0u];
-                const uint32_t w1 = p32[(i >> 1) + 1u];
-                float y0 = q4_mul(at_bf16_to_f32(uint16_t(w0)), rstd);
-                float y1 = q4_mul(at_bf16_to_f32(uint16_t(w0 >> 16)), rstd);
-                float y2 = q4_mul(at_bf16_to_f32(uint16_t(w1)), rstd);
-                float y3 = q4_mul(at_bf16_to_f32(uint16_t(w1 >> 16)), rstd);
-                if (gamma) {
-                    const float g0 = gamma[i + 0u], g1 = gamma[i + 1u], g2 = gamma[i + 2u], g3 = gamma[i + 3u];
-                    y0 = q4_mul(y0, g0); y1 = q4_mul(y1, g1); y2 = q4_mul(y2, g2); y3 = q4_mul(y3, g3);
-                }
-                if (beta) {
-                    const float b0 = beta[i + 0u], b1 = beta[i + 1u], b2 = beta[i + 2u], b3 = beta[i + 3u];
-                    y0 = q4_add(y0, b0); y1 = q4_add(y1, b1); y2 = q4_add(y2, b2); y3 = q4_add(y3, b3);
-                }
-                o32[(i >> 1) + 0u] = uint32_t(at_bh_pack_bf16(y0)) | (uint32_t(at_bh_pack_bf16(y1)) << 16);
-                o32[(i >> 1) + 1u] = uint32_t(at_bh_pack_bf16(y2)) | (uint32_t(at_bh_pack_bf16(y3)) << 16);
-            }
-        }
-        for (; i < dim; ++i) {
-            float y = q4_mul(at_bf16_to_f32(in_bf16[i]), rstd);
-            if (gamma) y = q4_mul(y, gamma[i]);
-            if (beta) y = q4_add(y, beta[i]);
-            out_bf16[i] = at_bh_pack_bf16(y);
+        for (uint32_t k = 0u; k < dim; ++k) {
+            float y = q4_mul(at_bf16_to_f32(in_bf16[k]), rstd);
+            if (gamma) y = q4_mul(y, gamma[k]);
+            if (beta) y = q4_add(y, beta[k]);
+            out_bf16[k] = at_bh_pack_bf16(y);
         }
     }
 }

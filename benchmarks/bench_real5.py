@@ -34,6 +34,7 @@ import argparse
 import gc
 import json
 import math
+import os
 from pathlib import Path
 import statistics
 import subprocess
@@ -1562,14 +1563,28 @@ def run_auturbo_stage(
     brisc_bin = out_dir / "brisc_auturbo.bin"
     sched_path = out_dir / f"{stage.stage_name}.atschedule.json"
 
-    mod, inputs = init_real_stage_deterministic(stage, seed=seed)
-    n_params = count_params(mod)
-    print(f"\n=== [tt-auturbo] {stage.stage_name} ({n_params / 1e6:.2f}M params, repeat={stage.repeat_count}x, {wfmt}/F{fid}) ===", flush=True)
+    can_skip = (
+        skip_compile
+        and host_bin.is_file()
+        and ttimg_path.is_file()
+        and sched_path.is_file()
+        and in_bin.is_file()
+        and gold_bin.is_file()
+    )
 
-    with torch.no_grad():
-        ref_outs, _ = _flatten_outputs_fp32(mod(*inputs))
-
-    in_np_list = [t.detach().cpu().numpy().astype(np.float32) for t in inputs]
+    if can_skip:
+        with torch.device("meta"):
+            meta_mod = stage.builder()
+            n_params = count_params(meta_mod)
+            del meta_mod
+        print(f"\n=== [tt-auturbo] {stage.stage_name} ({n_params / 1e6:.2f}M params, repeat={stage.repeat_count}x, {wfmt}/F{fid}) ===", flush=True)
+    else:
+        mod, inputs = init_real_stage_deterministic(stage, seed=seed)
+        n_params = count_params(mod)
+        print(f"\n=== [tt-auturbo] {stage.stage_name} ({n_params / 1e6:.2f}M params, repeat={stage.repeat_count}x, {wfmt}/F{fid}) ===", flush=True)
+        with torch.no_grad():
+            ref_outs, _ = _flatten_outputs_fp32(mod(*inputs))
+        in_np_list = [t.detach().cpu().numpy().astype(np.float32) for t in inputs]
 
     summary: Dict[str, Any] = {
         "stage_name": stage.stage_name,
@@ -1580,7 +1595,7 @@ def run_auturbo_stage(
         "fidelity": fid,
     }
 
-    if not skip_compile or not host_bin.is_file() or not ttimg_path.is_file() or not sched_path.is_file() or not in_bin.is_file() or not gold_bin.is_file():
+    if not can_skip:
         t_exp0 = time.perf_counter()
         graph, params = export_pytorch_model(
             mod,
@@ -1612,8 +1627,6 @@ def run_auturbo_stage(
         del params
         gc.collect()
     else:
-        del mod, inputs
-        gc.collect()
         sched = ATSchedule.load(sched_path)
 
     stack_used, stack_limit = parse_stackcheck_file(out_dir / "brisc_auturbo.stackcheck")
@@ -1630,34 +1643,52 @@ def run_auturbo_stage(
         return summary
 
     pcc_floor = 0.90 if wfmt == "BFP4" else 0.990
-    cmd = [
+    check_cmd = [
         str(host_bin),
         "--weights", str(ttimg_path),
         "--device",
         "--check",
         "--profile",
-        "--bench", str(iters),
         "--input", str(in_bin),
         "--golden", str(gold_bin),
         "--pcc-min", f"{pcc_floor:.4f}",
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
+    res_chk = subprocess.run(check_cmd, capture_output=True, text=True)
+    if res_chk.returncode != 0:
         raise RuntimeError(
-            f"auturbo silicon run failed for {stage.stage_name} ({precision}) (exit {res.returncode}):\n"
-            f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+            f"auturbo silicon check failed for {stage.stage_name} ({precision}) (exit {res_chk.returncode}):\n"
+            f"STDOUT:\n{res_chk.stdout}\nSTDERR:\n{res_chk.stderr}"
         )
-    parsed = parse_auturbo_stdout(res.stdout)
-    summary["bit_diffs"] = int(parsed.get("bit_diffs", -1))
-    summary["pcc"] = float(parsed.get("pcc", 0.0))
-    summary["max_abs_diff"] = float(parsed.get("max_abs_diff", 0.0))
-    summary["dev_ms"] = round(float(parsed.get("dev_us", 0.0)) / 1000.0, 3)
-    summary["e2e_mean_ms"] = round(float(parsed.get("e2e_us", 0.0)) / 1000.0, 3)
-    summary["e2e_median_ms"] = round(float(parsed.get("e2e_median_us", parsed.get("e2e_us", 0.0))) / 1000.0, 3)
-    if "op_breakdown" in parsed:
-        summary["op_breakdown"] = parsed["op_breakdown"]
+    parsed_chk = parse_auturbo_stdout(res_chk.stdout)
+    summary["bit_diffs"] = int(parsed_chk.get("bit_diffs", -1))
+    summary["pcc"] = float(parsed_chk.get("pcc", 0.0))
+    summary["max_abs_diff"] = float(parsed_chk.get("max_abs_diff", 0.0))
+    if "op_breakdown" in parsed_chk:
+        summary["op_breakdown"] = parsed_chk["op_breakdown"]
     if summary["bit_diffs"] != 0:
         raise RuntimeError(f"Non-zero bit_diffs={summary['bit_diffs']} on silicon for {stage.stage_name}!")
+
+    bench_cmd = [
+        str(host_bin),
+        "--weights", str(ttimg_path),
+        "--device",
+        "--bench", str(iters),
+        "--input", str(in_bin),
+    ]
+    run_env = dict(os.environ)
+    run_env.setdefault("GOMP_SPINCOUNT", "10000")
+    res_bench = subprocess.run(bench_cmd, capture_output=True, text=True, env=run_env)
+    if res_bench.returncode != 0:
+        raise RuntimeError(
+            f"auturbo silicon bench failed for {stage.stage_name} ({precision}) (exit {res_bench.returncode}):\n"
+            f"STDOUT:\n{res_bench.stdout}\nSTDERR:\n{res_bench.stderr}"
+        )
+    parsed_bench = parse_auturbo_stdout(res_bench.stdout)
+    summary["dev_ms"] = round(float(parsed_bench.get("dev_us", 0.0)) / 1000.0, 3)
+    summary["e2e_mean_ms"] = round(float(parsed_bench.get("e2e_us", 0.0)) / 1000.0, 3)
+    summary["e2e_median_ms"] = round(
+        float(parsed_bench.get("e2e_median_us", parsed_bench.get("e2e_us", 0.0))) / 1000.0, 3
+    )
 
     print(
         f"  -> dev={summary['dev_ms']:.3f} ms | e2e_med={summary['e2e_median_ms']:.3f} ms | "
@@ -1761,15 +1792,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     stage_filter = set(args.stages) if args.stages else None
 
     cached_stages: Dict[str, Dict[str, Any]] = {}
+    cached_models_by_name: Dict[str, Dict[str, Any]] = {}
     if args.resume and args.json_out is not None and args.json_out.is_file():
         prev = json.loads(args.json_out.read_text(encoding="utf-8"))
         for pm in prev.get("models", []):
+            cached_models_by_name[pm["model_name"]] = pm
             for ps in pm.get("stages", []):
                 cached_stages[ps["stage_name"]] = ps
 
     def _save_checkpoint(cur_models: List[Dict[str, Any]]) -> None:
         if args.json_out is None:
             return
+        by_name = dict(cached_models_by_name)
+        for m in cur_models:
+            by_name[m["model_name"]] = m
+        ordered = [by_name[k] for k in REAL5_ORDER if k in by_name]
+        for k, v in by_name.items():
+            if k not in REAL5_ORDER:
+                ordered.append(v)
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(
             json.dumps(
@@ -1780,7 +1820,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "precision": args.precision,
                     "iters": args.iters,
                     "seed": args.seed,
-                    "models": cur_models,
+                    "models": ordered,
                 },
                 indent=2,
             ),

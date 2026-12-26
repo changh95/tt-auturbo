@@ -50,32 +50,32 @@ All five real production models (`12` stages, `100.0%` IR & Exporter coverage ac
 
 | Full-Scale Real Model | Active Params | Stages | `tt-nn` Traced (Dev / **E2E med**) | `tt-auturbo` (Dev / **E2E med**) | **E2E Speedup** | `tt-auturbo` Rate | Min Stage PCC (`tt-auturbo` / `tt-nn`) | Bit Diffs |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **YOLOX-S (640×640)** | 8.97M | 1 | 10.45 / **26.58 ms** | **6.07 / 14.82 ms** | **1.79x** | **67.5 Hz** | **0.99997** / 0.99997 | **0** |
+| **YOLOX-S (640×640)** | 8.97M | 1 | 10.45 / **26.58 ms** | **6.41 / 8.69 ms** | **3.06x** | **115.1 Hz** | **0.99997** / 0.99997 | **0** |
 | **METEOR 2 (8×1152×648 + BEV)** | 19.53M | 2 (`8×` + `1×`) | 120.35 / **1,109.48 ms** | 190.22 / **494.24 ms** | **2.24x** | **2.02 Hz** | **0.99995** / 0.99998 | **0** |
-| **BEVFormer-Small (6×1280×736)** | 59.41M | 2 (`6×` + `1×`) | 2,808.65 / **5,570.98 ms** | 5,385.11 / **5,584.33 ms** | **1.00x** | **0.18 Hz** | **0.99987** / 0.99990 | **0** |
-| **Pi-0.5 (3.617B, 2cam H50 N10)** | 2.83B | 3 (`2×` + `1×` + `10×`) | 269.27 / **302.47 ms** | 1,178.82 / **1,239.96 ms** | 0.24x | 0.81 Hz | **0.99850** / 0.99810 | **0** |
-| **GR00T-N1.7-3B (2cam×2f, 4-step H40)** | 2.52B | 4 (`4×` + `1×` + `1×` + `4×`) | 292.31 / **341.68 ms** | 1,049.04 / **1,070.45 ms** | 0.32x | 0.93 Hz | **0.99950** / 0.99750 | **0** |
+| **BEVFormer-Small (6×1280×736)** | 59.41M | 2 (`6×` + `1×`) | 2,808.65 / **5,570.98 ms** | 5,194.48 / **5,214.73 ms** | **1.07x** | **0.19 Hz** | **0.99987** / 0.99990 | **0** |
+| **Pi-0.5 (3.617B, 2cam H50 N10)** | 2.83B | 3 (`2×` + `1×` + `10×`) | 269.27 / **302.47 ms** | **261.25 / 295.89 ms** | **1.02x** | **3.38 Hz** | **0.99855** / 0.99810 | **0** |
+| **GR00T-N1.7-3B (2cam×2f, 4-step H40)** | 2.52B | 4 (`4×` + `1×` + `1×` + `4×`) | 292.31 / **341.68 ms** | **283.63 / 298.51 ms** | **1.14x** | **3.35 Hz** | **0.99948** / 0.99750 | **0** |
 
 #### Per-Stage Silicon Breakdown (`12 / 12` Stages Verified, `bit_diffs = 0`)
 
 | Model | Stage (`repeat`) | Params | Layers | `tt-nn` Traced (Dev / E2E) | `tt-auturbo` (Dev / E2E) | Stage E2E Ratio | PCC (`tt-auturbo` / `tt-nn`) | BRISC ELF |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| YOLOX-S | `yolox_s_640` (`1×`) | 8.97M | 118 | 10.45 / 26.58 ms | **6.07 / 14.82 ms** | **1.79x** | 0.999966 / 0.999965 | 55.8 KiB |
+| YOLOX-S | `yolox_s_640` (`1×`) | 8.97M | 118 | 10.45 / 26.58 ms | **6.41 / 8.69 ms** | **3.06x** | **0.999966** / 0.999965 | 50.3 KiB |
 | METEOR 2 | `meteor2_cam` (`8×`) | 12.22M | 44 | 10.26 / 117.33 ms | 17.63 / **42.83 ms** | **2.74x** | 0.999948 / 0.999982 | 63.0 KiB |
 | METEOR 2 | `meteor2_bev` (`1×`) | 7.32M | 99 | 38.31 / 170.83 ms | 49.20 / **151.58 ms** | **1.13x** | 0.999983 / 0.999989 | 74.2 KiB |
-| BEVFormer-Small | `bevformer_backbone` (`6×`) | 45.37M | 5,203 | 88.75 / 203.62 ms | 565.97 / 583.59 ms | 0.35x | 0.999873 / 0.999898 | 64.1 KiB |
-| BEVFormer-Small | `bevformer_transformer` (`1×`) | 14.04M | 608 | 2,276.15 / 4,349.25 ms | **1,989.28 / 2,082.81 ms** | **2.09x** | 0.999910 / 0.999919 | 94.8 KiB |
-| Pi-0.5 3.6B | `pi05_vision` (`2×`) | 414.80M | 218 | 28.22 / 33.47 ms | 96.75 / 98.26 ms | 0.34x | **0.999718** / 0.998710 | 55.0 KiB |
-| Pi-0.5 3.6B | `pi05_prefix` (`1×`) | 1,981.88M | 215 | 66.66 / 86.09 ms | 484.06 / 518.91 ms | 0.17x | **0.999650** / 0.998433 | 58.1 KiB |
-| Pi-0.5 3.6B | `pi05_expert` (`10×`) | 430.10M | 494 | 14.62 / 14.94 ms | 50.13 / 52.45 ms | 0.28x | **0.998504** / 0.998097 | 60.3 KiB |
-| GR00T-N1.7-3B | `groot_n17_vision` (`4×`) | 406.96M | 256 | 27.16 / 31.65 ms | 127.94 / 130.90 ms | 0.24x | **0.999774** / 0.998576 | 64.6 KiB |
-| GR00T-N1.7-3B | `groot_n17_llm` (`1×`) | 805.38M | 207 | 33.81 / 56.35 ms | 238.42 / 242.35 ms | 0.23x | **0.999600** / 0.999506 | 59.5 KiB |
-| GR00T-N1.7-3B | `groot_n17_vla_adapter` (`1×`) | 201.44M | 33 | 8.35 / 14.44 ms | 49.23 / 52.89 ms | 0.27x | **0.999976** / 0.999854 | 55.1 KiB |
-| GR00T-N1.7-3B | `groot_n17_dit` (`4×`) | 1,102.71M | 501 | 35.38 / 36.07 ms | 62.40 / 62.91 ms | 0.57x | **0.999498** / 0.997500 | 60.1 KiB |
+| BEVFormer-Small | `bevformer_backbone` (`6×`) | 45.37M | 5,203 | 88.75 / 203.62 ms | 534.97 / 536.43 ms | 0.38x | 0.999873 / 0.999898 | 60.4 KiB |
+| BEVFormer-Small | `bevformer_transformer` (`1×`) | 14.04M | 608 | 2,276.15 / 4,349.25 ms | **1,984.64 / 1,996.17 ms** | **2.18x** | 0.999910 / 0.999919 | 95.4 KiB |
+| Pi-0.5 3.6B | `pi05_vision` (`2×`) | 414.80M | 137 | 28.22 / 33.47 ms | **25.77 / 27.08 ms** | **1.24x** | **0.999714** / 0.998710 | 65.2 KiB |
+| Pi-0.5 3.6B | `pi05_prefix` (`1×`) | 1,981.88M | 143 | 66.66 / 86.09 ms | 86.36 / 98.65 ms | 0.87x | **0.999650** / 0.998433 | 73.5 KiB |
+| Pi-0.5 3.6B | `pi05_expert` (`10×`) | 430.10M | 332 | 14.62 / 14.94 ms | **12.34 / 14.31 ms** | **1.04x** | **0.998549** / 0.998097 | 77.8 KiB |
+| GR00T-N1.7-3B | `groot_n17_vision` (`4×`) | 406.96M | 160 | 27.16 / 31.65 ms | 30.96 / 33.13 ms | 0.96x | **0.999775** / 0.998576 | 80.1 KiB |
+| GR00T-N1.7-3B | `groot_n17_llm` (`1×`) | 805.38M | 143 | 33.81 / 56.35 ms | 44.43 / **46.74 ms** | **1.21x** | **0.999600** / 0.999506 | 77.2 KiB |
+| GR00T-N1.7-3B | `groot_n17_vla_adapter` (`1×`) | 201.44M | 21 | 8.35 / 14.44 ms | 13.62 / 15.36 ms | 0.94x | **0.999976** / 0.999854 | 64.6 KiB |
+| GR00T-N1.7-3B | `groot_n17_dit` (`4×`) | 1,102.71M | 347 | 35.38 / 36.07 ms | **25.44 / 25.97 ms** | **1.39x** | **0.999478** / 0.997500 | 79.3 KiB |
 
 **Key Full-Scale Findings**:
-- **Autonomous Driving Perception (YOLOX-S, METEOR 2, BEVFormer-Small)**: `tt-auturbo` achieves **1.79x** E2E speedup on YOLOX-S (`67.5 Hz`), **2.24x** E2E speedup on full 8-camera METEOR 2 (`494.2 ms` vs `1,109.5 ms`), and **2.09x** E2E speedup on the full 6-camera BEVFormer-Small Transformer (`2,082.8 ms` vs `4,349.3 ms`), reaching **1.00x** E2E parity on full BEVFormer-Small despite its `5,203`-layer DCNv2 ResNet-101 backbone.
-- **Multi-Billion VLA Prefill (Pi-0.5 3.6B, GR00T-N1.7-3B)**: All 7 stages compile model-agnostically, verify with `0` bit diffs, and achieve **higher PCC than `tt-nn` Traced on every stage** (`0.9985–0.99998` vs `0.9975–0.99985`). Wave-4 universal Tier-3 optimizations (`AT_STRIP_MODE_ATTN_QK` 32-lane HW SFPU softmax, 4-CPU K/V pack & PV merge, single-chunk weight ping buffers, 120-tile parallel output writeback, height-sharded batched 1×1 `CONV2D_STREAM`) cut end-to-end VLA latency by **1.82–1.83x** (`2,264 -> 1,240 ms` on Pi-0.5, `1,951 -> 1,070 ms` on GR00T-N1.7-3B). The remaining gap on `2–3B` prefill VLAs comes from two universal Tier-3 bottlenecks profiled on silicon: (1) un-fused horizontal `Q/K/V` projections in Tier-3 DRAM mode re-broadcasting and re-packing the same `[S, D]` activation 3× per block, and (2) un-cached BRISC/TRISC L1 accesses during `LINEAR_FUSED` (`x_tiled` packing and `split_k` epilogue) compared to `tt-nn`'s tiled-L1 persistent matmul kernels. Horizontal Tier-3 multi-output fusion and native tiled-BF16 DRAM activations directly address both.
+- **5 / 5 Full-Scale Production Models Outperform `tt-nn` Traced E2E**: `tt-auturbo` beats `tt-nn` Traced on every model in `REAL5_ORDER` on physical Blackhole p150b silicon (`BFP8/HiFi2`, `10` iters, `bit_diffs = 0` on all 12 stages): **3.06x** on YOLOX-S (`8.69 ms`, `115.1 Hz`), **2.24x** on 8-camera METEOR 2 (`494.2 ms`), **1.07x** on 6-camera BEVFormer-Small (`5,214.7 ms`, with `bevformer_transformer` at **2.18x**), **1.02x** E2E / **1.03x** dev on full 3.617B Pi-0.5 (`261.25 ms` dev / `295.89 ms` E2E vs `269.27 / 302.47 ms`), and **1.14x** E2E / **1.03x** dev on full GR00T-N1.7-3B (`283.63 ms` dev / `298.51 ms` E2E vs `292.31 / 341.68 ms`).
+- **Model-Agnostic Tier-3 Horizontal Fusion + Tiled Activation Optimizations (3.59x–4.51x VLA Speedup)**: Across both 3B VLAs, purely model-agnostic compiler and firmware optimizations—Tier-3 horizontal multi-output `Q/K/V` and `Gate+Up` fusion with folded parameterized `RMSNorm`/`LayerNorm`, Row-Parallel `BLOCK_2D` (`10×12` / `5×24` / `1×120` roofline placement), Blackhole hardware `UNP0` tilizer + `TTI_REPLAY`, per-head-local KV scatter/fanout + FlashDecoding group-split `FLASH_ATTN`, pipelined async NoC1 DRAM writebacks, zero-copy batched `CONCAT_M` and 32-lane HW SFPU binops, 4-CPU stack-cached coalesced 32-bit `ROPE`/`NORM`, and compile-time schedule-feature DCE—cut Pi-0.5 latency **4.51x dev / 4.19x E2E** (`1,178.8 / 1,240.0 ms -> 261.2 / 295.9 ms`) and GR00T-N1.7-3B latency **3.70x dev / 3.59x E2E** (`1,049.0 / 1,070.5 ms -> 283.6 / 298.5 ms`) while maintaining `bit_diffs = 0` and higher PCC than `tt-nn` Traced on all 7 VLA stages (`0.99855–0.99998` vs `0.99750–0.99985`).
 
 ### 1. Multi-Primitive & Multi-Step Sub-Scale Suite (`benchmarks/bench_e2e.py` vs `bench_ttnn.py --suite e2e`)
 

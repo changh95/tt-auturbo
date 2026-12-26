@@ -14,10 +14,10 @@
       "published_tflops": 0.0268,
       "published_baseline_label": "est ~3.5 ms (ttnn)",
       "total_params": 8968255,
-      "total_dev_ms": 6.072,
-      "total_e2e_mean_ms": 14.835,
-      "total_e2e_median_ms": 14.822,
-      "e2e_hz": 67.47,
+      "total_dev_ms": 6.407,
+      "total_e2e_mean_ms": 9.056,
+      "total_e2e_median_ms": 8.687,
+      "e2e_hz": 115.11,
       "min_stage_pcc": 0.999966,
       "total_bit_diffs": 0,
       "stages": [
@@ -28,51 +28,49 @@
           "precision": "bfp8_hifi2",
           "weight_format": "BFP8",
           "fidelity": 2,
-          "export_sec": 4.02,
-          "compile_sec": 25.23,
           "verified": true,
           "num_fused_layers": 118,
           "active_tiles": 120,
-          "brisc_bytes": 55752,
-          "brisc_stack_bytes": 2336,
+          "brisc_bytes": 50276,
+          "brisc_stack_bytes": 2320,
           "brisc_stack_limit_bytes": 7168,
           "ttimg_mb": 9.927,
           "bit_diffs": 0,
           "pcc": 0.999966,
           "max_abs_diff": 0.002001584,
-          "dev_ms": 6.072,
-          "e2e_mean_ms": 14.835,
-          "e2e_median_ms": 14.822,
+          "dev_ms": 6.407,
+          "e2e_mean_ms": 9.056,
+          "e2e_median_ms": 8.687,
           "op_breakdown": {
             "GATED_ACT": {
               "steps": 8,
-              "cycles": 714295,
-              "us": 529.11
+              "cycles": 826303,
+              "us": 612.08
             },
             "CONCAT_C": {
               "steps": 21,
-              "cycles": 589980,
-              "us": 437.02
+              "cycles": 593714,
+              "us": 439.79
             },
             "POOL2D": {
               "steps": 3,
-              "cycles": 597960,
-              "us": 442.93
+              "cycles": 597043,
+              "us": 442.25
             },
             "RESIZE": {
               "steps": 2,
-              "cycles": 57263,
-              "us": 42.42
+              "cycles": 56656,
+              "us": 41.97
             },
             "CONV2D_STREAM": {
               "steps": 83,
-              "cycles": 5990150,
-              "us": 4437.15
+              "cycles": 6361630,
+              "us": 4712.32
             },
             "FOCUS_S2D": {
               "steps": 1,
-              "cycles": 240074,
-              "us": 177.83
+              "cycles": 202768,
+              "us": 150.2
             }
           }
         }
@@ -218,10 +216,10 @@
       "published_tflops": 1.97,
       "published_baseline_label": "49.3 ms fast / 79.6 ms acc",
       "total_params": 59410169,
-      "total_dev_ms": 5385.109,
-      "total_e2e_mean_ms": 5587.018,
-      "total_e2e_median_ms": 5584.33,
-      "e2e_hz": 0.18,
+      "total_dev_ms": 5194.476,
+      "total_e2e_mean_ms": 5216.666,
+      "total_e2e_median_ms": 5214.728,
+      "e2e_hz": 0.19,
       "min_stage_pcc": 0.999873,
       "total_bit_diffs": 0,
       "stages": [
@@ -232,58 +230,56 @@
           "precision": "bfp8_hifi2",
           "weight_format": "BFP8",
           "fidelity": 2,
-          "export_sec": 23.42,
-          "compile_sec": 65.81,
           "verified": true,
           "num_fused_layers": 5203,
           "active_tiles": 120,
-          "brisc_bytes": 64120,
-          "brisc_stack_bytes": 2352,
+          "brisc_bytes": 60436,
+          "brisc_stack_bytes": 2336,
           "brisc_stack_limit_bytes": 7168,
           "ttimg_mb": 61.146,
           "bit_diffs": 0,
           "pcc": 0.999873,
           "max_abs_diff": 0.002931818,
-          "dev_ms": 565.972,
-          "e2e_mean_ms": 583.913,
-          "e2e_median_ms": 583.586,
           "op_breakdown": {
             "GATED_ACT": {
               "steps": 510,
-              "cycles": 57219273,
-              "us": 42384.65
+              "cycles": 51246360,
+              "us": 37960.27
             },
             "CONCAT_C": {
               "steps": 50,
-              "cycles": 461697,
-              "us": 342.0
+              "cycles": 469413,
+              "us": 347.71
             },
             "POOL2D": {
               "steps": 1,
-              "cycles": 2005976,
-              "us": 1485.91
+              "cycles": 1946014,
+              "us": 1441.49
             },
             "GRID_SAMPLE": {
               "steps": 45,
-              "cycles": 52437523,
-              "us": 38842.61
+              "cycles": 51747150,
+              "us": 38331.22
             },
             "CONV2D_STREAM": {
               "steps": 87,
-              "cycles": 40145300,
-              "us": 29737.26
+              "cycles": 41549449,
+              "us": 30777.37
             },
             "SLICE": {
               "steps": 151,
-              "cycles": 17798688,
-              "us": 13184.21
+              "cycles": 15484282,
+              "us": 11469.84
             },
             "TRANSPOSE": {
               "steps": 180,
-              "cycles": 2688752,
-              "us": 1991.67
+              "cycles": 2684243,
+              "us": 1988.33
             }
-          }
+          },
+          "dev_ms": 534.973,
+          "e2e_mean_ms": 536.701,
+          "e2e_median_ms": 536.426
         },
         {
           "stage_name": "bevformer_transformer",
@@ -292,83 +288,81 @@
           "precision": "bfp8_hifi2",
           "weight_format": "BFP8",
           "fidelity": 2,
-          "export_sec": 63.58,
-          "compile_sec": 32.79,
           "verified": true,
           "num_fused_layers": 608,
           "active_tiles": 120,
-          "brisc_bytes": 94772,
-          "brisc_stack_bytes": 3120,
+          "brisc_bytes": 95356,
+          "brisc_stack_bytes": 3056,
           "brisc_stack_limit_bytes": 7168,
           "ttimg_mb": 23.232,
           "bit_diffs": 0,
           "pcc": 0.99991,
           "max_abs_diff": 0.1079195,
-          "dev_ms": 1989.277,
-          "e2e_mean_ms": 2083.54,
-          "e2e_median_ms": 2082.814,
           "op_breakdown": {
             "LINEAR_FUSED": {
               "steps": 2,
-              "cycles": 30397,
-              "us": 22.52
+              "cycles": 32443,
+              "us": 24.03
             },
             "NORM": {
               "steps": 40,
-              "cycles": 38835039,
-              "us": 28766.7
+              "cycles": 38622471,
+              "us": 28609.24
             },
             "FLASH_ATTN": {
               "steps": 6,
-              "cycles": 12365415,
-              "us": 9159.57
+              "cycles": 5581518,
+              "us": 4134.46
             },
             "GATED_ACT": {
               "steps": 203,
-              "cycles": 667157297,
-              "us": 494190.59
+              "cycles": 692597480,
+              "us": 513035.17
             },
             "CONCAT_C": {
               "steps": 9,
-              "cycles": 2764557,
-              "us": 2047.82
+              "cycles": 2785760,
+              "us": 2063.53
             },
             "POOL2D": {
               "steps": 12,
-              "cycles": 135791632,
-              "us": 100586.39
+              "cycles": 130450319,
+              "us": 96629.87
             },
             "RESIZE": {
               "steps": 1,
-              "cycles": 100100,
-              "us": 74.15
+              "cycles": 94423,
+              "us": 69.94
             },
             "GRID_SAMPLE": {
               "steps": 12,
-              "cycles": 1025085955,
-              "us": 759322.93
+              "cycles": 1055801582,
+              "us": 782075.25
             },
             "GATHER": {
               "steps": 12,
-              "cycles": 7171616,
-              "us": 5312.31
+              "cycles": 6696747,
+              "us": 4960.55
             },
             "CONV2D_STREAM": {
               "steps": 127,
-              "cycles": 188199711,
-              "us": 139407.19
+              "cycles": 139908477,
+              "us": 103635.91
             },
             "SLICE": {
               "steps": 56,
-              "cycles": 12875614,
-              "us": 9537.49
+              "cycles": 4271477,
+              "us": 3164.06
             },
             "TRANSPOSE": {
               "steps": 128,
-              "cycles": 595236389,
-              "us": 440915.84
+              "cycles": 602411064,
+              "us": 446230.42
             }
-          }
+          },
+          "dev_ms": 1984.638,
+          "e2e_mean_ms": 1996.46,
+          "e2e_median_ms": 1996.172
         }
       ]
     },
@@ -380,11 +374,11 @@
       "published_tflops": 3.32,
       "published_baseline_label": "48.4 ms tt-lab / 55.2 ms gen_op",
       "total_params": 2826786576,
-      "total_dev_ms": 1178.82,
-      "total_e2e_mean_ms": 1243.339,
-      "total_e2e_median_ms": 1239.96,
-      "e2e_hz": 0.81,
-      "min_stage_pcc": 0.998504,
+      "total_dev_ms": 261.249,
+      "total_e2e_mean_ms": 297.853,
+      "total_e2e_median_ms": 295.891,
+      "e2e_hz": 3.38,
+      "min_stage_pcc": 0.998549,
       "total_bit_diffs": 0,
       "stages": [
         {
@@ -394,41 +388,34 @@
           "precision": "bfp8_hifi2",
           "weight_format": "BFP8",
           "fidelity": 2,
-          "export_sec": 8.27,
-          "compile_sec": 41.46,
           "verified": true,
-          "num_fused_layers": 218,
+          "num_fused_layers": 137,
           "active_tiles": 120,
-          "brisc_bytes": 55016,
-          "brisc_stack_bytes": 3104,
+          "brisc_bytes": 65244,
+          "brisc_stack_bytes": 3472,
           "brisc_stack_limit_bytes": 7168,
-          "ttimg_mb": 440.208,
+          "ttimg_mb": 439.821,
           "bit_diffs": 0,
-          "pcc": 0.999718,
-          "max_abs_diff": 0.06247956,
-          "dev_ms": 96.748,
-          "e2e_mean_ms": 98.456,
-          "e2e_median_ms": 98.262,
+          "pcc": 0.999714,
+          "max_abs_diff": 0.06144816,
+          "dev_ms": 25.772,
+          "e2e_mean_ms": 27.506,
+          "e2e_median_ms": 27.08,
           "op_breakdown": {
             "LINEAR_FUSED": {
-              "steps": 163,
-              "cycles": 89582603,
-              "us": 66357.48
-            },
-            "NORM": {
-              "steps": 27,
-              "cycles": 6248145,
-              "us": 4628.26
+              "steps": 109,
+              "cycles": 24569471,
+              "us": 18199.61
             },
             "FLASH_ATTN": {
               "steps": 27,
-              "cycles": 34592343,
-              "us": 25623.96
+              "cycles": 10039450,
+              "us": 7436.63
             },
             "CONV2D_STREAM": {
               "steps": 1,
-              "cycles": 182439,
-              "us": 135.14
+              "cycles": 191951,
+              "us": 142.19
             }
           }
         },
@@ -439,46 +426,44 @@
           "precision": "bfp8_hifi2",
           "weight_format": "BFP8",
           "fidelity": 2,
-          "export_sec": 13.1,
-          "compile_sec": 85.1,
           "verified": true,
-          "num_fused_layers": 215,
+          "num_fused_layers": 143,
           "active_tiles": 120,
-          "brisc_bytes": 58108,
-          "brisc_stack_bytes": 3104,
+          "brisc_bytes": 73480,
+          "brisc_stack_bytes": 3488,
           "brisc_stack_limit_bytes": 7168,
-          "ttimg_mb": 2009.349,
+          "ttimg_mb": 2009.079,
           "bit_diffs": 0,
           "pcc": 0.99965,
-          "max_abs_diff": 0.1675467,
-          "dev_ms": 484.064,
-          "e2e_mean_ms": 519.237,
-          "e2e_median_ms": 518.906,
+          "max_abs_diff": 0.1792507,
+          "dev_ms": 86.355,
+          "e2e_mean_ms": 99.371,
+          "e2e_median_ms": 98.651,
           "op_breakdown": {
             "LINEAR_FUSED": {
-              "steps": 108,
-              "cycles": 476336998,
-              "us": 352842.22
+              "steps": 72,
+              "cycles": 89792914,
+              "us": 66513.27
             },
             "NORM": {
-              "steps": 19,
-              "cycles": 12369055,
-              "us": 9162.26
+              "steps": 1,
+              "cycles": 248987,
+              "us": 184.43
             },
             "ROPE": {
-              "steps": 36,
-              "cycles": 14025697,
-              "us": 10389.41
+              "steps": 18,
+              "cycles": 4984905,
+              "us": 3692.52
             },
             "FLASH_ATTN": {
               "steps": 18,
-              "cycles": 147896639,
-              "us": 109553.07
+              "cycles": 21070198,
+              "us": 15607.55
             },
             "GATED_ACT": {
               "steps": 34,
-              "cycles": 2863763,
-              "us": 2121.31
+              "cycles": 495969,
+              "us": 367.38
             }
           }
         },
@@ -489,51 +474,49 @@
           "precision": "bfp8_hifi2",
           "weight_format": "BFP8",
           "fidelity": 2,
-          "export_sec": 5.04,
-          "compile_sec": 42.53,
           "verified": true,
-          "num_fused_layers": 494,
+          "num_fused_layers": 332,
           "active_tiles": 120,
-          "brisc_bytes": 60292,
-          "brisc_stack_bytes": 3104,
+          "brisc_bytes": 77760,
+          "brisc_stack_bytes": 3168,
           "brisc_stack_limit_bytes": 7168,
-          "ttimg_mb": 444.453,
+          "ttimg_mb": 443.977,
           "bit_diffs": 0,
-          "pcc": 0.998504,
-          "max_abs_diff": 0.1288059,
-          "dev_ms": 50.126,
-          "e2e_mean_ms": 52.719,
-          "e2e_median_ms": 52.453,
+          "pcc": 0.998549,
+          "max_abs_diff": 0.103438,
+          "dev_ms": 12.335,
+          "e2e_mean_ms": 14.347,
+          "e2e_median_ms": 14.308,
           "op_breakdown": {
             "LINEAR_FUSED": {
-              "steps": 149,
-              "cycles": 13241276,
-              "us": 9808.35
+              "steps": 113,
+              "cycles": 7844589,
+              "us": 5810.81
             },
             "ROPE": {
-              "steps": 36,
-              "cycles": 2696934,
-              "us": 1997.73
+              "steps": 18,
+              "cycles": 660050,
+              "us": 488.93
             },
             "FLASH_ATTN": {
               "steps": 18,
-              "cycles": 42500352,
-              "us": 31481.74
+              "cycles": 6142034,
+              "us": 4549.65
             },
             "GATED_ACT": {
               "steps": 108,
-              "cycles": 3024662,
-              "us": 2240.49
+              "cycles": 764503,
+              "us": 566.3
             },
             "ADARMS_NORM": {
               "steps": 37,
-              "cycles": 4584210,
-              "us": 3395.71
+              "cycles": 1022192,
+              "us": 757.18
             },
             "SLICE": {
-              "steps": 146,
-              "cycles": 1613221,
-              "us": 1194.98
+              "steps": 38,
+              "cycles": 195905,
+              "us": 145.11
             }
           }
         }
@@ -547,11 +530,11 @@
       "published_tflops": 3.1,
       "published_baseline_label": "52.4 ms trace replay",
       "total_params": 2516484740,
-      "total_dev_ms": 1049.037,
-      "total_e2e_mean_ms": 1076.367,
-      "total_e2e_median_ms": 1070.455,
-      "e2e_hz": 0.93,
-      "min_stage_pcc": 0.999498,
+      "total_dev_ms": 283.629,
+      "total_e2e_mean_ms": 299.085,
+      "total_e2e_median_ms": 298.506,
+      "e2e_hz": 3.35,
+      "min_stage_pcc": 0.999478,
       "total_bit_diffs": 0,
       "stages": [
         {
@@ -561,58 +544,51 @@
           "precision": "bfp8_hifi2",
           "weight_format": "BFP8",
           "fidelity": 2,
-          "export_sec": 9.93,
-          "compile_sec": 40.37,
           "verified": true,
-          "num_fused_layers": 256,
+          "num_fused_layers": 160,
           "active_tiles": 120,
-          "brisc_bytes": 64580,
-          "brisc_stack_bytes": 3120,
+          "brisc_bytes": 80144,
+          "brisc_stack_bytes": 3488,
           "brisc_stack_limit_bytes": 7168,
-          "ttimg_mb": 434.799,
+          "ttimg_mb": 434.374,
           "bit_diffs": 0,
-          "pcc": 0.999774,
-          "max_abs_diff": 0.02169845,
-          "dev_ms": 127.943,
-          "e2e_mean_ms": 130.9,
-          "e2e_median_ms": 130.899,
+          "pcc": 0.999775,
+          "max_abs_diff": 0.02123252,
           "op_breakdown": {
             "LINEAR_FUSED": {
               "steps": 105,
-              "cycles": 113263370,
-              "us": 83898.79
+              "cycles": 26244220,
+              "us": 19440.16
             },
             "NORM": {
               "steps": 1,
-              "cycles": 313270,
-              "us": 232.05
+              "cycles": 105836,
+              "us": 78.4
             },
             "ROPE": {
-              "steps": 48,
-              "cycles": 9552658,
-              "us": 7076.04
+              "steps": 24,
+              "cycles": 3114452,
+              "us": 2307.0
             },
             "FLASH_ATTN": {
               "steps": 24,
-              "cycles": 46787694,
-              "us": 34657.55
+              "cycles": 12067732,
+              "us": 8939.06
             },
             "GATED_ACT": {
               "steps": 2,
-              "cycles": 93610,
-              "us": 69.34
-            },
-            "SLICE": {
-              "steps": 72,
-              "cycles": 2498671,
-              "us": 1850.87
+              "cycles": 18893,
+              "us": 13.99
             },
             "TRANSPOSE": {
               "steps": 4,
-              "cycles": 214849,
-              "us": 159.15
+              "cycles": 216821,
+              "us": 160.61
             }
-          }
+          },
+          "dev_ms": 30.957,
+          "e2e_mean_ms": 33.134,
+          "e2e_median_ms": 33.13
         },
         {
           "stage_name": "groot_n17_llm",
@@ -621,53 +597,51 @@
           "precision": "bfp8_hifi2",
           "weight_format": "BFP8",
           "fidelity": 2,
-          "export_sec": 6.56,
-          "compile_sec": 50.03,
           "verified": true,
-          "num_fused_layers": 207,
+          "num_fused_layers": 143,
           "active_tiles": 120,
-          "brisc_bytes": 59520,
-          "brisc_stack_bytes": 3104,
+          "brisc_bytes": 77180,
+          "brisc_stack_bytes": 3488,
           "brisc_stack_limit_bytes": 7168,
-          "ttimg_mb": 827.974,
+          "ttimg_mb": 827.738,
           "bit_diffs": 0,
           "pcc": 0.9996,
-          "max_abs_diff": 0.1522894,
-          "dev_ms": 238.424,
-          "e2e_mean_ms": 242.795,
-          "e2e_median_ms": 242.349,
+          "max_abs_diff": 0.1546812,
           "op_breakdown": {
             "LINEAR_FUSED": {
-              "steps": 96,
-              "cycles": 143081905,
-              "us": 105986.6
+              "steps": 64,
+              "cycles": 39792598,
+              "us": 29476.0
             },
             "NORM": {
-              "steps": 48,
-              "cycles": 17394418,
-              "us": 12884.75
+              "steps": 32,
+              "cycles": 2978689,
+              "us": 2206.44
             },
             "ROPE": {
-              "steps": 32,
-              "cycles": 9376015,
-              "us": 6945.2
+              "steps": 16,
+              "cycles": 3097730,
+              "us": 2294.61
             },
             "FLASH_ATTN": {
               "steps": 16,
-              "cycles": 151124175,
-              "us": 111943.83
+              "cycles": 13935958,
+              "us": 10322.93
             },
             "GATED_ACT": {
               "steps": 6,
-              "cycles": 500656,
-              "us": 370.86
+              "cycles": 125013,
+              "us": 92.6
             },
             "SLICE": {
               "steps": 9,
-              "cycles": 404871,
-              "us": 299.9
+              "cycles": 95657,
+              "us": 70.86
             }
-          }
+          },
+          "dev_ms": 44.433,
+          "e2e_mean_ms": 46.817,
+          "e2e_median_ms": 46.737
         },
         {
           "stage_name": "groot_n17_vla_adapter",
@@ -676,38 +650,36 @@
           "precision": "bfp8_hifi2",
           "weight_format": "BFP8",
           "fidelity": 2,
-          "export_sec": 4.08,
-          "compile_sec": 28.6,
           "verified": true,
-          "num_fused_layers": 33,
+          "num_fused_layers": 21,
           "active_tiles": 120,
-          "brisc_bytes": 55084,
-          "brisc_stack_bytes": 3136,
+          "brisc_bytes": 64624,
+          "brisc_stack_bytes": 3488,
           "brisc_stack_limit_bytes": 7168,
-          "ttimg_mb": 223.99,
+          "ttimg_mb": 223.933,
           "bit_diffs": 0,
           "pcc": 0.999976,
           "max_abs_diff": 0.07661867,
-          "dev_ms": 49.233,
-          "e2e_mean_ms": 53.584,
-          "e2e_median_ms": 52.886,
           "op_breakdown": {
             "LINEAR_FUSED": {
-              "steps": 24,
-              "cycles": 39139361,
-              "us": 28992.12
+              "steps": 16,
+              "cycles": 12603025,
+              "us": 9335.57
             },
             "NORM": {
-              "steps": 5,
-              "cycles": 2493508,
-              "us": 1847.04
+              "steps": 1,
+              "cycles": 196948,
+              "us": 145.89
             },
             "FLASH_ATTN": {
               "steps": 4,
-              "cycles": 24830483,
-              "us": 18392.95
+              "cycles": 5544827,
+              "us": 4107.28
             }
-          }
+          },
+          "dev_ms": 13.616,
+          "e2e_mean_ms": 15.796,
+          "e2e_median_ms": 15.361
         },
         {
           "stage_name": "groot_n17_dit",
@@ -716,53 +688,51 @@
           "precision": "bfp8_hifi2",
           "weight_format": "BFP8",
           "fidelity": 2,
-          "export_sec": 6.42,
-          "compile_sec": 63.93,
           "verified": true,
-          "num_fused_layers": 501,
+          "num_fused_layers": 347,
           "active_tiles": 120,
-          "brisc_bytes": 60108,
-          "brisc_stack_bytes": 3104,
+          "brisc_bytes": 79260,
+          "brisc_stack_bytes": 3472,
           "brisc_stack_limit_bytes": 7168,
-          "ttimg_mb": 1154.254,
+          "ttimg_mb": 1153.786,
           "bit_diffs": 0,
-          "pcc": 0.999498,
-          "max_abs_diff": 0.01360367,
-          "dev_ms": 62.402,
-          "e2e_mean_ms": 64.097,
-          "e2e_median_ms": 62.906,
+          "pcc": 0.999478,
+          "max_abs_diff": 0.0162338,
           "op_breakdown": {
             "LINEAR_FUSED": {
-              "steps": 235,
-              "cycles": 55192404,
-              "us": 40883.26
+              "steps": 179,
+              "cycles": 22974334,
+              "us": 17018.03
             },
             "NORM": {
               "steps": 33,
-              "cycles": 2952468,
-              "us": 2187.01
+              "cycles": 1045834,
+              "us": 774.69
             },
             "FLASH_ATTN": {
               "steps": 32,
-              "cycles": 17297968,
-              "us": 12813.31
+              "cycles": 8736128,
+              "us": 6471.21
             },
             "GATED_ACT": {
-              "steps": 133,
-              "cycles": 7978638,
-              "us": 5910.1
+              "steps": 101,
+              "cycles": 1519403,
+              "us": 1125.48
             },
             "CONCAT_C": {
               "steps": 1,
-              "cycles": 23625,
-              "us": 17.5
+              "cycles": 23807,
+              "us": 17.63
             },
             "SLICE": {
-              "steps": 67,
-              "cycles": 793845,
-              "us": 588.03
+              "steps": 1,
+              "cycles": 3029,
+              "us": 2.24
             }
-          }
+          },
+          "dev_ms": 25.438,
+          "e2e_mean_ms": 25.984,
+          "e2e_median_ms": 25.972
         }
       ]
     }

@@ -681,6 +681,64 @@ Device::Device(uint32_t id, const std::string &sim_path, uint32_t active_tiles)
             pc.row_leader_tile = 0u;
             pc.row_leader_coord = coords_[0];
         }
+        // Per-pair-of-rows (2 rows = 2*grid_cols tiles, e.g. 5x24) zero-wrap NoC 1 topology.
+        const uint32_t active_pairs = ((active_rows & 1u) == 0u && active_cap == active_rows * grid_cols_)
+                                          ? (active_rows >> 1)
+                                          : 0u;
+        pc.active_pairs = active_pairs;
+        if (active_pairs > 0u && t < active_cap) {
+            const uint32_t pair_idx = row_idx >> 1;
+            const uint32_t r0 = pair_idx << 1;
+            const uint32_t r1 = r0 + 1u;
+            const uint32_t p_start = r0 * grid_cols_;
+            const uint32_t p_end = (r1 + 1u) * grid_cols_;
+            pc.pair_tiles = p_end - p_start;
+            pc.pair_leader_tile = p_end - 1u;
+            pc.pair_leader_coord = coords_[pc.pair_leader_tile];
+            std::vector<std::pair<uint32_t, uint32_t>> prects;
+            const auto pair_rect = [&](uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1) {
+                uint32_t dests = 0u;
+                for (uint32_t ti = p_start; ti < p_end; ++ti) {
+                    const uint32_t c = coords_[ti];
+                    const uint32_t x = c & 63u, y = c >> 6;
+                    if (x >= x0 && x <= x1 && y >= y0 && y <= y1 && c != pc.pair_leader_coord) {
+                        ++dests;
+                    }
+                }
+                const uint32_t coord = (x0 << 12) | (y0 << 18) | x1 | (y1 << 6);
+                return std::make_pair(coord, dests);
+            };
+            const bool y_contig = (ys[r1] == ys[r0] + 1u);
+            if (use_full_mcast_ && y_contig) {
+                auto pr = pair_rect(xs[0], xs[grid_cols_ - 1u], ys[r0], ys[r1]);
+                if (pr.second > 0u) prects.push_back(pr);
+            } else if (y_contig) {
+                for (uint32_t i = 0u; i < grid_cols_;) {
+                    uint32_t j = i + 1u;
+                    while (j < grid_cols_ && xs[j] == xs[j - 1u] + 1u &&
+                           physical_of[xs[j]] == physical_of[xs[j - 1u]] + 1u) {
+                        ++j;
+                    }
+                    auto pr = pair_rect(xs[i], xs[j - 1u], ys[r0], ys[r1]);
+                    if (pr.second > 0u) prects.push_back(pr);
+                    i = j;
+                }
+            }
+            if (prects.size() <= 4u) {
+                pc.pair_mcast_count = uint32_t(prects.size());
+                for (size_t ri = 0; ri < prects.size(); ++ri) {
+                    pc.pair_mcast_rects[ri][0] = prects[ri].first;
+                    pc.pair_mcast_rects[ri][1] = prects[ri].second;
+                }
+            } else {
+                pc.pair_mcast_count = 0u;
+            }
+        } else {
+            pc.pair_tiles = 0u;
+            pc.pair_mcast_count = 0u;
+            pc.pair_leader_tile = 0u;
+            pc.pair_leader_coord = coords_[0];
+        }
         pc.pcie_coord = pcie_coord;
         pc.host_out_lo = uint32_t(d.host_physical);
         pc.host_out_hi = uint32_t(d.host_physical >> 32);

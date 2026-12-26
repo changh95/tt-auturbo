@@ -86,6 +86,10 @@
 #define AT_ROW_STEP_SEQ        (AT_CTRL_ADDR + 0x07Cu)
 #define AT_COL_BARRIER_CNT     (AT_CTRL_ADDR + 0x080u)
 #define AT_COL_BARRIER_TGT     (AT_CTRL_ADDR + 0x084u)
+#define AT_PAIR_BARRIER_CNT    (AT_CTRL_ADDR + 0x090u)
+#define AT_PAIR_BARRIER_TGT    (AT_CTRL_ADDR + 0x094u)
+#define AT_PAIR_STEP_GO        (AT_CTRL_ADDR + 0x098u)
+#define AT_PAIR_STEP_SEQ       (AT_CTRL_ADDR + 0x09Cu)
 
 // Per-layer cycle profiling slots inside AT_CTRL_ADDR + 0x100 (up to 1024 steps; fits in [0x1D900, 0x1E900) << 0x21000).
 #define AT_LAYER_CYCLES_ADDR   (AT_CTRL_ADDR + 0x100u)
@@ -131,14 +135,18 @@
 #define AT_NCRISC_CMD_PING     1u
 #define AT_NCRISC_CMD_PARK     2u
 #define AT_NCRISC_CMD_DRAM_READ 3u
+#define AT_NCRISC_CMD_DRAM_READ_STRIDED 4u
+#define AT_NCRISC_CMD_DRAM_READ_T3_BATCH 5u
 
 #define AT_SEM_EMPTY           (1u << 0)
 #define AT_SEM_FILLED          (1u << 1)
+#define AT_SEM_UNP_DONE        (1u << 2)
 
 #define AT_FMT_FP32            0u
 #define AT_FMT_BF16            5u
 #define AT_FMT_BFP8            6u
 #define AT_FMT_BFP4            7u
+#define AT_FMT_L1_ACC_FLAG     0x80u
 
 // Activation & norm codes shared across emitter, firmware, and proxy.
 #define AT_ACT_NONE            0u
@@ -181,8 +189,13 @@
 #define AT_ROPE_STYLE_ROTATE_HALF 2u
 
 // 3-TRISC STRIP_MM execution modes.
-#define AT_STRIP_MODE_STD      0u
-#define AT_STRIP_MODE_ATTN_QK  1u
+#define AT_STRIP_MODE_STD         0u
+#define AT_STRIP_MODE_ATTN_QK     1u
+#define AT_STRIP_MODE_TILIZE      2u
+#define AT_STRIP_MODE_TRANSPOSE16 3u
+#define AT_STRIP_MODE_AXPBY       4u
+#define AT_STRIP_MODE_SOFTMAX     5u
+#define AT_STRIP_MODE_BF16_BINOP  6u
 
 // Gated / binary elementwise modes for AT_KOP_GATED_ACT.
 #define AT_GATED_NONE          0u
@@ -235,6 +248,12 @@ struct AuturboConfig {
     uint32_t row_mcast_rects[4][2];
     uint32_t row_tiles;
     uint32_t active_rows;
+    uint32_t pair_leader_coord;
+    uint32_t pair_leader_tile;
+    uint32_t pair_mcast_count;
+    uint32_t pair_mcast_rects[4][2];
+    uint32_t pair_tiles;
+    uint32_t active_pairs;
 };
 
 struct AuturboCmd {

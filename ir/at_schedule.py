@@ -235,6 +235,9 @@ class FusedLayerPlan:
     src1_rows: int = 0
     src1_cols: int = 0
     batch_views: int = 1
+    extra_out_dram_bases: List[int] = field(default_factory=list)
+    extra_out_dram_row_strides: List[int] = field(default_factory=list)
+    extra_out_dram_rows_per_stripe: List[int] = field(default_factory=list)
 
 
 @dataclass
@@ -323,6 +326,9 @@ class ATSchedule:
             ld["src1_rows"] = int(ld.get("src1_rows", 0))
             ld["src1_cols"] = int(ld.get("src1_cols", 0))
             ld["batch_views"] = int(ld.get("batch_views", 1))
+            ld["extra_out_dram_bases"] = [int(x) for x in ld.get("extra_out_dram_bases", [])]
+            ld["extra_out_dram_row_strides"] = [int(x) for x in ld.get("extra_out_dram_row_strides", [])]
+            ld["extra_out_dram_rows_per_stripe"] = [int(x) for x in ld.get("extra_out_dram_rows_per_stripe", [])]
             layers.append(FusedLayerPlan(**ld))
         return cls(
             model_name=d["model_name"],

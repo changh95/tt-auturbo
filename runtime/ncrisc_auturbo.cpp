@@ -78,18 +78,39 @@ static inline __attribute__((always_inline)) void noc_read_async_id(uint32_t id,
     }
 }
 
-[[gnu::noinline]] static void ncrisc_dram_read(uint32_t src_coord, uint32_t src_addr, uint32_t dst_addr,
-                                               uint32_t size) {
+[[gnu::noinline]] static void ncrisc_dram_read(uint32_t mode, uint32_t a0, uint32_t a1, uint32_t a2,
+                                               uint32_t a3, uint32_t a4) {
     // Snapshot NoC0 RD_RESP_RECEIVED baseline per call so idle-window BRISC PCIe reads stay synced.
+    // Pipelines all strips/chunks through the 16-entry NoC0 command FIFO before one Design (A) wait.
     uint32_t reads_issued = noc0_rd(NOC_RD_RESP_RECEIVED);
-    uint32_t done = 0u;
-    while (done < size) {
-        const uint32_t rest = size - done;
-        const uint32_t chunk = (rest <= NOC_MAX_BULK)
-                                   ? rest
-                                   : ((rest - NOC_MAX_BULK < 2048u) ? (NOC_MAX_BULK - 2048u) : NOC_MAX_BULK);
-        noc_read_async_id(0u, src_coord, src_addr + done, dst_addr + done, chunk, reads_issued);
-        done += chunk;
+    const volatile AuturboConfig *cfg = (const volatile AuturboConfig *)AT_CONFIG_ADDR;
+    const uint32_t cnt = (mode == AT_NCRISC_CMD_DRAM_READ)
+                             ? 1u
+                             : ((mode == AT_NCRISC_CMD_DRAM_READ_STRIDED) ? (a0 >> 16) : (a0 >> 16));
+    for (uint32_t s = 0u; s < cnt; ++s) {
+        uint32_t src_coord = a0 & 0xFFFFu;
+        uint32_t src_addr = a1;
+        uint32_t dst_addr = a2;
+        const uint32_t size = a3;
+        if (mode == AT_NCRISC_CMD_DRAM_READ_STRIDED) {
+            src_addr = a1 + s * a4;
+            dst_addr = a2 + s * size;
+        } else if (mode == AT_NCRISC_CMD_DRAM_READ_T3_BATCH) {
+            const uint32_t stripe = (a0 & 0xFFFFu) + s;
+            const uint32_t ch = stripe & 7u;
+            src_coord = cfg->dram_noc0[ch];
+            src_addr = a1 + (stripe >> 3) * size;
+            dst_addr = a2 + s * size;
+        }
+        uint32_t done = 0u;
+        while (done < size) {
+            const uint32_t rest = size - done;
+            const uint32_t chunk = (rest <= NOC_MAX_BULK)
+                                       ? rest
+                                       : ((rest - NOC_MAX_BULK < 2048u) ? (NOC_MAX_BULK - 2048u) : NOC_MAX_BULK);
+            noc_read_async_id(0u, src_coord, src_addr + done, dst_addr + done, chunk, reads_issued);
+            done += chunk;
+        }
     }
     noc_wait_outstanding_id(0u);
     noc_reads_landed(0x60u, reads_issued);
@@ -129,15 +150,16 @@ extern "C" [[gnu::optimize("Os")]] void ncrisc_main() {
                 FENCE();
             }
         }
-        uint32_t args[4];
-        for (uint32_t i = 0u; i < 4u; ++i) {
+        uint32_t args[5];
+        for (uint32_t i = 0u; i < 5u; ++i) {
             args[i] = box.args[i];
         }
         if (cmd == AT_NCRISC_CMD_PING) {
             box.args[1] = read_csr_7c0() & AT_CSR_CFG0_HARDENED_MASK;
             box.args[3] = (args[0] ^ 0x50494E04u) + 5u;
-        } else if (cmd == AT_NCRISC_CMD_DRAM_READ) {
-            ncrisc_dram_read(args[0], args[1], args[2], args[3]);
+        } else if (cmd == AT_NCRISC_CMD_DRAM_READ || cmd == AT_NCRISC_CMD_DRAM_READ_STRIDED ||
+                   cmd == AT_NCRISC_CMD_DRAM_READ_T3_BATCH) {
+            ncrisc_dram_read(cmd, args[0], args[1], args[2], args[3], args[4]);
         }
         FENCE();
         box.done = seq;

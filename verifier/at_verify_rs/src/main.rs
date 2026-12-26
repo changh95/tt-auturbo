@@ -587,6 +587,12 @@ struct LayerJson {
     #[serde(default, alias = "src2_rows_per_stripe", alias = "src2_dram_rps")]
     src2_dram_rows_per_stripe: Option<i64>,
     #[serde(default)]
+    extra_out_dram_bases: Vec<i64>,
+    #[serde(default)]
+    extra_out_dram_row_strides: Vec<i64>,
+    #[serde(default)]
+    extra_out_dram_rows_per_stripe: Vec<i64>,
+    #[serde(default)]
     aux_in_dram: bool,
     #[serde(default, alias = "aux_dram_addr")]
     aux_dram_base: i64,
@@ -1908,6 +1914,26 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
                 }
             }
         }
+        if lyr.out_in_dram && !lyr.extra_out_dram_bases.is_empty() {
+            let out_b0 = resolve_port_dram_base(lyr.out_dram_base, lyr.dram_base, lyr.output_l1_addr);
+            let mut seen_dram: HashSet<i64> = HashSet::new();
+            seen_dram.insert(out_b0);
+            let in_b0 = if lyr.in_in_dram {
+                Some(resolve_port_dram_base(lyr.in_dram_base, lyr.dram_base, lyr.input_l1_addr))
+            } else {
+                None
+            };
+            for &eb in &lyr.extra_out_dram_bases {
+                if !seen_dram.insert(eb) {
+                    fail!(1, "LAYER_MULTI_OUT_ALIAS", format!("Layer {} horizontal fanout outputs alias in DRAM", lyr.name));
+                }
+                if let Some(ib) = in_b0 {
+                    if eb == ib {
+                        fail!(1, "LAYER_INPLACE_CLOBBER", format!("Layer {} DRAM input aliases extra output 0x{:x}", lyr.name, eb));
+                    }
+                }
+            }
+        }
         if !lyr.res_in_dram && lyr.residual_l1_addr != 0 {
             if !lyr.out_in_dram && lyr.residual_l1_addr == lyr.output_l1_addr {
                 fail!(1, "LAYER_RESIDUAL_CLOBBER", format!("Layer {} residual overlaps output 0x{:x}", lyr.name, lyr.output_l1_addr));
@@ -2716,6 +2742,41 @@ fn verify(spec: &SpecJson, sched: &ScheduleJson, graph: Option<&GraphJson>) -> V
                 dram_align: core_spec.dram_align,
                 active_tiles: sched_active_l1,
             });
+        }
+        if lyr.out_in_dram && !lyr.extra_out_dram_bases.is_empty() {
+            let h_est = lyr.m_logical.max(1) as u64;
+            for (ei, &eb) in lyr.extra_out_dram_bases.iter().enumerate() {
+                let e_stride = *lyr.extra_out_dram_row_strides.get(ei).unwrap_or(&0);
+                let e_rps = *lyr.extra_out_dram_rows_per_stripe.get(ei).unwrap_or(&0);
+                let mut e_bad = false;
+                if e_rps < 1 {
+                    e_bad = true;
+                    fail!(4, "TIER3_LAYER_ROWS_PER_STRIPE_INVALID", format!("Layer {} extra_out[{}] rps={} < 1", lyr.name, ei, e_rps));
+                }
+                if hw_dalign_i64 <= 0 || e_stride < hw_dmin_i64 || (e_stride % hw_dalign_i64) != 0 {
+                    e_bad = true;
+                    fail!(4, "TIER3_LAYER_ROW_STRIDE_INVALID", format!("Layer {} extra_out[{}] stride={} invalid", lyr.name, ei, e_stride));
+                }
+                if eb < 0 || hw_dalign_i64 <= 0 || (eb % hw_dalign_i64) != 0 {
+                    e_bad = true;
+                    fail!(4, "TIER3_LAYER_DRAM_BASE_UNALIGNED", format!("Layer {} extra_out[{}] base={} unaligned", lyr.name, ei, eb));
+                }
+                if effective_weight_dram_end > 0 && eb >= 0 && (eb as u64) < effective_weight_dram_end {
+                    e_bad = true;
+                    fail!(4, "TIER3_LAYER_WEIGHT_DRAM_OVERLAP", format!("Layer {} extra_out[{}] overlaps weight DRAM", lyr.name, ei));
+                }
+                core_tier3_row_stripes.push(Tier3RowStripeSpec {
+                    h_rows: if e_bad { 0 } else { h_est },
+                    row_bytes: 2,
+                    rows_per_stripe: e_rps.max(0) as u64,
+                    row_stride: e_stride.max(0) as u64,
+                    dram_base: eb.max(0) as u64,
+                    weight_dram_end: effective_weight_dram_end,
+                    dram_min_req: core_spec.dram_min_req,
+                    dram_align: core_spec.dram_align,
+                    active_tiles: sched_active_l1,
+                });
+            }
         }
 
         if lyr.aux_in_dram {

@@ -2780,15 +2780,239 @@ def _lower_dag_to_steps(
     return steps
 
 
+def _dedup_pure_steps(
+    steps: List[_RawStep],
+    tensor_map: Dict[str, TensorDesc],
+    graph_outputs: Set[str],
+    tensor_hw: Optional[Dict[str, Tuple[int, int]]] = None,
+) -> List[_RawStep]:
+    """Model-agnostic Pure-Op Common Subexpression Elimination (CSE).
+
+    Deduplicates identical deterministic single-output steps (e.g. repeated unary/norm/slice/linear
+    projections on a shared conditioning tensor) while preserving exact SSA provenance and bit-exactness.
+    """
+    alias: Dict[str, str] = {}
+    seen: Dict[Tuple[Any, ...], _RawStep] = {}
+    out: List[_RawStep] = []
+
+    def _remap(t: Optional[str]) -> Optional[str]:
+        return alias.get(t, t) if t is not None else None
+
+    for st in steps:
+        st.input_tensor = _remap(st.input_tensor)  # type: ignore[assignment]
+        st.src1_tensor = _remap(st.src1_tensor)
+        st.src2_tensor = _remap(st.src2_tensor)
+        st.residual_tensor = _remap(st.residual_tensor)
+
+        can_cse = (
+            (not st.extra_output_tensors)
+            and (st.output_tensor not in graph_outputs)
+            and (st.residual_tensor is None)
+            and (st.sfpu_dag is None)
+            and (not st.norm_to_xtiled)
+            and (not st.out_to_xtiled)
+        )
+        key: Optional[Tuple[Any, ...]] = None
+        if can_cse:
+            out_sh = tuple(tensor_map[st.output_tensor].shape) if st.output_tensor in tensor_map else ()
+            out_hw = tensor_hw.get(st.output_tensor) if tensor_hw is not None else None
+            in_sh = tuple(st.in_logical_shape) if st.in_logical_shape is not None else None
+            if st.op_kind == "GATED_ACT":
+                key = (
+                    "GATED_ACT",
+                    st.gated_mode,
+                    st.input_tensor,
+                    st.src1_tensor,
+                    st.src2_tensor,
+                    float(st.scalar_const),
+                    int(st.src1_rows),
+                    int(st.src1_cols),
+                    in_sh,
+                    out_sh,
+                    out_hw,
+                )
+            elif st.op_kind == "NORM":
+                key = (
+                    "NORM",
+                    st.pre_norm,
+                    st.input_tensor,
+                    st.aux_param,
+                    st.aux_param2,
+                    float(st.norm_eps),
+                    int(st.num_q_heads),
+                    int(st.head_dim),
+                    in_sh,
+                    out_sh,
+                    out_hw,
+                )
+            elif st.op_kind == "SLICE":
+                key = (
+                    "SLICE",
+                    st.input_tensor,
+                    int(st.slice_dim),
+                    int(st.slice_start),
+                    int(st.slice_len),
+                    int(st.slice_src_rows),
+                    int(st.slice_src_cols),
+                    in_sh,
+                    out_sh,
+                    out_hw,
+                )
+            elif st.op_kind == "LINEAR_FUSED":
+                key = (
+                    "LINEAR_FUSED",
+                    st.input_tensor,
+                    st.weight_param,
+                    st.weight_param2,
+                    st.bias_param,
+                    st.pre_norm,
+                    st.activation,
+                    st.aux_param,
+                    st.aux_param2,
+                    float(st.norm_eps),
+                    st.precision_hint,
+                    st.fidelity_hint,
+                    in_sh,
+                    out_sh,
+                    out_hw,
+                )
+
+        if key is not None and key in seen:
+            prev = seen[key]
+            prev.source_op_ids = list(prev.source_op_ids) + list(st.source_op_ids)
+            alias[st.output_tensor] = prev.output_tensor
+            continue
+
+        if key is not None:
+            seen[key] = st
+        out.append(st)
+
+    return out
+
+
+def _fuse_linear_column_slices(
+    steps: List[_RawStep],
+    tensor_map: Dict[str, TensorDesc],
+    spec: TargetSpec,
+    graph_outputs: Set[str],
+    dram_tensors: Optional[Set[str]] = None,
+    tensor_hw: Optional[Dict[str, Tuple[int, int]]] = None,
+    dram_rps: Optional[Dict[str, int]] = None,
+    rps_active_cap: int = 0,
+) -> List[_RawStep]:
+    """Model-agnostic Packed-Linear -> Contiguous Column-Slice Multi-Output Fusion.
+
+    Converts `Linear(X, W[sum(N_i), K]) -> [Slice_0..Slice_{k-1}]` (2 <= k <= 4, tile_d-aligned)
+    directly into a single multi-output `LINEAR_FUSED` with zero weight duplication and zero
+    intermediate tensor allocation/copy overhead.
+    """
+    tile_d = spec.compute.tile_dim
+    consumers_by_tensor: Dict[str, List[int]] = {}
+    for idx, st in enumerate(steps):
+        for t in (st.input_tensor, st.src1_tensor, st.src2_tensor, st.residual_tensor):
+            if t is not None:
+                consumers_by_tensor.setdefault(t, []).append(idx)
+
+    skip: Set[int] = set()
+    merged: List[_RawStep] = []
+    for i, st in enumerate(steps):
+        if i in skip:
+            continue
+        if (
+            st.op_kind != "LINEAR_FUSED"
+            or st.residual_tensor is not None
+            or st.weight_param2 is not None
+            or bool(st.extra_output_tensors)
+            or st.activation not in ("NONE", "GELU", "SILU", "RELU")
+            or st.output_tensor in graph_outputs
+        ):
+            merged.append(st)
+            continue
+
+        cons_idxs = consumers_by_tensor.get(st.output_tensor, [])
+        if not (2 <= len(cons_idxs) <= 4):
+            merged.append(st)
+            continue
+        if any(ci <= i or ci in skip or steps[ci].op_kind != "SLICE" for ci in cons_idxs):
+            merged.append(st)
+            continue
+
+        m_log, n_total = _tensor_rows_cols(tensor_map[st.output_tensor].shape)
+        sl_pairs = sorted(((steps[ci].slice_start, ci, steps[ci]) for ci in cons_idxs), key=lambda x: x[0])
+        st_in_dram = (dram_tensors is not None) and (st.output_tensor in dram_tensors)
+        st_hw = tensor_hw.get(st.output_tensor) if tensor_hw is not None else None
+
+        cur_col = 0
+        ok = True
+        out_names: List[str] = []
+        grp_rps: List[int] = []
+        for s_start, _ci, sl in sl_pairs:
+            if (
+                sl.input_tensor != st.output_tensor
+                or sl.slice_dim != 1
+                or sl.slice_start != cur_col
+                or sl.slice_len <= 0
+                or (sl.slice_len % tile_d) != 0
+                or sl.slice_src_rows != m_log
+                or sl.slice_src_cols != n_total
+                or sl.output_tensor in out_names
+            ):
+                ok = False
+                break
+            sl_m, sl_n = _tensor_rows_cols(tensor_map[sl.output_tensor].shape)
+            if sl_m != m_log or sl_n != sl.slice_len:
+                ok = False
+                break
+            if dram_tensors is not None and ((sl.output_tensor in dram_tensors) != st_in_dram):
+                ok = False
+                break
+            if tensor_hw is not None and tensor_hw.get(sl.output_tensor) != st_hw:
+                ok = False
+                break
+            if st_in_dram and dram_rps is not None:
+                grp_rps.append(dram_rps.get(sl.output_tensor, 1))
+            out_names.append(sl.output_tensor)
+            cur_col += sl.slice_len
+
+        if ok and cur_col == n_total:
+            if st_in_dram and dram_rps is not None and rps_active_cap > 0 and grp_rps:
+                if math.lcm(*grp_rps) > rps_active_cap * min(grp_rps):
+                    ok = False
+        else:
+            ok = False
+
+        if not ok:
+            merged.append(st)
+            continue
+
+        old_out = st.output_tensor
+        src_ids = list(st.source_op_ids)
+        for _s0, ci, sl in sl_pairs:
+            skip.add(ci)
+            src_ids.extend(sl.source_op_ids)
+        st.source_op_ids = src_ids
+        st.output_tensor = out_names[0]
+        st.extra_output_tensors = out_names[1:]
+        if dram_tensors is not None:
+            dram_tensors.discard(old_out)
+        merged.append(st)
+
+    return merged
+
+
 def _fuse_horizontal_linears(
     steps: List[_RawStep],
     tensor_map: Dict[str, TensorDesc],
     spec: TargetSpec,
+    dram_tensors: Optional[Set[str]] = None,
+    tensor_hw: Optional[Dict[str, Tuple[int, int]]] = None,
+    dram_rps: Optional[Dict[str, int]] = None,
+    rps_active_cap: int = 0,
 ) -> List[_RawStep]:
-    """General Horizontal Fanout Linear Fusion: merge up to 3 pure sibling Linear steps sharing x_tiled.
+    """General Horizontal Fanout Linear Fusion: merge up to 4 pure sibling Linear steps sharing x_tiled.
 
     Automatically fuses Q/K/V attention projections, multi-branch 1x1 convs, and multi-head policy outputs
-    into ONE width-sharded 3-TRISC STRIP_MM step with up to 3 independent output L1 slices.
+    into ONE width-sharded 3-TRISC STRIP_MM step with up to 4 independent L1 or Tier-3 DRAM outputs.
     """
     tile_d = spec.compute.tile_dim
     fmt_rank = {"BFP4": 0, "BFP8": 1, "BF16": 2}
@@ -2801,6 +3025,8 @@ def _fuse_horizontal_linears(
             or st.residual_tensor is not None
             or st.activation not in ("NONE", "GELU", "SILU", "RELU")
             or st.weight_param2 is not None
+            or st.aux_param is not None
+            or st.aux_param2 is not None
             or bool(st.extra_output_tensors)
         ):
             return False
@@ -2816,6 +3042,10 @@ def _fuse_horizontal_linears(
             merged.append(st)
             continue
 
+        st_in_dram = (dram_tensors is not None) and (st.output_tensor in dram_tensors)
+        st_hw = tensor_hw.get(st.output_tensor) if tensor_hw is not None else None
+        grp_rps = [dram_rps.get(st.output_tensor, 1)] if (st_in_dram and dram_rps is not None) else []
+
         group = [st]
         for j in range(i + 1, len(steps)):
             if len(group) >= 4:
@@ -2823,15 +3053,27 @@ def _fuse_horizontal_linears(
             if j in skip:
                 continue
             cand = steps[j]
-            if (
+            if not (
                 _eligible(cand)
                 and cand.input_tensor == st.input_tensor
                 and cand.in_logical_shape == st.in_logical_shape
                 and cand.activation == st.activation
                 and (cand.bias_param is not None) == (st.bias_param is not None)
             ):
-                group.append(cand)
-                skip.add(j)
+                continue
+            if dram_tensors is not None and ((cand.output_tensor in dram_tensors) != st_in_dram):
+                continue
+            if tensor_hw is not None and tensor_hw.get(cand.output_tensor) != st_hw:
+                continue
+            if st_in_dram and dram_rps is not None and rps_active_cap > 0:
+                c_rps = dram_rps.get(cand.output_tensor, 1)
+                trial_rps = grp_rps + [c_rps]
+                lcm_v = math.lcm(*trial_rps)
+                if lcm_v > rps_active_cap * min(trial_rps):
+                    continue
+                grp_rps.append(c_rps)
+            group.append(cand)
+            skip.add(j)
 
         if len(group) == 1:
             merged.append(st)
@@ -2860,12 +3102,17 @@ def _fuse_horizontal_linears(
                 extra_bias_params=[g.bias_param for g in group[1:]],
                 extra_output_tensors=[g.output_tensor for g in group[1:]],
                 in_logical_shape=st.in_logical_shape,
+                im2col_attrs=dict(st.im2col_attrs),
             )
         )
     return merged
 
 
-def _fuse_horizontal_ropes(steps: List[_RawStep], tensor_map: Dict[str, TensorDesc]) -> List[_RawStep]:
+def _fuse_horizontal_ropes(
+    steps: List[_RawStep],
+    tensor_map: Dict[str, TensorDesc],
+    dram_tensors: Optional[Set[str]] = None,
+) -> List[_RawStep]:
     """General Horizontal Sibling RoPE Fusion: merge two independent RoPE steps sharing (seq, head_dim, style, tables)."""
     merged: List[_RawStep] = []
     skip: set[int] = set()
@@ -2875,6 +3122,9 @@ def _fuse_horizontal_ropes(steps: List[_RawStep], tensor_map: Dict[str, TensorDe
         if st.op_kind != "ROPE" or st.extra_output_tensors:
             merged.append(st)
             continue
+        st_in_dr = (dram_tensors is not None) and (st.input_tensor in dram_tensors)
+        st_out_dr = (dram_tensors is not None) and (st.output_tensor in dram_tensors)
+        produced_between: Set[str] = set()
         partner_j: Optional[int] = None
         for j in range(i + 1, len(steps)):
             if j in skip:
@@ -2887,15 +3137,25 @@ def _fuse_horizontal_ropes(steps: List[_RawStep], tensor_map: Dict[str, TensorDe
                 cand.op_kind == "ROPE"
                 and not cand.extra_output_tensors
                 and cand.input_tensor != st.output_tensor
+                and cand.input_tensor not in produced_between
                 and cand.head_dim == st.head_dim
                 and cand.rope_style == st.rope_style
                 and cand.aux_param == st.aux_param
                 and cand.aux_param2 == st.aux_param2
                 and float(cand.rope_theta) == float(st.rope_theta)
                 and tensor_map[cand.input_tensor].shape[:-1] == tensor_map[st.input_tensor].shape[:-1]
+                and (
+                    dram_tensors is None
+                    or (
+                        (cand.input_tensor in dram_tensors) == st_in_dr
+                        and (cand.output_tensor in dram_tensors) == st_out_dr
+                    )
+                )
             ):
                 partner_j = j
                 break
+            produced_between.add(cand.output_tensor)
+            produced_between.update(cand.extra_output_tensors)
         if partner_j is None:
             merged.append(st)
             continue
@@ -2923,8 +3183,14 @@ def _fuse_horizontal_ropes(steps: List[_RawStep], tensor_map: Dict[str, TensorDe
     return merged
 
 
-def _fuse_single_consumer_norms(steps: List[_RawStep], graph: ATGraph) -> List[_RawStep]:
-    """After Horizontal/Dual-DST fusion, fold any parameter-free NORM step feeding a single LINEAR_FUSED."""
+def _fuse_single_consumer_norms(
+    steps: List[_RawStep],
+    graph: ATGraph,
+    allow_param_norm: bool = False,
+    dram_tensors: Optional[Set[str]] = None,
+    tensor_map: Optional[Dict[str, TensorDesc]] = None,
+) -> List[_RawStep]:
+    """After Horizontal/Dual-DST fusion, fold any single-consumer NORM onto its downstream LINEAR_FUSED."""
     graph_outputs = set(graph.outputs)
     step_consumers: Dict[str, List[Tuple[int, str]]] = defaultdict(list)
     for idx, st in enumerate(steps):
@@ -2938,14 +3204,17 @@ def _fuse_single_consumer_norms(steps: List[_RawStep], graph: ATGraph) -> List[_
 
     remove_idx: set[int] = set()
     for i, st in enumerate(steps):
-        if (
-            st.op_kind != "NORM"
-            or st.output_tensor in graph_outputs
-            or st.aux_param is not None
-            or st.aux_param2 is not None
-            or st.head_dim > 0
-        ):
+        if st.op_kind != "NORM" or st.output_tensor in graph_outputs or st.head_dim > 0:
             continue
+        has_params = (st.aux_param is not None) or (st.aux_param2 is not None)
+        if has_params:
+            if not allow_param_norm or dram_tensors is None or st.input_tensor not in dram_tensors:
+                continue
+            if tensor_map is not None:
+                in_sh = st.in_logical_shape if st.in_logical_shape is not None else list(tensor_map[st.input_tensor].shape)
+                _, k_norm = _tensor_rows_cols(in_sh)
+                if k_norm > 8192:
+                    continue
         cons = step_consumers.get(st.output_tensor, [])
         if len(cons) == 1:
             cidx, role = cons[0]
@@ -2955,11 +3224,21 @@ def _fuse_single_consumer_norms(steps: List[_RawStep], graph: ATGraph) -> List[_
                 or target.in_logical_shape is None
                 or st.in_logical_shape[-1] == target.in_logical_shape[-1]
             )
-            if role == "input" and target.op_kind == "LINEAR_FUSED" and target.pre_norm == "NONE" and same_k:
+            if (
+                role == "input"
+                and target.op_kind == "LINEAR_FUSED"
+                and target.pre_norm == "NONE"
+                and target.aux_param is None
+                and target.aux_param2 is None
+                and same_k
+            ):
                 target.input_tensor = st.input_tensor
                 target.in_logical_shape = st.in_logical_shape
                 target.pre_norm = st.pre_norm
                 target.norm_eps = st.norm_eps
+                if has_params:
+                    target.aux_param = st.aux_param
+                    target.aux_param2 = st.aux_param2
                 target.source_op_ids = list(st.source_op_ids) + list(target.source_op_ids)
                 remove_idx.add(i)
     return [st for i, st in enumerate(steps) if i not in remove_idx]
@@ -3449,6 +3728,7 @@ def _schedule_graph_tier3(
     )
     if not steps:
         raise ValueError("Graph contains zero schedulable steps")
+    steps = _dedup_pure_steps(steps, tensor_map, set(graph.outputs), tensor_hw=tensor_hw)
 
     # Populate spatial (H, W) entries for any synthetic intermediate or const tensors created during lowering.
     # Never overwrite 1D sequence-attention/RoPE/AdaRMS/BMM tensors with 2D spatial (H, W).
@@ -3649,10 +3929,43 @@ def _schedule_graph_tier3(
                 "w_out": w_out,
             }
 
-    # Fold any remaining single-consumer parameter-free NORM onto downstream LINEAR_FUSED.
-    # Horizontal multi-output fusion is skipped when outputs are DRAM-resident because each
-    # FusedLayerPlan carries a single out_dram_base slot.
-    steps = _fuse_single_consumer_norms(steps, graph)
+    # Tier-3 Horizontal Multi-Output Linear Fusion (e.g. Q+K+V, multi-branch projections) +
+    # single-consumer NORM folding (including parameterized RMSNorm/LayerNorm gamma/beta).
+    prelim_dram_rps: Dict[str, int] = {}
+    for tname in dram_tensors:
+        if tname in tensor_hw and tname in tensor_map:
+            h_t, w_t = tensor_hw[tname]
+            c_t = tensor_map[tname].shape[-1]
+            rps_t, _rs, _ns, _pcb = compute_tier3_stripe_geometry(h_t, w_t, c_t, spec)
+            prelim_dram_rps[tname] = rps_t
+    rps_cap = min(spec.grid.usable_cols, max_tiles) if max_tiles is not None else spec.grid.usable_cols
+    steps = _fuse_linear_column_slices(
+        steps,
+        tensor_map,
+        spec,
+        set(graph.outputs),
+        dram_tensors=dram_tensors,
+        tensor_hw=tensor_hw,
+        dram_rps=prelim_dram_rps,
+        rps_active_cap=max(1, rps_cap),
+    )
+    steps = _fuse_horizontal_linears(
+        steps,
+        tensor_map,
+        spec,
+        dram_tensors=dram_tensors,
+        tensor_hw=tensor_hw,
+        dram_rps=prelim_dram_rps,
+        rps_active_cap=max(1, rps_cap),
+    )
+    steps = _fuse_horizontal_ropes(steps, tensor_map, dram_tensors=dram_tensors)
+    steps = _fuse_single_consumer_norms(
+        steps,
+        graph,
+        allow_param_norm=True,
+        dram_tensors=dram_tensors,
+        tensor_map=tensor_map,
+    )
 
     # Fold bias homogeneously into column k_logical of W for LINEAR_FUSED and CONV2D_STREAM
     # (within the 256-k_tile single-substrip limit for CONV2D_STREAM) to unlock 32-lane HW SFPU
@@ -3849,8 +4162,11 @@ def _schedule_graph_tier3(
             raw_b = (2 * m_log * st.head_dim * 4) if st.rope_style == "ROTATE_HALF" else (m_log * st.head_dim * 4)
             akey = f"rope:{st.rope_style}:{st.aux_param}:{st.aux_param2}:{m_log}:{st.head_dim}:{st.rope_theta}"
             _reg_aux(i, akey, raw_b)
-        elif st.op_kind == "NORM" and (st.aux_param is not None or st.aux_param2 is not None):
-            vec_len = st.head_dim if st.head_dim > 0 else k_log
+        elif (
+            st.op_kind == "NORM"
+            or (st.op_kind == "LINEAR_FUSED" and st.pre_norm != "NONE")
+        ) and (st.aux_param is not None or st.aux_param2 is not None):
+            vec_len = st.head_dim if (st.op_kind == "NORM" and st.head_dim > 0) else k_log
             raw_b = (2 * vec_len * 4) if (st.aux_param2 is not None) else (vec_len * 4)
             akey = f"norm:{st.aux_param}:{st.aux_param2}:{vec_len}"
             _reg_aux(i, akey, raw_b)
@@ -3876,7 +4192,13 @@ def _schedule_graph_tier3(
             kh = max(1, int(st.im2col_attrs.get("kh", 1)))
             need = min(kh, 8) * in_rs + out_rs + res_rs
         elif st.op_kind == "LINEAR_FUSED":
-            need = in_rs + out_rs + res_rs
+            extra_out_rs = sum(dram_row_strides.get(et, 0) for et in st.extra_output_tensors)
+            aux_need_i = (
+                align_up(max(spec.memory.dram_min_req_bytes, aux_specs_map[step_aux_key[i]]), spec.memory.dram_align_bytes)
+                if i in step_aux_key
+                else 0
+            )
+            need = in_rs + out_rs + extra_out_rs + res_rs + aux_need_i
         elif st.op_kind == "FOCUS_S2D":
             need = 2 * in_rs + out_rs
         elif st.op_kind == "POOL2D":
@@ -3931,14 +4253,25 @@ def _schedule_graph_tier3(
 
     # Build per-step shards and L1 weight/handoff requirements.
     # CONV2D_STREAM uses HEIGHT_SHARDED (m_groups=active_tiles, n_groups=1): every tile gets ALL n_strips.
-    # LINEAR_FUSED uses WIDTH_SHARDED (m_groups=1, n_groups=active_tiles): 1x GDDR6 weight read across tiles.
+    # LINEAR_FUSED uses row-parallel BLOCK_2D (m_groups=grid_rows, n_groups=grid_cols) when DRAM-resident
+    # activations benefit from 10x row-local mcast/tilize/scatter and weights fit in 1-chunk or K-streamed L1,
+    # otherwise WIDTH_SHARDED (m_groups=1, n_groups=active_tiles) for 1x GDDR6 weight traffic on giant MLPs.
     per_step_shards: List[List[Tuple[int, int, int]]] = []
     handoff_weight_reqs: List[Tuple[int, int, int, int, int]] = []
+    step_2d_dims: List[Tuple[int, int]] = []
+    step_2d_w_buf_need: List[int] = []
     base_reuse = int(graph.metadata.get("reuse_steps", 1))
+    can_2d_grid = (
+        active_tiles == spec.grid.usable_rows * spec.grid.usable_cols
+        and spec.grid.usable_rows > 1
+        and spec.grid.usable_cols > 1
+    )
 
     for i, st in enumerate(steps):
         m_log, m_pad, k_log, k_pad, n_log, n_pad, l_fmt, l_fid, _extra_ns = step_dims[i]
         if st.op_kind == "CONV2D_STREAM":
+            step_2d_dims.append((1, active_tiles))
+            step_2d_w_buf_need.append(0)
             n_strips = n_pad // tile_d
             strip_b = spec.strip_bytes(l_fmt, k_pad)
             per_step_shards.append([(t, 0, n_strips) for t in range(active_tiles)])
@@ -3966,20 +4299,164 @@ def _schedule_graph_tier3(
             n_strips = n_pad // tile_d
             gu_mult = 2 if st.weight_param2 is not None else 1
             strip_b = spec.strip_bytes(l_fmt, k_pad) * gu_mult
-            base_s = n_strips // active_tiles
-            rem_s = n_strips % active_tiles
-            cursor_s = 0
-            max_s = 0
+            chosen_mg, chosen_ng = 1, active_tiles
+            w_buf_need_i = 0
+            if (
+                can_2d_grid
+                and st.input_tensor in dram_tensors
+                and st.output_tensor in dram_tensors
+                and all(et in dram_tensors for et in st.extra_output_tensors)
+            ):
+                h_out_i = max(1, int(st.im2col_attrs.get("h_out", m_log)))
+                w_out_i = max(1, int(st.im2col_attrs.get("w_out", 1)))
+                out_rps_list = [prelim_dram_rps.get(ot, 1) for ot in (st.output_tensor, *st.extra_output_tensors)]
+                lcm_rps_i = math.lcm(*out_rps_list) if out_rps_list else 1
+                min_rps_i = min(out_rps_list) if out_rps_list else 1
+                m_g10 = spec.grid.usable_rows
+                n_g12 = spec.grid.usable_cols
+                can_pair = (m_g10 % 2) == 0 and m_g10 >= 2
+                m_g5 = m_g10 // 2
+                n_g24 = n_g12 * 2
+                total_w_1x = n_strips * strip_b
+                kt_i = max(4, k_pad // tile_d)
+                w_face_b = 512 if l_fmt == "BF16" else (272 if l_fmt == "BFP8" else 144)
+                k_tail = kt_i % 256
+                k_tail_ok = (k_tail == 0) or (k_tail * w_face_b >= spec.memory.dram_min_req_bytes)
+
+                # Pure physics roofline comparison across (1x120), (5x24), and (10x12) BLOCK_2D:
+                # balances GDDR6 weight streaming (mg * total_w_1x) vs leader gather/mcast/barrier work (1/mg).
+                fpu_gflops = 420000.0 if (l_fid <= 1) else (210000.0 if l_fid == 2 else 140000.0)
+                k_blks_i = (kt_i + 255) // 256
+                k_blk_cap_i = 256 if kt_i > 256 else kt_i
+                has_norm_i = 1.0 if (st.pre_norm != "NONE") else 0.0
+
+                def _est_2d_ns(mg: int, ng: int, n_wc: int, w_used_est: int = 0) -> float:
+                    dram_bw = 420.0 if mg == 1 else (400.0 if mg == 5 else 390.0)
+                    t_w = (mg * total_w_1x) / dram_bw
+                    m_per_g = (m_log + mg - 1) // mg
+                    m_eff = mg * align_up(m_per_g, 8)
+                    t_fpu = (2.0 * m_eff * k_pad * n_pad * gu_mult) / fpu_gflops
+                    # Pre-norm executes across all active tiles (M / active_tiles rows/tile), invariant to mg.
+                    t_norm = ((m_log / float(max(1, active_tiles))) * (k_log * 2.0) / 0.14 * n_wc) if has_norm_i else 0.0
+                    mcast_bw = 10.0 if mg == 1 else (12.0 if mg == 5 else 26.0)
+                    t_act_in = (m_per_g * k_log * 2.0 * n_wc) / mcast_bw + t_norm
+                    out_bw = 70.0 if mg == 1 else (40.0 if mg == 5 else 35.0)
+                    t_act_out = (m_per_g * n_log * 2.0) / out_bw
+                    m_cap = min(64, max(16, (524288 // max(1, k_blk_cap_i * 64)) & ~7))
+                    if n_wc == 1 and w_used_est > 0 and 524288 > w_used_est:
+                        m_wt = min(64, ((524288 - w_used_est) // max(1, k_blk_cap_i * 32)) & ~7)
+                        if m_wt > m_cap:
+                            m_cap = m_wt
+                    n_mb = max(1, (m_per_g + m_cap - 1) // m_cap)
+                    b_ns = 26000.0 if mg == 1 else (7500.0 if mg == 5 else 3500.0)
+                    t_sync = b_ns * n_mb * n_wc * k_blks_i
+                    return t_w + t_fpu + t_act_in + t_act_out + t_sync
+
+                strips_120 = (n_strips + active_tiles - 1) // active_tiles
+                whole_120 = strips_120 * strip_b
+                n_wc_120 = 1 if whole_120 <= 655360 else ((whole_120 + 655359) // 655360)
+                best_ns = _est_2d_ns(1, active_tiles, n_wc_120, whole_120 if n_wc_120 == 1 else 0)
+
+                # Candidate A: 10x12 row-parallel BLOCK_2D (1-chunk or k-stream)
+                strips_12 = (n_strips + n_g12 - 1) // n_g12
+                whole_12 = strips_12 * strip_b
+                if (
+                    st.weight_param2 is None
+                    and m_log >= 16 * m_g10
+                    and h_out_i >= m_g10 * lcm_rps_i
+                    and lcm_rps_i <= n_g12 * min_rps_i
+                ):
+                    if whole_12 <= 626688 and total_w_1x <= 24 * 1024 * 1024:
+                        c10 = _est_2d_ns(m_g10, n_g12, 1, whole_12)
+                        if c10 < best_ns:
+                            best_ns = c10
+                            chosen_mg, chosen_ng = m_g10, n_g12
+                            w_buf_need_i = whole_12
+                    elif kt_i > 256 and k_tail_ok and total_w_1x <= 40 * 1024 * 1024:
+                        n_h_u10 = (h_out_i + lcm_rps_i - 1) // lcm_rps_i
+                        max_row_h10 = ((n_h_u10 + m_g10 - 1) // m_g10) * lcm_rps_i
+                        grp_m_est10 = align_up(max_row_h10 * w_out_i + 8, 8)
+                        acc10 = strips_12 * grp_m_est10 * 64
+                        sw10 = max(0, (626688 - acc10) // max(1, 256 * w_face_b))
+                        if sw10 >= 2:
+                            n_sw10 = (strips_12 + sw10 - 1) // sw10
+                            c10 = _est_2d_ns(m_g10, n_g12, n_sw10)
+                            if c10 < best_ns:
+                                best_ns = c10
+                                chosen_mg, chosen_ng = m_g10, n_g12
+                                w_buf_need_i = min(626688, min(strips_12, sw10) * 256 * w_face_b + acc10)
+
+                # Candidate B: 5x24 pair-row BLOCK_2D (2x less DRAM than 10x12, 5x faster act than 1x120!)
+                if (
+                    can_pair
+                    and m_log >= 8 * m_g5
+                    and h_out_i >= m_g5 * lcm_rps_i
+                    and lcm_rps_i <= n_g24 * min_rps_i
+                ):
+                    strips_24 = (n_strips + n_g24 - 1) // n_g24
+                    whole_24 = strips_24 * strip_b
+                    n_h_u5 = (h_out_i + lcm_rps_i - 1) // lcm_rps_i
+                    max_row_h5 = ((n_h_u5 + m_g5 - 1) // m_g5) * lcm_rps_i
+                    grp_m_est5 = align_up(max_row_h5 * w_out_i + 16, 8)
+                    if whole_24 <= 655360 and total_w_1x <= 24 * 1024 * 1024:
+                        c5 = _est_2d_ns(m_g5, n_g24, 1, whole_24)
+                        if c5 < best_ns:
+                            best_ns = c5
+                            chosen_mg, chosen_ng = m_g5, n_g24
+                            w_buf_need_i = whole_24
+                    elif (
+                        st.weight_param2 is None
+                        and kt_i > 256
+                        and k_tail_ok
+                        and total_w_1x <= 48 * 1024 * 1024
+                    ):
+                        acc5 = strips_24 * grp_m_est5 * 64
+                        sw5 = max(0, (655360 - acc5) // max(1, 256 * w_face_b))
+                        if sw5 >= 2:
+                            n_sw5 = (strips_24 + sw5 - 1) // sw5
+                            c5 = _est_2d_ns(m_g5, n_g24, n_sw5)
+                            if c5 < best_ns:
+                                best_ns = c5
+                                chosen_mg, chosen_ng = m_g5, n_g24
+                                w_buf_need_i = min(655360, min(strips_24, sw5) * 256 * w_face_b + acc5)
+                    elif strip_b <= 557056 and total_w_1x <= 40 * 1024 * 1024:
+                        max_ws24 = max(1, 557056 // max(1, strip_b))
+                        n_wc_24 = (strips_24 + max_ws24 - 1) // max_ws24
+                        c5 = _est_2d_ns(m_g5, n_g24, n_wc_24)
+                        if c5 < best_ns:
+                            best_ns = c5
+                            chosen_mg, chosen_ng = m_g5, n_g24
+                            w_buf_need_i = min(557056, max_ws24 * strip_b)
+
+            step_2d_dims.append((chosen_mg, chosen_ng))
+            step_2d_w_buf_need.append(w_buf_need_i)
             shards_raw: List[Tuple[int, int, int]] = []
-            for t in range(active_tiles):
-                cnt = base_s + (1 if t < rem_s else 0)
-                shards_raw.append((t, cursor_s, cnt))
-                cursor_s += cnt
-                max_s = max(max_s, cnt)
+            max_s = 0
+            if chosen_mg > 1:
+                base_s = n_strips // chosen_ng
+                rem_s = n_strips % chosen_ng
+                for mg in range(chosen_mg):
+                    cursor_s = 0
+                    for ng in range(chosen_ng):
+                        cnt = base_s + (1 if ng < rem_s else 0)
+                        shards_raw.append((mg * chosen_ng + ng, cursor_s, cnt))
+                        cursor_s += cnt
+                        max_s = max(max_s, cnt)
+            else:
+                base_s = n_strips // active_tiles
+                rem_s = n_strips % active_tiles
+                cursor_s = 0
+                for t in range(active_tiles):
+                    cnt = base_s + (1 if t < rem_s else 0)
+                    shards_raw.append((t, cursor_s, cnt))
+                    cursor_s += cnt
+                    max_s = max(max_s, cnt)
             per_step_shards.append(shards_raw)
             bias_bytes = (n_pad * 4) if (st.bias_param is not None and not st.bias_in_k) else 0
             handoff_weight_reqs.append((i, max_s * strip_b, bias_bytes, 0, base_reuse))
         else:
+            step_2d_dims.append((1, active_tiles))
+            step_2d_w_buf_need.append(0)
             per_step_shards.append([(t, 0, 0) for t in range(active_tiles)])
             handoff_weight_reqs.append((i, 0, 0, 0, base_reuse))
 
@@ -4021,10 +4498,12 @@ def _schedule_graph_tier3(
                 conv_so_bytes = max(conv_so_bytes, (n_pad // tile_d) * nt_i * tile_d * 4)
             elif st.op_kind == "LINEAR_FUSED":
                 nt_i = align_up(min(m_chunk_cap, m_pad), min_m)
-                # Cap x_tiled sizing at split-K block width (256 K-tiles = 4096) matching run_linear_tier3_ws.
-                kt_i = min(256, max(4, k_pad // tile_d))
-                lin_xt_req = max(lin_xt_req, kt_i * (nt_i // min_m) * xt_unit)
-                lin_so_strips = max(lin_so_strips, max((sc for _, _, sc in per_step_shards[i]), default=0))
+                # Size x_tiled to hold BOTH x_tiled + compact_base (2x) up to 512 KiB so HW Tensix Tilize
+                # runs at full m_chunk_cap across all K widths (including K=1152/2048/4096/16384 split-K).
+                kt_eff = min(256, max(4, k_pad // tile_d))
+                lin_xt_need = min(524288, 2 * kt_eff * (nt_i // min_m) * xt_unit)
+                lin_xt_req = max(lin_xt_req, lin_xt_need)
+                lin_so_strips = max(lin_so_strips, min(16, max((sc for _, _, sc in per_step_shards[i]), default=0)))
         fa_xt_req = 73728 if any(st.op_kind == "FLASH_ATTN" for st in steps) else 0
         exact_xt_b = max(1024, conv_xt_req, lin_xt_req, fa_xt_req)
         strip_chunk_bytes = max(1, eff_max_m * tile_d * 4)
@@ -4033,11 +4512,12 @@ def _schedule_graph_tier3(
             if conv_so_bytes > 0
             else 4
         )
-        # Ensure strip_out holds at least 32 KiB when FLASH_ATTN/LINEAR_FUSED are present so
-        # HW 32-lane SFPU Attention (6 * 32 * 64 = 12 KiB) and multi-strip linear chunks fit cleanly.
+        # Ensure strip_out holds at least 64 KiB when m_chunk_cap >= 32 (32 KiB fallback) so
+        # HW 32-lane SFPU Attention (1-shot P@V for dh<=256, bq=64) and multi-strip linear chunks fit cleanly.
         has_fa_or_lin = any(st.op_kind in ("FLASH_ATTN", "LINEAR_FUSED") for st in steps)
+        so_floor_bytes = 65536 if m_chunk_cap >= 32 else 32768
         min_so_strips = (
-            max(4, (32768 + strip_chunk_bytes - 1) // strip_chunk_bytes)
+            max(4, (so_floor_bytes + strip_chunk_bytes - 1) // strip_chunk_bytes)
             if has_fa_or_lin
             else 4
         )
@@ -4054,12 +4534,65 @@ def _schedule_graph_tier3(
                 exact_x_tiled_bytes=exact_xt_b,
             )
             # Prioritize single-chunk weight-stationary ping capacity (2 * ping >= max_tile_shard)
-            # whenever all DRAM-streamed LINEAR_FUSED layers would otherwise suffer n_w_chunks > 1.
+            # whenever DRAM-streamed LINEAR_FUSED layers (including row-parallel BLOCK_2D) fit in L1.
+            # If trimming x_tiled (keeping >= max(256 KiB, conv/fa req)) unlocks 1-chunk weight residency,
+            # trade a small slice of x_tiled to eliminate an entire second activation pass.
             avail_w_arena = spec.l1_layout_defaults["trisc0_base"] - cand_scratch.scratch_end_addr
-            max_lin_tile_w = max(
-                (w_b for idx_w, w_b, _, _, _ in handoff_weight_reqs if steps[idx_w].op_kind == "LINEAR_FUSED"),
-                default=0,
-            )
+            all_lin_w_needs = [
+                (step_2d_w_buf_need[idx_w] if step_2d_dims[idx_w][0] > 1 else w_b)
+                for idx_w, w_b, _, _, _ in handoff_weight_reqs
+                if steps[idx_w].op_kind == "LINEAR_FUSED"
+            ]
+            fa_w_needs = []
+            for idx_fa, st_fa in enumerate(steps):
+                if st_fa.op_kind != "FLASH_ATTN":
+                    continue
+                seq_q_fa = step_dims[idx_fa][0]
+                hq_fa = max(1, st_fa.num_q_heads)
+                hkv_fa = max(1, st_fa.num_kv_heads or st_fa.num_q_heads)
+                dh_fa = max(16, st_fa.head_dim)
+                d_pad_fa = align_up(dh_fa, tile_d)
+                kv_mc = align_up(64 * hkv_fa * dh_fa * 2, 64)
+                bq_fa = 64 if seq_q_fa >= 128 else (32 if seq_q_fa >= 64 else 16)
+                n_qb_fa = (seq_q_fa + bq_fa - 1) // bq_fa
+                hg_fa = max(1, min(hq_fa, active_tiles // max(1, n_qb_fa)))
+                mhc_fa = (hq_fa + hg_fa - 1) // hg_fa
+                q_loc = mhc_fa * align_up((d_pad_fa // tile_d) * bq_fa * 32, 64)
+                oa_loc = align_up(mhc_fa * bq_fa * d_pad_fa * 4, 64)
+                p_loc = align_up(mhc_fa * 4 * bq_fa * 32, 64)
+                ml_loc = align_up(mhc_fa * 4 * bq_fa * 4, 64)
+                fa_pair = 2 * kv_mc + q_loc + oa_loc + p_loc + ml_loc
+                if fa_pair <= 524288:
+                    fa_w_needs.append(fa_pair)
+                fa_qmc = 2 * kv_mc + q_loc + align_up(min(seq_q_fa, 256) * hq_fa * dh_fa * 2, 64)
+                if fa_qmc <= 491520:
+                    fa_w_needs.append(fa_qmc)
+            all_lin_w_needs.extend(fa_w_needs)
+            min_keep_xt = max(262144, conv_xt_req, fa_xt_req)
+            if exact_xt_b > min_keep_xt and all_lin_w_needs:
+                max_reclaim = exact_xt_b - min_keep_xt
+                unlockable = [
+                    n_w for n_w in all_lin_w_needs
+                    if (n_w + 8192 > avail_w_arena) and (n_w + 8192 <= avail_w_arena + max_reclaim)
+                ]
+                if unlockable:
+                    target_w = max(unlockable)
+                    need_reclaim = align_up(target_w + 8192 - avail_w_arena, 4096)
+                    trimmed_xt = exact_xt_b - need_reclaim
+                    if trimmed_xt >= min_keep_xt:
+                        cand_scratch = allocate_ssa_scratch(
+                            spec=spec,
+                            tensor_lifetimes=l1_tensor_lifetimes,
+                            max_k_padded=max_k_padded,
+                            max_m_padded=eff_max_m,
+                            max_strips_per_tile=eff_so_strips,
+                            num_steps=len(steps),
+                            fpu_dyn_bytes=tier3_staging_bytes,
+                            exact_x_tiled_bytes=trimmed_xt,
+                        )
+                        avail_w_arena = spec.l1_layout_defaults["trisc0_base"] - cand_scratch.scratch_end_addr
+            cand_w_needs = [n_w for n_w in all_lin_w_needs if n_w + 8192 <= avail_w_arena]
+            max_lin_tile_w = max(cand_w_needs, default=0)
             eff_min_ping = min_dram_ping_bytes
             if max_lin_tile_w > 2 * eff_min_ping and max_lin_tile_w + 8192 <= avail_w_arena:
                 eff_min_ping = align_up((max_lin_tile_w + 1) // 2, spec.memory.l1_align_bytes)
@@ -4163,6 +4696,7 @@ def _schedule_graph_tier3(
 
         in_slot = all_dram_slots.get(st.input_tensor)
         out_slot = dram_act_slots.get(st.output_tensor)
+        extra_out_slots = [dram_act_slots.get(et) for et in st.extra_output_tensors]
         src1_slot = all_dram_slots.get(st.src1_tensor) if st.src1_tensor else None
         src2_slot = all_dram_slots.get(st.src2_tensor) if st.src2_tensor else None
         res_slot = all_dram_slots.get(st.residual_tensor) if st.residual_tensor else None
@@ -4346,9 +4880,15 @@ def _schedule_graph_tier3(
                     "TIER3_CONV2D_STREAM_L1W" if wa.l1_pinned else "TIER3_CONV2D_STREAM_DRAMW"
                 )
             else:
-                placement_i = "WIDTH_SHARDED"
-                m_groups_i = 1
-                n_groups_i = active_tiles
+                mg_i, ng_i = step_2d_dims[i]
+                if mg_i > 1:
+                    placement_i = "BLOCK_2D"
+                    m_groups_i = mg_i
+                    n_groups_i = ng_i
+                else:
+                    placement_i = "WIDTH_SHARDED"
+                    m_groups_i = 1
+                    n_groups_i = active_tiles
                 if in_in_dram or out_in_dram:
                     template = "TIER3_LINEAR_WS_L1W" if wa.l1_pinned else "TIER3_LINEAR_WS_DRAMW"
                 else:
@@ -4406,6 +4946,23 @@ def _schedule_graph_tier3(
                     used_after=True,
                 )
             )
+            for ei, eslot in enumerate(extra_out_slots):
+                if eslot is not None:
+                    noc_transfers.append(
+                        NoCTransfer(
+                            transfer_id=f"s{i}_tier3_out{ei + 1}_write",
+                            step_idx=i,
+                            direction="WRITE",
+                            noc_id=spec.noc.write_noc,
+                            src_space="L1",
+                            dst_space="DRAM",
+                            addr=staging_l1_addr,
+                            size_bytes=eslot.row_stride,
+                            guard_kind="WR_ACK",
+                            bounded_wait=True,
+                            used_after=True,
+                        )
+                    )
             if active_tiles > 1:
                 seq_counter += 1
                 b_t3 = f"barrier_s{i}_tier3_dram_sync"
@@ -4631,6 +5188,9 @@ def _schedule_graph_tier3(
                 src1_rows=st.src1_rows,
                 src1_cols=st.src1_cols,
                 batch_views=st.batch_views,
+                extra_out_dram_bases=[es.base for es in extra_out_slots if es is not None] if out_in_dram else [],
+                extra_out_dram_row_strides=[es.row_stride for es in extra_out_slots if es is not None] if out_in_dram else [],
+                extra_out_dram_rows_per_stripe=[es.rows_per_stripe for es in extra_out_slots if es is not None] if out_in_dram else [],
             )
         )
 
@@ -4891,6 +5451,7 @@ def schedule_graph(
             precision_map=precision_map,
             force_tier3=True,
         )
+    steps = _dedup_pure_steps(steps, tensor_map, set(graph.outputs))
     steps = _fuse_horizontal_linears(steps, tensor_map, spec)
     steps = _fuse_horizontal_ropes(steps, tensor_map)
     steps = _fuse_single_consumer_norms(steps, graph)

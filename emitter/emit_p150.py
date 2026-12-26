@@ -635,6 +635,8 @@ def pack_weights_ttimg(
                     _emit(b"\x00" * pad4)
                 continue
 
+            dedup_col_2d = (lyr.op_kind == "LINEAR_FUSED" and lyr.m_groups > 1 and lyr.n_groups > 0 and len(lyr.shards) >= lyr.n_groups)
+            emit_shards = lyr.shards[: lyr.n_groups] if dedup_col_2d else lyr.shards
             _emit(struct.pack(
                 "<IIIIII",
                 lyr.step_idx,
@@ -642,18 +644,19 @@ def pack_weights_ttimg(
                 len(b_bytes),
                 lyr.aux_l1_addr,
                 len(aux_bytes),
-                len(lyr.shards),
+                len(emit_shards),
             ))
             _emit(b_bytes)
             _emit(aux_bytes)
 
-            for sh in lyr.shards:
+            for sh in emit_shards:
                 slice_strips = strips[sh.strip_start : sh.strip_start + sh.strip_count] if sh.strip_count > 0 else []
                 raw_len = sum(len(s) for s in slice_strips)
                 pad4 = (4 - (raw_len & 3)) & 3
+                emit_tid = (sh.tile_idx | 0x80000000) if dedup_col_2d else sh.tile_idx
                 _emit(struct.pack(
                     "<IIIII",
-                    sh.tile_idx,
+                    emit_tid,
                     sh.strip_start,
                     sh.strip_count,
                     sh.pin_l1_addr,
@@ -967,6 +970,7 @@ def generate_schedule_header(
             "    uint32_t src1_cols;",
             "    uint32_t batch_views;",
             "    uint32_t transpose_in_shape[4];",
+            "    uint32_t extra_out_dram_base[3];",
         ])
     lines.extend([
         "    uint32_t k_logical;",
@@ -995,6 +999,8 @@ def generate_schedule_header(
             "    uint16_t res_rows_per_stripe;",
             "    uint16_t src2_row_stride_64b;",
             "    uint16_t src2_rows_per_stripe;",
+            "    uint16_t extra_out_row_stride_64b[3];",
+            "    uint16_t extra_out_rows_per_stripe[3];",
         ])
     lines.extend([
         "    uint8_t op_kind;",
@@ -1048,6 +1054,9 @@ def generate_schedule_header(
             "    inline uint32_t src1_row_stride() const { return uint32_t(src1_row_stride_64b) << 6; }",
             "    inline uint32_t res_row_stride() const { return uint32_t(res_row_stride_64b) << 6; }",
             "    inline uint32_t src2_row_stride() const { return uint32_t(src2_row_stride_64b) << 6; }",
+            "    inline uint32_t branch_out_dram_base(uint32_t b) const { return (b == 0u) ? out_dram_base : extra_out_dram_base[b - 1u]; }",
+            "    inline uint32_t branch_out_row_stride(uint32_t b) const { return uint32_t((b == 0u) ? out_row_stride_64b : extra_out_row_stride_64b[b - 1u]) << 6; }",
+            "    inline uint32_t branch_out_rps(uint32_t b) const { return (b == 0u) ? uint32_t(out_rows_per_stripe) : uint32_t(extra_out_rows_per_stripe[b - 1u]); }",
         ])
     lines.extend([
         "};",
@@ -1082,6 +1091,18 @@ def generate_schedule_header(
         f"#define AT_MODEL_HAS_EXT_OPS {1 if has_ext_ops else 0}u",
         f"#define AT_MODEL_HAS_DRAM_EXT_OPS {1 if has_dram_ext_ops else 0}u",
         f"#define AT_MODEL_HAS_TIER3_ACT {1 if has_tier3_act else 0}u",
+        f"#define AT_MODEL_ALL_DRAM_ACTS {1 if (has_tier3_act and len(schedule.layers) > 0 and all(bool(l.in_in_dram) and bool(l.out_in_dram) for l in schedule.layers)) else 0}u",
+        f"#define AT_MODEL_HAS_2D_LINEAR {1 if any(l.op_kind == 'LINEAR_FUSED' and int(l.m_groups) > 1 for l in schedule.layers) else 0}u",
+        f"#define AT_MODEL_HAS_SPLIT_K_LINEAR {1 if any(l.op_kind == 'LINEAR_FUSED' and int(l.k_padded) > 4096 for l in schedule.layers) else 0}u",
+        f"#define AT_MODEL_HAS_FA_GRP_SPLIT {1 if any(l.op_kind == 'FLASH_ATTN' and (not bool(l.causal)) and int(l.m_logical) <= 64 for l in schedule.layers) else 0}u",
+        f"#define AT_MODEL_HAS_FA_SPLIT2 {1 if any(l.op_kind == 'FLASH_ATTN' and (not bool(l.causal)) and max(int(l.src1_rows), int(l.k_logical), int(l.m_logical)) >= 256 and ((int(l.m_logical) + 63) // 64) * min(max(1, int(l.num_q_heads or 1)), max(1, schedule.active_tiles // max(1, (int(l.m_logical) + 63) // 64))) * 2 <= schedule.active_tiles for l in schedule.layers) else 0}u",
+        f"#define AT_MODEL_HAS_FA_HEAD_LOCAL {1 if any(l.op_kind == 'FLASH_ATTN' and int(l.num_kv_heads or l.num_q_heads or 0) >= 4 for l in schedule.layers) else 0}u",
+        f"#define AT_MODEL_HAS_FA_CAUSAL {1 if any(l.op_kind == 'FLASH_ATTN' and bool(l.causal) for l in schedule.layers) else 0}u",
+        f"#define AT_MODEL_ALL_FA_MCAST {1 if (schedule.active_tiles > 1 and any(l.op_kind == 'FLASH_ATTN' for l in schedule.layers) and all(bool(l.in_in_dram) and bool(l.src1_in_dram) and bool(l.src2_in_dram) and bool(l.out_in_dram) and 0 < int(l.head_dim or 0) <= 256 and max(int(l.src1_rows), int(l.k_logical), int(l.m_logical)) >= 16 and (int(l.num_kv_heads or l.num_q_heads or 1) * int(l.head_dim or 0) * 2) % 16 == 0 and (int(l.head_dim or 0) * 2) % 16 == 0 and bool(l.attn_fpu) for l in schedule.layers if l.op_kind == 'FLASH_ATTN')) else 0}u",
+        f"#define AT_MODEL_HAS_GU_LINEAR {1 if any(l.op_kind == 'LINEAR_FUSED' and l.weight_param2 is not None for l in schedule.layers) else 0}u",
+        f"#define AT_MODEL_HAS_MULTI_OUT_LINEAR {1 if any(l.op_kind == 'LINEAR_FUSED' and len(l.extra_output_tensors) > 0 for l in schedule.layers) else 0}u",
+        f"#define AT_MODEL_HAS_CONCAT_M {1 if any(l.op_kind == 'GATED_ACT' and l.gated_mode == 'CONCAT_M' for l in schedule.layers) else 0}u",
+        f"#define AT_MODEL_HAS_ND_BCAST {1 if any(l.op_kind == 'GATED_ACT' and int(l.slice_start) == 1 for l in schedule.layers) else 0}u",
         f"#define AT_MODEL_TIER3_SPLIT_BUF {tier3_split_buf}u",
         f"#define AT_MODEL_INPUT_IN_DRAM {1 if in_in_dram else 0}u",
         f"#define AT_MODEL_OUTPUT_IN_DRAM {1 if out_in_dram else 0}u",
@@ -1139,6 +1160,8 @@ def generate_schedule_header(
         f"static constexpr uint32_t AT_MODEL_DRAM_PING_B = 0x{dram_ping_b:08x}u;",
         f"static constexpr uint32_t AT_MODEL_DRAM_PING_BYTES = {dram_ping_bytes}u;",
         f"static constexpr uint32_t AT_MODEL_ACTIVE_TILES = {schedule.active_tiles}u;",
+        f"static constexpr uint32_t AT_MODEL_GRID_ROWS = {spec.grid.usable_rows}u;",
+        f"static constexpr uint32_t AT_MODEL_GRID_COLS = {spec.grid.usable_cols}u;",
         f"#define AT_MODEL_HAS_TOPO_DRAM_MAP {1 if has_topo_dram else 0}u",
         f"[[maybe_unused]] static constexpr uint8_t AT_MODEL_DRAM_CH[AT_MODEL_ACTIVE_TILES] = {{{ch_init}}};",
         f"[[maybe_unused]] static constexpr uint8_t AT_MODEL_DRAM_SLOT[AT_MODEL_ACTIVE_TILES] = {{{slot_init}}};",
@@ -1329,7 +1352,10 @@ def generate_schedule_header(
 
             dh_v = max(1, int(_get_field_any(lyr, ("conv_dh", "im2col_dh", "dilation_h"), 1)))
             dw_v = max(1, int(_get_field_any(lyr, ("conv_dw", "im2col_dw", "dilation_w"), 1)))
-            for label, st_v in (("in", i_st), ("out", o_st), ("src1", s1_st), ("src2", s2_st), ("res", r_st)):
+            ex_ob = ([int(x) for x in (getattr(lyr, "extra_out_dram_bases", []) or [])] + [0, 0, 0])[:3]
+            ex_ost = ([int(x) for x in (getattr(lyr, "extra_out_dram_row_strides", []) or [])] + [0, 0, 0])[:3]
+            ex_orps = ([int(x) for x in (getattr(lyr, "extra_out_dram_rows_per_stripe", []) or [])] + [1, 1, 1])[:3]
+            for label, st_v in (("in", i_st), ("out", o_st), ("src1", s1_st), ("src2", s2_st), ("res", r_st), ("ex0", ex_ost[0]), ("ex1", ex_ost[1]), ("ex2", ex_ost[2])):
                 assert (st_v >> 6) <= 0xFFFF, f"step {lyr.step_idx} {label}_row_stride {st_v} exceeds uint16_t*64"
             t3_u32 = (
                 f"0x{i_base:08x}u, 0x{o_base:08x}u, 0x{s1_base:08x}u, 0x{r_base:08x}u, "
@@ -1338,11 +1364,14 @@ def generate_schedule_header(
                 f"{sl_start}u, {sl_len}u, {sl_rows}u, {sl_cols}u, "
                 f"{s1_rows}u, {s1_cols}u, {b_views}u, "
                 f"{{{tshape4[0]}u, {tshape4[1]}u, {tshape4[2]}u, {tshape4[3]}u}}, "
+                f"{{0x{ex_ob[0]:08x}u, 0x{ex_ob[1]:08x}u, 0x{ex_ob[2]:08x}u}}, "
             )
             t3_u16 = (
                 f"{i_st >> 6}u, {o_st >> 6}u, {s1_st >> 6}u, {r_st >> 6}u, "
                 f"{i_rps}u, {o_rps}u, {s1_rps}u, {r_rps}u, "
                 f"{s2_st >> 6}u, {s2_rps}u, "
+                f"{{{ex_ost[0] >> 6}u, {ex_ost[1] >> 6}u, {ex_ost[2] >> 6}u}}, "
+                f"{{{ex_orps[0]}u, {ex_orps[1]}u, {ex_orps[2]}u}}, "
             )
             t3_u8 = (
                 f", {1 if i_dr else 0}u, {1 if o_dr else 0}u, {1 if s1_dr else 0}u, {1 if r_dr else 0}u, "
@@ -1414,9 +1443,9 @@ def generate_schedule_header(
     lines.append("#endif")
     lines.append("")
     if layers_in_dram:
-        lines.append('static_assert(sizeof(AtLayerDesc) <= 320u && (sizeof(AtLayerDesc) & 63u) == 0u, "AtLayerDesc 64B stride for DRAM streaming");')
+        lines.append('static_assert(sizeof(AtLayerDesc) <= 384u && (sizeof(AtLayerDesc) & 63u) == 0u, "AtLayerDesc 64B stride for DRAM streaming");')
     elif has_tier3_act:
-        lines.append('static_assert(sizeof(AtLayerDesc) <= 300u, "AtLayerDesc exceeds 300 B");')
+        lines.append('static_assert(sizeof(AtLayerDesc) <= 384u, "AtLayerDesc exceeds 384 B");')
     else:
         lines.append('static_assert(sizeof(AtLayerDesc) <= 184u, "AtLayerDesc exceeds 184 B");')
     lines.append('static_assert(AT_MODEL_NUM_LAYERS > 0u, "model must have at least one step");')
@@ -1452,8 +1481,50 @@ def generate_host_runner_cpp(schedule: ATSchedule) -> str:
 #include <string>
 #include <unordered_map>
 #include <vector>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace {
+
+static inline void at_bh_pack_bf16_row(uint16_t *dst16, const float *srcf, size_t n) {
+    size_t i = 0;
+#if defined(__AVX2__)
+    const __m256i v_abs_mask = _mm256_set1_epi32(0x7FFFFFFF);
+    const __m256i v_sgn_mask = _mm256_set1_epi32(int(0x80000000u));
+    const __m256i v_inf = _mm256_set1_epi32(0x7F800000);
+    const __m256i v_round = _mm256_set1_epi32(0x8000);
+    const __m256i v_m15 = _mm256_set1_epi32(0x7FFF);
+    const __m256i v_min_norm = _mm256_set1_epi32(0x80);
+    for (; i + 8 <= n; i += 8) {
+        __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(srcf + i));
+        const __m256i abs_v = _mm256_and_si256(v, v_abs_mask);
+        const __m256i nan_m = _mm256_cmpgt_epi32(abs_v, v_inf);
+        const __m256i clamped = _mm256_or_si256(_mm256_and_si256(v, v_sgn_mask), v_inf);
+        v = _mm256_blendv_epi8(v, clamped, nan_m);
+        __m256i r = _mm256_srli_epi32(_mm256_add_epi32(v, v_round), 16);
+        const __m256i sub_m = _mm256_cmpgt_epi32(v_min_norm, _mm256_and_si256(r, v_m15));
+        r = _mm256_andnot_si256(sub_m, r);
+        const __m256i p = _mm256_packus_epi32(r, r);
+        const __m128i lo = _mm256_castsi256_si128(p);
+        const __m128i hi = _mm256_extracti128_si256(p, 1);
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(dst16 + i), _mm_unpacklo_epi64(lo, hi));
+    }
+#endif
+    for (; i < n; ++i) dst16[i] = at_bh_pack_bf16(srcf[i]);
+}
+
+static inline void at_bf16_to_f32_row(float *dstf, const uint16_t *src16, size_t n) {
+    size_t i = 0;
+#if defined(__AVX2__)
+    for (; i + 8 <= n; i += 8) {
+        const __m128i b8 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src16 + i));
+        const __m256i f8 = _mm256_slli_epi32(_mm256_cvtepu16_epi32(b8), 16);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dstf + i), f8);
+    }
+#endif
+    for (; i < n; ++i) dstf[i] = at_bf16_to_f32(src16[i]);
+}
 
 constexpr uint8_t brisc_image[] = {
 #include "brisc_auturbo.inc"
@@ -1744,7 +1815,9 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
                 const bool has_res = res_dram || (lyr.residual_l1_addr != 0u);
                 const bool is_gu = (lyr.activation == AT_ACT_SWIGLU_GU || lyr.activation == AT_ACT_GEGLU_GU ||
                                     lyr.activation >= AT_ACT_CUSTOM_DUAL_BASE);
-                const bool split_k = (kt > 256u) && (kt * 8u * 32u > AT_MODEL_X_TILED_BYTES);
+                const bool split_k = (kt > 256u) &&
+                                     ((kt * 8u * 32u > AT_MODEL_X_TILED_BYTES) ||
+                                      (in_dram && kt * 16u * 64u > AT_MODEL_X_TILED_BYTES));
                 const bool hw_sfpu_act = (!split_k) && (lyr.bias_l1_addr == 0u) && (lyr.post_res_act == 0u) &&
                                          (lyr.activation != AT_ACT_NONE);
                 const uint16_t *in_bf16 = in_dram ? dram_act_store.at(lyr.in_dram_base).data() : nullptr;
@@ -1927,12 +2000,41 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
                                     v = q4_add(v, rv);
                                 }
                                 if (lyr.post_res_act != 0u) v = at_apply_activation(v, lyr.activation);
-                                out_f32[off] = v;
+                                if (lyr.out_count > 1u) {
+                                    uint32_t b = 0u, base_s = 0u;
+                                    while (b + 1u < lyr.out_count && g_s >= lyr.out_strip_end[b]) {
+                                        base_s = lyr.out_strip_end[b];
+                                        ++b;
+                                    }
+                                    const uint32_t dst_col = (g_s - base_s) * 16u + i;
+                                    if (dst_col < lyr.out_n_logical[b]) {
+                                        l1_f32(lyr.out_l1_addrs[b])[size_t(r) * lyr.out_n_logical[b] + dst_col] = v;
+                                    }
+                                } else {
+                                    out_f32[off] = v;
+                                }
                             }
                         }
                     }
                 }
-                if (out_dram) dram_act_store[lyr.out_dram_base] = std::move(out_bf16);
+                if (out_dram) {
+                    if (lyr.out_count > 1u) {
+                        uint32_t col_off = 0u;
+                        for (uint32_t b = 0u; b < lyr.out_count; ++b) {
+                            const uint32_t bn = lyr.out_n_logical[b];
+                            std::vector<uint16_t> b_buf(size_t(m_log) * bn, 0u);
+                            for (uint32_t r = 0u; r < m_log; ++r) {
+                                std::memcpy(b_buf.data() + size_t(r) * bn,
+                                            out_bf16.data() + size_t(r) * n_log + col_off,
+                                            size_t(bn) * 2u);
+                            }
+                            dram_act_store[lyr.branch_out_dram_base(b)] = std::move(b_buf);
+                            col_off += bn;
+                        }
+                    } else {
+                        dram_act_store[lyr.out_dram_base] = std::move(out_bf16);
+                    }
+                }
             } else if (lyr.op_kind == AT_KOP_FLASH_ATTN) {
                 const uint32_t seq_q = lyr.m_logical;
                 const uint32_t seq_kv = (lyr.src1_rows > 0u)
@@ -1968,6 +2070,170 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
                 const bool use_hw_sfpu = fpu_ok && (lyr.attn_fpu != 0u) && (AT_MODEL_STRIP_OUT_BYTES >= 6u * 8u * 64u);
                 const uint32_t scale_bits = q4_bits(scale);
 
+                // Mirror exact BRISC run_flash_attn_tier3_mcast geometry for bit-exact HW AXPBY & FlashDecoding!
+                bool mcast_ok = false;
+                uint32_t kv_splits = 1u;
+                if (fpu_ok && q_dram && k_dram && v_dram && out_dram && AT_MODEL_ACTIVE_TILES > 1u &&
+                    lyr.src1_dram_base != 0u && lyr.src2_dram_base != 0u) {
+                    const uint32_t kv_row_bytes = kv_row_elems * 2u;
+                    const uint32_t dh_bytes = dh * 2u;
+                    const uint32_t out_rps_m = lyr.out_rows_per_stripe ? lyr.out_rows_per_stripe : 1u;
+                    const uint32_t out_stride_m = lyr.out_row_stride();
+                    const uint32_t q_stride_m = lyr.in_row_stride();
+                    const uint32_t k_stride_m = lyr.src1_row_stride();
+                    const uint32_t v_stride_m = lyr.src2_row_stride();
+                    uint32_t max_in_s = q_stride_m;
+                    if (k_stride_m > max_in_s) max_in_s = k_stride_m;
+                    if (v_stride_m > max_in_s) max_in_s = v_stride_m;
+                    const uint32_t t3_in_b_m = (AT_MODEL_TIER3_BUF_BYTES > out_stride_m) ? (AT_MODEL_TIER3_BUF_BYTES - out_stride_m) : 0u;
+                    uint32_t w_buf_cap_m = (AT_MODEL_DRAM_PING_B == AT_MODEL_DRAM_PING_A + AT_MODEL_DRAM_PING_BYTES)
+                                               ? (2u * AT_MODEL_DRAM_PING_BYTES)
+                                               : AT_MODEL_DRAM_PING_BYTES;
+                    if (AT_MODEL_X_TILED_BYTES > w_buf_cap_m) w_buf_cap_m = AT_MODEL_X_TILED_BYTES;
+                    const uint32_t so_need_mult_m = use_hw_sfpu ? 6u : 4u;
+                    const uint32_t kv_mc_sz = ((64u * kv_row_bytes + 63u) & ~63u);
+                    const uint32_t head_blk_sz_m = ((64u * dh_bytes + 63u) & ~63u);
+                    const uint32_t n_kv_blks_m = (seq_kv + 63u) >> 6;
+                    const bool full_grid_m = (AT_MODEL_GRID_ROWS >= 2u) && (AT_MODEL_GRID_COLS >= 2u) &&
+                                             (AT_MODEL_ACTIVE_TILES == AT_MODEL_GRID_ROWS * AT_MODEL_GRID_COLS);
+                    if (((kv_row_bytes & 15u) == 0u) && ((dh_bytes & 15u) == 0u) &&
+                        (t3_in_b_m >= max_in_s) && (w_buf_cap_m > 0u)) {
+                        uint32_t kv_split_mode_m = 0u;
+                        auto calc_mk_m = [&](uint32_t hg_c) -> uint32_t {
+                            uint32_t mk = 0u;
+                            for (uint32_t hg = 0u; hg < hg_c; ++hg) {
+                                const uint32_t h0 = (hg * hq) / hg_c;
+                                const uint32_t h1 = ((hg + 1u) * hq) / hg_c;
+                                if (h1 <= h0) continue;
+                                const uint32_t kh0 = (h0 * hkv) / hq;
+                                const uint32_t kh1 = ((h1 - 1u) * hkv) / hq + 1u;
+                                if (kh1 - kh0 > mk) mk = kh1 - kh0;
+                            }
+                            return mk ? mk : 1u;
+                        };
+                        auto try_grp_m = [&](uint32_t mode_id, uint32_t grp_sz, uint32_t max_s, uint32_t cand_bq) -> bool {
+                            if (so_need_mult_m * cand_bq * 64u > AT_MODEL_STRIP_OUT_BYTES ||
+                                (out_rps_m > 1u && (cand_bq % out_rps_m) != 0u)) return false;
+                            const uint32_t n_qb_c = (seq_q + cand_bq - 1u) / cand_bq;
+                            if (n_qb_c == 0u || n_qb_c > grp_sz) return false;
+                            const uint32_t max_hg = grp_sz / n_qb_c;
+                            if (max_hg == 0u) return false;
+                            const uint32_t mhc_c = (hq + max_hg - 1u) / max_hg;
+                            const uint32_t hg_c = (hq + mhc_c - 1u) / mhc_c;
+                            if (hg_c == 0u || hg_c > max_hg) return false;
+                            const uint32_t qhs_c = ((dh_kt * cand_bq * 32u + 63u) & ~63u);
+                            const uint32_t qsz_c = mhc_c * qhs_c;
+                            const uint32_t osz_c = ((mhc_c * cand_bq * d_pad * 4u + 63u) & ~63u);
+                            const uint32_t psz_c = ((mhc_c * 4u * cand_bq * 16u * 2u + 63u) & ~63u);
+                            const uint32_t msz_c = ((mhc_c * 4u * cand_bq * 4u + 63u) & ~63u);
+                            const bool hl_ok_c = (hkv >= 4u && hkv <= 64u && hg_c <= 64u);
+                            const uint32_t mk_c = hl_ok_c ? calc_mk_m(hg_c) : hkv;
+                            const uint32_t kv_need_c =
+                                (hl_ok_c && (2u * mk_c * head_blk_sz_m < 2u * kv_mc_sz))
+                                    ? (2u * mk_c * head_blk_sz_m)
+                                    : (2u * kv_mc_sz);
+                            const uint32_t tot_c = kv_need_c + qsz_c + osz_c + psz_c + msz_c;
+                            const uint32_t rx_dead_c = kv_need_c + qsz_c;
+                            const uint32_t rx_cap_c = (rx_dead_c > 49152u) ? rx_dead_c : 49152u;
+                            if (tot_c > w_buf_cap_m || osz_c + msz_c > rx_cap_c) return false;
+                            kv_split_mode_m = mode_id;
+                            kv_splits = (max_s < n_kv_blks_m) ? max_s : n_kv_blks_m;
+                            mcast_ok = true;
+                            return true;
+                        };
+                        if (use_hw_sfpu && (!causal) && full_grid_m && seq_q <= 64u && n_kv_blks_m >= 4u) {
+                            const uint32_t half_r_m = AT_MODEL_GRID_ROWS >> 1;
+                            const uint32_t b2_m = (n_kv_blks_m + AT_MODEL_GRID_ROWS - 1u) / AT_MODEL_GRID_ROWS;
+                            const uint32_t b3_m = (half_r_m > 0u) ? ((n_kv_blks_m + half_r_m - 1u) / half_r_m) : n_kv_blks_m;
+                            const uint32_t mhc2_m = (hq + AT_MODEL_GRID_COLS - 1u) / AT_MODEL_GRID_COLS;
+                            const uint32_t mhc3_64_m = (hq + 2u * AT_MODEL_GRID_COLS - 1u) / (2u * AT_MODEL_GRID_COLS);
+                            if (seq_q <= 32u) {
+                                try_grp_m(2u, AT_MODEL_GRID_COLS, AT_MODEL_GRID_ROWS, 32u);
+                            } else if (b2_m == 1u && b3_m > 1u && b2_m * mhc2_m < b3_m * mhc3_64_m) {
+                                try_grp_m(2u, AT_MODEL_GRID_COLS, AT_MODEL_GRID_ROWS, 64u);
+                            }
+                            if (kv_split_mode_m == 0u && ((AT_MODEL_GRID_ROWS & 1u) == 0u) && AT_MODEL_GRID_ROWS >= 4u) {
+                                if (seq_q > 32u && hq <= AT_MODEL_GRID_COLS) {
+                                    try_grp_m(3u, 2u * AT_MODEL_GRID_COLS, half_r_m, 32u);
+                                }
+                                if (kv_split_mode_m == 0u && n_kv_blks_m >= 6u) {
+                                    try_grp_m(3u, 2u * AT_MODEL_GRID_COLS, half_r_m, 64u);
+                                }
+                            }
+                            if (kv_split_mode_m == 0u) {
+                                try_grp_m(2u, AT_MODEL_GRID_COLS, AT_MODEL_GRID_ROWS, 64u);
+                            }
+                        }
+                        if (kv_split_mode_m == 0u) {
+                            uint32_t bq_step_m = (seq_q >= 128u) ? 64u : ((seq_q >= 64u) ? 32u : 16u);
+                            if (so_need_mult_m * bq_step_m * 64u > AT_MODEL_STRIP_OUT_BYTES || (out_rps_m > 1u && (bq_step_m % out_rps_m) != 0u)) bq_step_m = 32u;
+                            if (so_need_mult_m * bq_step_m * 64u > AT_MODEL_STRIP_OUT_BYTES || (out_rps_m > 1u && (bq_step_m % out_rps_m) != 0u)) bq_step_m = 16u;
+                            if (so_need_mult_m * bq_step_m * 64u > AT_MODEL_STRIP_OUT_BYTES || (out_rps_m > 1u && (bq_step_m % out_rps_m) != 0u)) bq_step_m = 8u;
+                            if ((so_need_mult_m * bq_step_m * 64u <= AT_MODEL_STRIP_OUT_BYTES) &&
+                                (out_rps_m == 1u || (bq_step_m % out_rps_m) == 0u)) {
+                                while (bq_step_m > 8u) {
+                                    const uint32_t nb = bq_step_m >> 1;
+                                    if (out_rps_m > 1u && (nb % out_rps_m) != 0u) break;
+                                    const uint32_t n_qb_cur = (seq_q + bq_step_m - 1u) / bq_step_m;
+                                    const uint32_t n_qb_next = (seq_q + nb - 1u) / nb;
+                                    if (n_qb_next > AT_MODEL_ACTIVE_TILES) break;
+                                    uint32_t hg_cur = (n_qb_cur > 0u) ? (AT_MODEL_ACTIVE_TILES / n_qb_cur) : 1u;
+                                    if (hg_cur > hq) hg_cur = hq;
+                                    uint32_t hg_next = (n_qb_next > 0u) ? (AT_MODEL_ACTIVE_TILES / n_qb_next) : 1u;
+                                    if (hg_next > hq) hg_next = hq;
+                                    const uint32_t mhc_cur = (hq + hg_cur - 1u) / hg_cur;
+                                    const uint32_t mhc_next = (hq + hg_next - 1u) / hg_next;
+                                    if ((n_qb_next * hq <= AT_MODEL_ACTIVE_TILES) ||
+                                        (mhc_next * nb < mhc_cur * bq_step_m && mhc_next <= mhc_cur + 1u)) {
+                                        bq_step_m = nb;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                const uint32_t n_qb_m = (seq_q + bq_step_m - 1u) / bq_step_m;
+                                uint32_t hg_m = (n_qb_m > 0u) ? (AT_MODEL_ACTIVE_TILES / n_qb_m) : 1u;
+                                if (hg_m < 1u) hg_m = 1u;
+                                if (hg_m > hq) hg_m = hq;
+                                uint32_t q_sz_m = 0u, o_acc_sz_m = 0u, ml_sz_m = 0u, total_w_m = 0u;
+                                while (true) {
+                                    const uint32_t max_hc_m = (hq + hg_m - 1u) / hg_m;
+                                    const uint32_t q_hs_m = ((dh_kt * bq_step_m * 32u + 63u) & ~63u);
+                                    q_sz_m = max_hc_m * q_hs_m;
+                                    o_acc_sz_m = ((max_hc_m * bq_step_m * d_pad * 4u + 63u) & ~63u);
+                                    const uint32_t p_sz_m = ((max_hc_m * 4u * bq_step_m * 16u * 2u + 63u) & ~63u);
+                                    ml_sz_m = ((max_hc_m * 4u * bq_step_m * 4u + 63u) & ~63u);
+                                    total_w_m = kv_mc_sz + q_sz_m + o_acc_sz_m + p_sz_m + ml_sz_m;
+                                    if (total_w_m <= w_buf_cap_m) { mcast_ok = true; break; }
+                                    if (hg_m >= hq || hg_m >= AT_MODEL_ACTIVE_TILES) {
+                                        if (bq_step_m > 8u) {
+                                            const uint32_t nb = bq_step_m >> 1;
+                                            if (out_rps_m == 1u || (nb % out_rps_m) == 0u) {
+                                                bq_step_m = nb;
+                                                const uint32_t nqn = (seq_q + bq_step_m - 1u) / bq_step_m;
+                                                hg_m = (nqn > 0u) ? (AT_MODEL_ACTIVE_TILES / nqn) : 1u;
+                                                if (hg_m < 1u) hg_m = 1u;
+                                                if (hg_m > hq) hg_m = hq;
+                                                continue;
+                                            }
+                                        }
+                                        break;
+                                    }
+                                    ++hg_m;
+                                }
+                                if (mcast_ok) {
+                                    const uint32_t n_qb_e = (seq_q + bq_step_m - 1u) / bq_step_m;
+                                    const uint32_t n_base_m = n_qb_e * hg_m;
+                                    const uint32_t rx_cap_2 = (4u * kv_mc_sz + q_sz_m > 49152u) ? (4u * kv_mc_sz + q_sz_m) : 49152u;
+                                    if ((!causal) && (seq_kv >= 256u) && (n_base_m * 2u <= AT_MODEL_ACTIVE_TILES) &&
+                                        (o_acc_sz_m + ml_sz_m <= rx_cap_2) && (total_w_m + 3u * kv_mc_sz <= w_buf_cap_m)) {
+                                        kv_splits = 2u;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (fpu_ok) {
 #pragma omp parallel for schedule(static) if (hq * seq_q >= 16u)
                     for (uint32_t task = 0u; task < hq * seq_q; ++task) {
@@ -1979,129 +2245,185 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
                             const size_t qo = size_t(qi) * q_row_elems + qh * dh + d;
                             q_row[d] = q_dram ? q16[qo] : at_pack_bf16(q32[qo]);
                         }
-                        std::vector<float> o_acc(d_pad, 0.0f);
-                        float m_acc = -1.0e30f;
-                        float l_acc = 0.0f;
                         const uint32_t lim = causal ? ((qi + 1u < seq_kv) ? (qi + 1u) : seq_kv) : seq_kv;
                         uint32_t a_face[16][16];
                         uint32_t b_row[16];
-                        for (uint32_t kb = 0u; kb < lim; kb += 64u) {
-                            const uint32_t vk = (lim - kb < 64u) ? (lim - kb) : 64u;
-                            const uint32_t k_strips = (vk + 15u) >> 4;
-                            const bool full_unmasked =
-                                use_hw_sfpu && (vk == 64u || (!causal && (vk & 15u) == 0u)) &&
-                                (!causal || (kb + 64u <= qi));
-                            std::vector<uint16_t> kw(size_t(k_strips) * dh_kt * 256u, 0u);
-                            for (uint32_t n = 0u; n < vk; ++n) {
-                                const uint32_t ks = n >> 4;
-                                const uint32_t n_loc = n & 15u;
-                                const size_t ko_base = size_t(kb + n) * kv_row_elems + kvh * dh;
-                                for (uint32_t d = 0u; d < dh; ++d) {
-                                    kw[((ks * dh_kt + (d >> 4)) << 8) + ((d & 15u) << 4) + n_loc] =
-                                        k_dram ? k16[ko_base + d] : at_pack_bf16(k32[ko_base + d]);
+                        auto run_kv_range = [&](uint32_t kb_start, uint32_t kb_end, std::vector<float> &oa_out, float &m_out, float &l_out) {
+                            oa_out.assign(d_pad, 0.0f);
+                            m_out = -1.0e30f;
+                            l_out = 0.0f;
+                            for (uint32_t kb = kb_start; kb < kb_end; kb += 64u) {
+                                const bool is_first = (kb == kb_start);
+                                const uint32_t vk = (kb_end - kb < 64u) ? (kb_end - kb) : 64u;
+                                const uint32_t k_valid_hw = (seq_kv - kb < 64u) ? (seq_kv - kb) : 64u;
+                                const uint32_t k_strips = (vk + 15u) >> 4;
+                                const uint32_t k_strips_hw = (k_valid_hw + 15u) >> 4;
+                                const bool full_unmasked =
+                                    use_hw_sfpu && (vk == 64u || (!causal && (vk & 15u) == 0u)) &&
+                                    (!causal || (kb + 64u <= qi));
+                                const bool hw_masked_softmax = mcast_ok && use_hw_sfpu && (!full_unmasked);
+                                const uint32_t eff_k_strips = hw_masked_softmax ? k_strips_hw : k_strips;
+                                const uint32_t eff_kv_pack = hw_masked_softmax ? k_valid_hw : vk;
+                                std::vector<uint16_t> kw(size_t(eff_k_strips) * dh_kt * 256u, 0u);
+                                for (uint32_t n = 0u; n < eff_kv_pack; ++n) {
+                                    const uint32_t ks = n >> 4;
+                                    const uint32_t n_loc = n & 15u;
+                                    const size_t ko_base = size_t(kb + n) * kv_row_elems + kvh * dh;
+                                    for (uint32_t d = 0u; d < dh; ++d) {
+                                        kw[((ks * dh_kt + (d >> 4)) << 8) + ((d & 15u) << 4) + n_loc] =
+                                            k_dram ? k16[ko_base + d] : at_pack_bf16(k32[ko_base + d]);
+                                    }
                                 }
-                            }
-                            float mb = -1.0e30f;
-                            float lb = 0.0f;
-                            uint16_t p_row[64] = {};
-                            if (full_unmasked) {
-                                uint32_t s_bits[64] = {};
-                                for (uint32_t ks = 0u; ks < k_strips; ++ks) {
-                                    const uint8_t *strip = reinterpret_cast<const uint8_t *>(kw.data() + size_t(ks) * dh_kt * 256u);
+                                float mb = -1.0e30f;
+                                float lb = 0.0f;
+                                uint16_t p_row[64] = {};
+                                if (full_unmasked || hw_masked_softmax) {
+                                    uint32_t s_bits[64] = {};
+                                    for (uint32_t ks = 0u; ks < eff_k_strips; ++ks) {
+                                        const uint8_t *strip = reinterpret_cast<const uint8_t *>(kw.data() + size_t(ks) * dh_kt * 256u);
+                                        uint32_t dst[16] = {};
+                                        for (uint32_t k = 0u; k < dh_kt; ++k) {
+                                            unpack_strip_face_srca(strip, dh_kt, k, AT_FMT_BF16, a_face);
+                                            for (uint32_t i = 0u; i < 16u; ++i) b_row[i] = uint32_t(q_row[k * 16u + i]) << 3;
+                                            for (uint32_t ph = 0u; ph < 2u; ++ph) tt_mvmul_row_phase(a_face, b_row, ph, dst);
+                                        }
+                                        for (uint32_t i = 0u; i < 16u; ++i) {
+                                            const uint32_t ci = ks * 16u + i;
+                                            const uint32_t raw_bits = (hw_masked_softmax && ci >= vk) ? 0xE0AD78ECu : dst[i];
+                                            s_bits[ci] = q4_sfpu_mul(raw_bits, scale_bits);
+                                        }
+                                    }
+                                    uint32_t mb_b = at_sfpu_reduce_max_16_host_exact(&s_bits[0]);
+                                    for (uint32_t ks = 1u; ks < eff_k_strips; ++ks) {
+                                        const uint32_t mk = at_sfpu_reduce_max_16_host_exact(&s_bits[ks * 16u]);
+                                        mb_b = at_sfpu_max_bits(mk, mb_b);
+                                    }
+                                    mb = q4_float(mb_b);
+                                    uint32_t lb_b = 0u;
+                                    for (uint32_t ks = 0u; ks < eff_k_strips; ++ks) {
+                                        uint32_t pe[16];
+                                        for (uint32_t i = 0u; i < 16u; ++i) {
+                                            const uint32_t diff = q4_sfpu_mad(s_bits[ks * 16u + i], 0x3F800000u, mb_b ^ 0x80000000u);
+                                            pe[i] = at_sfpu_exp_neg_bits_host_exact(diff);
+                                            p_row[ks * 16u + i] = mcast_ok ? at_bh_pack_bf16(q4_float(pe[i])) : at_pack_bf16(q4_float(pe[i]));
+                                        }
+                                        const uint32_t lk = at_sfpu_reduce_sum_16_host_exact(pe);
+                                        lb_b = (ks == 0u) ? lk : q4_sfpu_mad(lk, 0x3F800000u, lb_b);
+                                    }
+                                    lb = q4_float(lb_b);
+                                } else {
+                                    float s_row[64] = {};
+                                    for (uint32_t ks = 0u; ks < k_strips; ++ks) {
+                                        const uint8_t *strip = reinterpret_cast<const uint8_t *>(kw.data() + size_t(ks) * dh_kt * 256u);
+                                        uint32_t dst[16] = {};
+                                        for (uint32_t k = 0u; k < dh_kt; ++k) {
+                                            unpack_strip_face_srca(strip, dh_kt, k, AT_FMT_BF16, a_face);
+                                            for (uint32_t i = 0u; i < 16u; ++i) b_row[i] = uint32_t(q_row[k * 16u + i]) << 3;
+                                            for (uint32_t ph = 0u; ph < 2u; ++ph) tt_mvmul_row_phase(a_face, b_row, ph, dst);
+                                        }
+                                        for (uint32_t i = 0u; i < 16u; ++i) {
+                                            const uint32_t ci = ks * 16u + i;
+                                            if (ci < vk) {
+                                                const float sc = q4_mul(q4_float(dst[i]), scale);
+                                                s_row[ci] = sc;
+                                                if (sc > mb) mb = sc;
+                                            }
+                                        }
+                                    }
+                                    for (uint32_t ci = 0u; ci < vk; ++ci) {
+                                        const float pv = q4_exp(q4_sub(s_row[ci], mb));
+                                        lb = q4_add(lb, pv);
+                                        p_row[ci] = at_pack_bf16(pv);
+                                    }
+                                }
+                                std::vector<uint16_t> vw(size_t(d_strips) * 4u * 256u, 0u);
+                                for (uint32_t k = 0u; k < eff_kv_pack; ++k) {
+                                    const uint32_t kt_v = k >> 4;
+                                    const uint32_t k_loc = k & 15u;
+                                    const size_t vo_base = size_t(kb + k) * kv_row_elems + kvh * dh;
+                                    for (uint32_t d = 0u; d < dh; ++d) {
+                                        vw[(((d >> 4) * 4u + kt_v) << 8) + (k_loc << 4) + (d & 15u)] =
+                                            v_dram ? v16[vo_base + d] : at_pack_bf16(v32[vo_base + d]);
+                                    }
+                                }
+                                float alpha = 0.0f, beta = 1.0f;
+                                if (is_first) {
+                                    m_out = mb;
+                                    l_out = lb;
+                                } else {
+                                    const float m_old = m_out;
+                                    const float m_new = (mb > m_old) ? mb : m_old;
+                                    alpha = q4_exp(q4_sub(m_old, m_new));
+                                    beta = q4_exp(q4_sub(mb, m_new));
+                                    l_out = q4_fma(l_out, alpha, q4_mul(lb, beta));
+                                    m_out = m_new;
+                                }
+                                for (uint32_t ds = 0u; ds < d_strips; ++ds) {
+                                    const uint8_t *strip = reinterpret_cast<const uint8_t *>(vw.data() + size_t(ds) * 4u * 256u);
                                     uint32_t dst[16] = {};
-                                    for (uint32_t k = 0u; k < dh_kt; ++k) {
-                                        unpack_strip_face_srca(strip, dh_kt, k, AT_FMT_BF16, a_face);
-                                        for (uint32_t i = 0u; i < 16u; ++i) b_row[i] = uint32_t(q_row[k * 16u + i]) << 3;
+                                    for (uint32_t k = 0u; k < 4u; ++k) {
+                                        unpack_strip_face_srca(strip, 4u, k, AT_FMT_BF16, a_face);
+                                        for (uint32_t i = 0u; i < 16u; ++i) b_row[i] = uint32_t(p_row[k * 16u + i]) << 3;
                                         for (uint32_t ph = 0u; ph < 2u; ++ph) tt_mvmul_row_phase(a_face, b_row, ph, dst);
                                     }
                                     for (uint32_t i = 0u; i < 16u; ++i) {
-                                        s_bits[ks * 16u + i] = q4_sfpu_mul(dst[i], scale_bits);
-                                    }
-                                }
-                                uint32_t mb_b = at_sfpu_reduce_max_16_host_exact(&s_bits[0]);
-                                for (uint32_t ks = 1u; ks < k_strips; ++ks) {
-                                    const uint32_t mk = at_sfpu_reduce_max_16_host_exact(&s_bits[ks * 16u]);
-                                    mb_b = at_sfpu_max_bits(mk, mb_b);
-                                }
-                                mb = q4_float(mb_b);
-                                uint32_t lb_b = 0u;
-                                for (uint32_t ks = 0u; ks < k_strips; ++ks) {
-                                    uint32_t pe[16];
-                                    for (uint32_t i = 0u; i < 16u; ++i) {
-                                        const uint32_t diff = q4_sfpu_mad(s_bits[ks * 16u + i], 0x3F800000u, mb_b ^ 0x80000000u);
-                                        pe[i] = at_sfpu_exp_neg_bits_host_exact(diff);
-                                        p_row[ks * 16u + i] = at_pack_bf16(q4_float(pe[i]));
-                                    }
-                                    const uint32_t lk = at_sfpu_reduce_sum_16_host_exact(pe);
-                                    lb_b = (ks == 0u) ? lk : q4_sfpu_mad(lk, 0x3F800000u, lb_b);
-                                }
-                                lb = q4_float(lb_b);
-                            } else {
-                                float s_row[64] = {};
-                                for (uint32_t ks = 0u; ks < k_strips; ++ks) {
-                                    const uint8_t *strip = reinterpret_cast<const uint8_t *>(kw.data() + size_t(ks) * dh_kt * 256u);
-                                    uint32_t dst[16] = {};
-                                    for (uint32_t k = 0u; k < dh_kt; ++k) {
-                                        unpack_strip_face_srca(strip, dh_kt, k, AT_FMT_BF16, a_face);
-                                        for (uint32_t i = 0u; i < 16u; ++i) b_row[i] = uint32_t(q_row[k * 16u + i]) << 3;
-                                        for (uint32_t ph = 0u; ph < 2u; ++ph) tt_mvmul_row_phase(a_face, b_row, ph, dst);
-                                    }
-                                    for (uint32_t i = 0u; i < 16u; ++i) {
-                                        const uint32_t ci = ks * 16u + i;
-                                        if (ci < vk) {
-                                            const float sc = q4_mul(q4_float(dst[i]), scale);
-                                            s_row[ci] = sc;
-                                            if (sc > mb) mb = sc;
+                                        const float ov = q4_float(dst[i]);
+                                        const uint32_t d = ds * 16u + i;
+                                        if (is_first) {
+                                            oa_out[d] = ov;
+                                        } else if (mcast_ok && use_hw_sfpu) {
+                                            oa_out[d] = q4_float(q4_sfpu_mad(q4_bits(oa_out[d]), q4_bits(alpha),
+                                                                             q4_sfpu_mul(q4_bits(ov), q4_bits(beta))));
+                                        } else {
+                                            oa_out[d] = q4_fma(oa_out[d], alpha, q4_mul(ov, beta));
                                         }
                                     }
                                 }
-                                for (uint32_t ci = 0u; ci < vk; ++ci) {
-                                    const float pv = q4_exp(q4_sub(s_row[ci], mb));
-                                    lb = q4_add(lb, pv);
-                                    p_row[ci] = at_pack_bf16(pv);
+                            }
+                        };
+                        std::vector<float> o_acc;
+                        float m_acc = -1.0e30f, l_acc = 0.0f;
+                        if (kv_splits > 1u) {
+                            const uint32_t n_kv_blks_h = (lim + 63u) >> 6;
+                            std::vector<std::vector<float>> sp_o(kv_splits);
+                            std::vector<float> sp_m(kv_splits, -1.0e30f), sp_l(kv_splits, 0.0f);
+                            for (uint32_t sp = 0u; sp < kv_splits; ++sp) {
+                                const uint32_t b0 = (sp * n_kv_blks_h) / kv_splits;
+                                const uint32_t b1 = ((sp + 1u) * n_kv_blks_h) / kv_splits;
+                                const uint32_t k0 = b0 << 6;
+                                const uint32_t k1 = ((b1 << 6) < lim) ? (b1 << 6) : lim;
+                                run_kv_range(k0, k1, sp_o[sp], sp_m[sp], sp_l[sp]);
+                            }
+                            for (uint32_t step = 1u; step < kv_splits; step <<= 1) {
+                                for (uint32_t sp = 0u; sp + step < kv_splits; sp += (step << 1)) {
+                                    const float m0 = sp_m[sp], m1 = sp_m[sp + step];
+                                    const float m_new = (m1 > m0) ? m1 : m0;
+                                    const float a0 = q4_exp(q4_sub(m0, m_new));
+                                    const float a1 = q4_exp(q4_sub(m1, m_new));
+                                    sp_m[sp] = m_new;
+                                    sp_l[sp] = q4_fma(sp_l[sp], a0, q4_mul(sp_l[sp + step], a1));
+                                    for (uint32_t d = 0u; d < dh; ++d) {
+                                        if (mcast_ok && use_hw_sfpu) {
+                                            sp_o[sp][d] = q4_float(q4_sfpu_mad(q4_bits(sp_o[sp][d]), q4_bits(a0),
+                                                                               q4_sfpu_mul(q4_bits(sp_o[sp + step][d]), q4_bits(a1))));
+                                        } else {
+                                            sp_o[sp][d] = q4_fma(sp_o[sp][d], a0, q4_mul(sp_o[sp + step][d], a1));
+                                        }
+                                    }
                                 }
                             }
-                            std::vector<uint16_t> vw(size_t(d_strips) * 4u * 256u, 0u);
-                            for (uint32_t k = 0u; k < vk; ++k) {
-                                const uint32_t kt_v = k >> 4;
-                                const uint32_t k_loc = k & 15u;
-                                const size_t vo_base = size_t(kb + k) * kv_row_elems + kvh * dh;
-                                for (uint32_t d = 0u; d < dh; ++d) {
-                                    vw[(((d >> 4) * 4u + kt_v) << 8) + (k_loc << 4) + (d & 15u)] =
-                                        v_dram ? v16[vo_base + d] : at_pack_bf16(v32[vo_base + d]);
-                                }
-                            }
-                            float alpha = 0.0f, beta = 1.0f;
-                            if (kb == 0u) {
-                                m_acc = mb;
-                                l_acc = lb;
-                            } else {
-                                const float m_old = m_acc;
-                                const float m_new = (mb > m_old) ? mb : m_old;
-                                alpha = q4_exp(q4_sub(m_old, m_new));
-                                beta = q4_exp(q4_sub(mb, m_new));
-                                l_acc = q4_fma(l_acc, alpha, q4_mul(lb, beta));
-                                m_acc = m_new;
-                            }
-                            for (uint32_t ds = 0u; ds < d_strips; ++ds) {
-                                const uint8_t *strip = reinterpret_cast<const uint8_t *>(vw.data() + size_t(ds) * 4u * 256u);
-                                uint32_t dst[16] = {};
-                                for (uint32_t k = 0u; k < 4u; ++k) {
-                                    unpack_strip_face_srca(strip, 4u, k, AT_FMT_BF16, a_face);
-                                    for (uint32_t i = 0u; i < 16u; ++i) b_row[i] = uint32_t(p_row[k * 16u + i]) << 3;
-                                    for (uint32_t ph = 0u; ph < 2u; ++ph) tt_mvmul_row_phase(a_face, b_row, ph, dst);
-                                }
-                                for (uint32_t i = 0u; i < 16u; ++i) {
-                                    const float ov = q4_float(dst[i]);
-                                    const uint32_t d = ds * 16u + i;
-                                    o_acc[d] = (kb == 0u) ? ov : q4_fma(o_acc[d], alpha, q4_mul(ov, beta));
-                                }
-                            }
+                            o_acc = std::move(sp_o[0]);
+                            m_acc = sp_m[0];
+                            l_acc = sp_l[0];
+                        } else {
+                            run_kv_range(0u, lim, o_acc, m_acc, l_acc);
                         }
                         const float inv_l = (l_acc > 0.0f) ? q4_recip(l_acc) : 0.0f;
                         const size_t o_base = size_t(qi) * q_row_elems + qh * dh;
                         for (uint32_t d = 0u; d < dh; ++d) {
-                            const float y = q4_mul(o_acc[d], inv_l);
+                            const float y = (mcast_ok && use_hw_sfpu)
+                                                ? q4_float(q4_sfpu_mul(q4_bits(o_acc[d]), q4_bits(inv_l)))
+                                                : q4_mul(o_acc[d], inv_l);
                             if (out_dram) out_bf16[o_base + d] = at_bh_pack_bf16(y);
                             else out_f32[o_base + d] = y;
                         }
@@ -2223,9 +2545,27 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
                     const size_t x_off = size_t(r) * c_dim;
                     const size_t c_off = per_row ? x_off : 0u;
                     float sq_sum = 0.0f;
-                    for (uint32_t i = 0u; i < c_dim; ++i) {
-                        const float v = in_dram ? at_bf16_to_f32(x16_all[x_off + i]) : x32_all[x_off + i];
-                        sq_sum = q4_fma(v, v, sq_sum);
+                    if (in_dram && c_dim > 512u && (c_dim & 7u) == 0u) {
+                        const uint32_t np = c_dim >> 1;
+                        float part[4] = {};
+                        for (uint32_t q = 0u; q < 4u; ++q) {
+                            const uint32_t j0 = (q * np) >> 2;
+                            const uint32_t j1 = ((q + 1u) * np) >> 2;
+                            float s0 = 0.0f, s1 = 0.0f;
+                            for (uint32_t j = j0; j < j1; ++j) {
+                                const float v0 = at_bf16_to_f32(x16_all[x_off + (j << 1)]);
+                                const float v1 = at_bf16_to_f32(x16_all[x_off + (j << 1) + 1u]);
+                                s0 = q4_fma(v0, v0, s0);
+                                s1 = q4_fma(v1, v1, s1);
+                            }
+                            part[q] = q4_add(s0, s1);
+                        }
+                        sq_sum = q4_add(q4_add(part[0], part[1]), q4_add(part[2], part[3]));
+                    } else {
+                        for (uint32_t i = 0u; i < c_dim; ++i) {
+                            const float v = in_dram ? at_bf16_to_f32(x16_all[x_off + i]) : x32_all[x_off + i];
+                            sq_sum = q4_fma(v, v, sq_sum);
+                        }
                     }
                     const float rstd = q4_rsqrt(q4_add(q4_mul(sq_sum, inv_c), lyr.norm_eps));
                     for (uint32_t i = 0u; i < c_dim; ++i) {
@@ -2282,6 +2622,21 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
                     }
                 }
                 if (out_dram) dram_act_store[lyr.out_dram_base] = std::move(out_bf16);
+                if (lyr.out_count >= 2u && in_dram && out_dram && lyr.src1_in_dram != 0u) {
+                    const uint32_t nk_heads = lyr.num_kv_heads ? lyr.num_kv_heads : 1u;
+                    const uint32_t k_row_elems = nk_heads * dh;
+                    const uint16_t *k_in_bf16 = dram_act_store.at(lyr.src1_dram_base).data();
+                    std::vector<uint16_t> k_out_bf16(size_t(seq) * k_row_elems, 0u);
+#pragma omp parallel for schedule(static) if (seq >= 8u)
+                    for (uint32_t r = 0u; r < seq; ++r) {
+                        const float *cos_row = tbl + size_t(r) * (2u * tbl_dim);
+                        const float *sin_row = cos_row + tbl_dim;
+                        at_apply_rope_table_row(k_in_bf16 + size_t(r) * k_row_elems,
+                                                k_out_bf16.data() + size_t(r) * k_row_elems,
+                                                nk_heads, dh, cos_row, sin_row, tbl_dim, style);
+                    }
+                    dram_act_store[lyr.branch_out_dram_base(1u)] = std::move(k_out_bf16);
+                }
             } else if (lyr.op_kind == AT_KOP_SLICE) {
                 const uint32_t s_dim = lyr.slice_dim;
                 const uint32_t s_start = lyr.slice_start;
@@ -3112,7 +3467,7 @@ std::vector<float> run_bit_exact_proxy(const std::vector<float> &input,
             };
             std::vector<StripWork> strips_work;
             for (const auto &sh : lw.shards) {
-                if (sh.tile_idx >= proxy_n_tiles || sh.strip_count == 0u) continue;
+                if ((sh.tile_idx & 0x7FFFFFFFu) >= proxy_n_tiles || sh.strip_count == 0u) continue;
                 for (uint32_t s = 0u; s < sh.strip_count; ++s) {
                     const uint8_t *strip = sh.bytes.data() + size_t(s) * (is_gu ? (2u * lyr.strip_bytes) : lyr.strip_bytes);
                     const uint8_t *strip_u = is_gu ? (strip + lyr.strip_bytes) : nullptr;
@@ -3764,6 +4119,27 @@ int main(int argc, char **argv) {
                             }
                         }
                     }
+                } else if ((sh.tile_idx & 0x80000000u) != 0u) {
+                    const uint32_t ng = sh.tile_idx & 0x7FFFFFFFu;
+                    const uint32_t m_g = (AT_MODEL_LAYERS[l].m_groups > 1u) ? AT_MODEL_LAYERS[l].m_groups : 1u;
+                    const uint32_t n_g = AT_MODEL_LAYERS[l].n_groups;
+                    if (sh.pin_l1_addr != 0u) {
+                        for (uint32_t mg = 0u; mg < m_g; ++mg) {
+                            dev.write_l1(mg * n_g + ng, sh.pin_l1_addr, sh.bytes.data(), sh.bytes.size());
+                        }
+                    } else if (AT_MODEL_LAYERS[l].dram_base_offset != 0xFFFFFFFFu) {
+                        if constexpr (AT_MODEL_HAS_DRAM_LAYERS > 0u) {
+                            for (uint32_t mg = 0u; mg < m_g; ++mg) {
+                                const uint32_t t = mg * n_g + ng;
+                                const AtDramShard ds = at_dram_shard(AT_MODEL_LAYERS[l], t);
+                                const uint32_t d_ch = ds.dram_bytes_and_ch >> 28;
+                                const uint32_t d_bytes = ds.dram_bytes_and_ch & 0x0FFFFFFFu;
+                                std::vector<uint8_t> padded(d_bytes, 0u);
+                                std::memcpy(padded.data(), sh.bytes.data(), std::min(sh.bytes.size(), size_t(d_bytes)));
+                                dev.write_dram(d_ch, ds.dram_offset, padded.data(), d_bytes);
+                            }
+                        }
+                    }
                 } else if (sh.pin_l1_addr != 0u) {
                     dev.write_l1(sh.tile_idx, sh.pin_l1_addr, sh.bytes.data(), sh.bytes.size());
                 } else if (AT_MODEL_LAYERS[l].dram_base_offset != 0xFFFFFFFFu) {
@@ -3857,74 +4233,129 @@ int main(int argc, char **argv) {
             in_ch_bufs[size_t(io_i) * AT_DRAM_CHANNELS + ch].assign(size_t(per_ch_stripes) * io.row_stride, 0u);
         }
     }
-    const auto upload_dram_input = [&]() {
-        size_t in_off = 0;
+    std::vector<size_t> in_io_offs(AT_MODEL_NUM_T3_INPUTS, 0);
+    size_t total_in_dram_bytes = 0;
+    {
+        size_t acc_off = 0;
         for (uint32_t io_i = 0u; io_i < AT_MODEL_NUM_T3_INPUTS; ++io_i) {
-            const AtTier3IoDesc &io = AT_MODEL_T3_INPUTS[io_i];
-            const size_t row_elems = size_t(io.w) * io.c;
-            const size_t row_bytes = row_elems * 2u;
-#pragma omp parallel for schedule(static) if (io.num_stripes >= 2u && io.elems >= 4096u)
-            for (uint32_t s = 0u; s < io.num_stripes; ++s) {
-                const uint32_t ch = s & 7u;
-                uint8_t *sp = in_ch_bufs[size_t(io_i) * AT_DRAM_CHANNELS + ch].data() + size_t(s >> 3u) * io.row_stride;
-                for (uint32_t lr = 0u; lr < io.rows_per_stripe; ++lr) {
-                    const uint32_t h = s * io.rows_per_stripe + lr;
-                    if (h >= io.h) break;
-                    auto *dst16 = reinterpret_cast<uint16_t *>(sp + size_t(lr) * row_bytes);
-                    const float *srcf = input.data() + in_off + size_t(h) * row_elems;
-                    for (size_t i = 0; i < row_elems; ++i) {
-                        dst16[i] = at_bh_pack_bf16(srcf[i]);
-                    }
-                }
-            }
+            in_io_offs[io_i] = acc_off;
+            acc_off += AT_MODEL_T3_INPUTS[io_i].elems;
             for (uint32_t ch = 0u; ch < AT_DRAM_CHANNELS; ++ch) {
-                auto &cb = in_ch_bufs[size_t(io_i) * AT_DRAM_CHANNELS + ch];
-                if (!cb.empty()) {
+                total_in_dram_bytes += in_ch_bufs[size_t(io_i) * AT_DRAM_CHANNELS + ch].size();
+            }
+        }
+    }
+    const auto upload_dram_input = [&]() {
+        if (!dev.simulated() && total_in_dram_bytes >= (4u << 20)) {
+#pragma omp parallel for schedule(static) num_threads(AT_DRAM_CHANNELS)
+            for (uint32_t ch = 0u; ch < AT_DRAM_CHANNELS; ++ch) {
+                for (uint32_t io_i = 0u; io_i < AT_MODEL_NUM_T3_INPUTS; ++io_i) {
+                    const AtTier3IoDesc &io = AT_MODEL_T3_INPUTS[io_i];
+                    auto &cb = in_ch_bufs[size_t(io_i) * AT_DRAM_CHANNELS + ch];
+                    if (cb.empty()) continue;
+                    const size_t row_elems = size_t(io.w) * io.c;
+                    const size_t row_bytes = row_elems * 2u;
+                    const size_t in_off = in_io_offs[io_i];
+                    for (uint32_t s = ch; s < io.num_stripes; s += AT_DRAM_CHANNELS) {
+                        uint8_t *sp = cb.data() + size_t(s >> 3u) * io.row_stride;
+                        for (uint32_t lr = 0u; lr < io.rows_per_stripe; ++lr) {
+                            const uint32_t h = s * io.rows_per_stripe + lr;
+                            if (h >= io.h) break;
+                            at_bh_pack_bf16_row(reinterpret_cast<uint16_t *>(sp + size_t(lr) * row_bytes),
+                                                input.data() + in_off + size_t(h) * row_elems, row_elems);
+                        }
+                    }
                     dev.write_dram(ch, io.dram_base, cb.data(), cb.size());
                 }
             }
-            in_off += io.elems;
+        } else {
+            for (uint32_t io_i = 0u; io_i < AT_MODEL_NUM_T3_INPUTS; ++io_i) {
+                const AtTier3IoDesc &io = AT_MODEL_T3_INPUTS[io_i];
+                const size_t row_elems = size_t(io.w) * io.c;
+                const size_t row_bytes = row_elems * 2u;
+                const size_t in_off = in_io_offs[io_i];
+                for (uint32_t s = 0u; s < io.num_stripes; ++s) {
+                    const uint32_t ch = s & 7u;
+                    uint8_t *sp = in_ch_bufs[size_t(io_i) * AT_DRAM_CHANNELS + ch].data() + size_t(s >> 3u) * io.row_stride;
+                    for (uint32_t lr = 0u; lr < io.rows_per_stripe; ++lr) {
+                        const uint32_t h = s * io.rows_per_stripe + lr;
+                        if (h >= io.h) break;
+                        at_bh_pack_bf16_row(reinterpret_cast<uint16_t *>(sp + size_t(lr) * row_bytes),
+                                            input.data() + in_off + size_t(h) * row_elems, row_elems);
+                    }
+                }
+                for (uint32_t ch = 0u; ch < AT_DRAM_CHANNELS; ++ch) {
+                    auto &cb = in_ch_bufs[size_t(io_i) * AT_DRAM_CHANNELS + ch];
+                    if (!cb.empty()) dev.write_dram(ch, io.dram_base, cb.data(), cb.size());
+                }
+            }
         }
     };
 #endif
 #if AT_MODEL_OUTPUT_IN_DRAM
     std::vector<std::vector<uint8_t>> out_ch_bufs(size_t(AT_MODEL_NUM_T3_OUTPUTS) * AT_DRAM_CHANNELS);
-    for (uint32_t io_i = 0u; io_i < AT_MODEL_NUM_T3_OUTPUTS; ++io_i) {
-        const AtTier3IoDesc &io = AT_MODEL_T3_OUTPUTS[io_i];
-        for (uint32_t ch = 0u; ch < AT_DRAM_CHANNELS; ++ch) {
-            const uint32_t per_ch_stripes = (io.num_stripes > ch)
-                                                ? ((io.num_stripes - 1u - ch) / AT_DRAM_CHANNELS + 1u)
-                                                : 0u;
-            out_ch_bufs[size_t(io_i) * AT_DRAM_CHANNELS + ch].assign(size_t(per_ch_stripes) * io.row_stride, 0u);
+    std::vector<size_t> out_io_offs(AT_MODEL_NUM_T3_OUTPUTS, 0);
+    size_t total_out_dram_bytes = 0;
+    {
+        size_t acc_off = 0;
+        for (uint32_t io_i = 0u; io_i < AT_MODEL_NUM_T3_OUTPUTS; ++io_i) {
+            out_io_offs[io_i] = acc_off;
+            const AtTier3IoDesc &io = AT_MODEL_T3_OUTPUTS[io_i];
+            acc_off += io.elems;
+            for (uint32_t ch = 0u; ch < AT_DRAM_CHANNELS; ++ch) {
+                const uint32_t per_ch_stripes = (io.num_stripes > ch)
+                                                    ? ((io.num_stripes - 1u - ch) / AT_DRAM_CHANNELS + 1u)
+                                                    : 0u;
+                const size_t sz_b = size_t(per_ch_stripes) * io.row_stride;
+                out_ch_bufs[size_t(io_i) * AT_DRAM_CHANNELS + ch].assign(sz_b, 0u);
+                total_out_dram_bytes += sz_b;
+            }
         }
     }
     const auto download_dram_output = [&]() {
-        size_t out_off = 0;
-        for (uint32_t io_i = 0u; io_i < AT_MODEL_NUM_T3_OUTPUTS; ++io_i) {
-            const AtTier3IoDesc &io = AT_MODEL_T3_OUTPUTS[io_i];
+        if (!dev.simulated() && total_out_dram_bytes >= (256u << 10)) {
+#pragma omp parallel for schedule(static) num_threads(AT_DRAM_CHANNELS)
             for (uint32_t ch = 0u; ch < AT_DRAM_CHANNELS; ++ch) {
-                auto &cb = out_ch_bufs[size_t(io_i) * AT_DRAM_CHANNELS + ch];
-                if (!cb.empty()) {
+                for (uint32_t io_i = 0u; io_i < AT_MODEL_NUM_T3_OUTPUTS; ++io_i) {
+                    const AtTier3IoDesc &io = AT_MODEL_T3_OUTPUTS[io_i];
+                    auto &cb = out_ch_bufs[size_t(io_i) * AT_DRAM_CHANNELS + ch];
+                    if (cb.empty()) continue;
                     dev.read_dram(ch, io.dram_base, cb.data(), cb.size());
-                }
-            }
-            const size_t row_elems = size_t(io.w) * io.c;
-            const size_t row_bytes = row_elems * 2u;
-#pragma omp parallel for schedule(static) if (io.num_stripes >= 2u && io.elems >= 4096u)
-            for (uint32_t s = 0u; s < io.num_stripes; ++s) {
-                const uint32_t ch = s & 7u;
-                const uint8_t *sp = out_ch_bufs[size_t(io_i) * AT_DRAM_CHANNELS + ch].data() + size_t(s >> 3u) * io.row_stride;
-                for (uint32_t lr = 0u; lr < io.rows_per_stripe; ++lr) {
-                    const uint32_t h = s * io.rows_per_stripe + lr;
-                    if (h >= io.h) break;
-                    const auto *src16 = reinterpret_cast<const uint16_t *>(sp + size_t(lr) * row_bytes);
-                    float *dstf = dev_out.data() + out_off + size_t(h) * row_elems;
-                    for (size_t i = 0; i < row_elems; ++i) {
-                        dstf[i] = at_bf16_to_f32(src16[i]);
+                    const size_t row_elems = size_t(io.w) * io.c;
+                    const size_t row_bytes = row_elems * 2u;
+                    const size_t out_off = out_io_offs[io_i];
+                    for (uint32_t s = ch; s < io.num_stripes; s += AT_DRAM_CHANNELS) {
+                        const uint8_t *sp = cb.data() + size_t(s >> 3u) * io.row_stride;
+                        for (uint32_t lr = 0u; lr < io.rows_per_stripe; ++lr) {
+                            const uint32_t h = s * io.rows_per_stripe + lr;
+                            if (h >= io.h) break;
+                            at_bf16_to_f32_row(dev_out.data() + out_off + size_t(h) * row_elems,
+                                               reinterpret_cast<const uint16_t *>(sp + size_t(lr) * row_bytes), row_elems);
+                        }
                     }
                 }
             }
-            out_off += io.elems;
+        } else {
+            for (uint32_t io_i = 0u; io_i < AT_MODEL_NUM_T3_OUTPUTS; ++io_i) {
+                const AtTier3IoDesc &io = AT_MODEL_T3_OUTPUTS[io_i];
+                const size_t row_elems = size_t(io.w) * io.c;
+                const size_t row_bytes = row_elems * 2u;
+                const size_t out_off = out_io_offs[io_i];
+                for (uint32_t ch = 0u; ch < AT_DRAM_CHANNELS; ++ch) {
+                    auto &cb = out_ch_bufs[size_t(io_i) * AT_DRAM_CHANNELS + ch];
+                    if (!cb.empty()) dev.read_dram(ch, io.dram_base, cb.data(), cb.size());
+                }
+                for (uint32_t s = 0u; s < io.num_stripes; ++s) {
+                    const uint32_t ch = s & 7u;
+                    const uint8_t *sp = out_ch_bufs[size_t(io_i) * AT_DRAM_CHANNELS + ch].data() + size_t(s >> 3u) * io.row_stride;
+                    for (uint32_t lr = 0u; lr < io.rows_per_stripe; ++lr) {
+                        const uint32_t h = s * io.rows_per_stripe + lr;
+                        if (h >= io.h) break;
+                        at_bf16_to_f32_row(dev_out.data() + out_off + size_t(h) * row_elems,
+                                           reinterpret_cast<const uint16_t *>(sp + size_t(lr) * row_bytes), row_elems);
+                    }
+                }
+            }
         }
     };
 #endif
@@ -3967,14 +4398,17 @@ int main(int argc, char **argv) {
             "POOL2D", "RESIZE", "GRID_SAMPLE", "GATHER", "ADARMS_NORM", "DRAM_SPILL", "DRAM_LOAD",
             "CONV2D_STREAM", "FOCUS_S2D", "SLICE", "TRANSPOSE"
         };
+        const bool prof_detail = (std::getenv("AT_PROFILE_DETAIL") != nullptr);
         uint64_t by_kind[19] = {};
         uint32_t cnt_kind[19] = {};
         for (uint32_t l = 0u; l < nprof; ++l) {
             const uint32_t k = AT_MODEL_LAYERS[l].op_kind;
             if (k < 19u) { by_kind[k] += lcyc[l]; cnt_kind[k] += 1u; }
-            if (nprof <= 32u) {
-                std::printf("  step %2u [%-13s]: %8u cycles (%6.2f us @ 1.35 GHz)\n",
-                            l, k < 19u ? kop_names[k] : "?", lcyc[l], double(lcyc[l]) / 1350.0);
+            if (nprof <= 32u || (prof_detail && l < 36u)) {
+                const auto &ld = AT_MODEL_LAYERS[l];
+                std::printf("  step %3u [%-13s M=%4u K=%5u N=%5u %2ux%-3u]: %8u cycles (%7.2f us @ 1.35 GHz)\n",
+                            l, k < 19u ? kop_names[k] : "?", ld.m_logical, ld.k_logical, ld.n_logical,
+                            ld.m_groups, ld.n_groups, lcyc[l], double(lcyc[l]) / 1350.0);
             }
         }
         if (nprof > 20u) {
@@ -4157,9 +4591,10 @@ def emit_and_build_p150(
     banned_re = re.compile("|".join(spec.hazards.banned_fp_instructions))
 
     brisc_elf = out_dir / "brisc_auturbo.elf"
+    brisc_extra_opt = ["-Os"] if len({l.op_kind for l in schedule.layers}) >= 10 else []
     _run(
         [
-            sfpi_gxx, *sfpi_opts, "-Wstack-usage=5632", "-fcallgraph-info=su",
+            sfpi_gxx, *sfpi_opts, *brisc_extra_opt, "-Wstack-usage=5632", "-fcallgraph-info=su",
             "-nostdlib", f"-Wl,-T,{rt_dir / 'brisc.ld'}", "-Wl,--no-warn-rwx-segments",
             "-o", str(brisc_elf),
             str(rt_dir / "brisc_entry.S"), str(rt_dir / "brisc_auturbo.cpp"),

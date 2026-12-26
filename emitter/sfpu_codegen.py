@@ -1396,6 +1396,36 @@ def at_sfpu_scale_inplace(row, scale_bits):
     sfpstore(sfpmul(sfpload(row), s), row)
     sfpstore(sfpmul(sfpload(row + 2), s), row + 2)
 
+@sfpu(offsets=('oa_row', 'a_row'))
+def at_sfpu_row_scale(oa_row, a_row):
+    a = sfpload(a_row)
+    sfpstore(sfpmul(sfpload(oa_row), a), oa_row)
+    sfpstore(sfpmul(sfpload(oa_row + 2), a), oa_row + 2)
+
+@sfpu(offsets=('oa_row', 'pv_row', 'a_row', 'b_row'))
+def at_sfpu_axpby(oa_row, pv_row, a_row, b_row):
+    a = sfpload(a_row)
+    b = sfpload(b_row)
+    pe = sfpmul(sfpload(pv_row), b)
+    po = sfpmul(sfpload(pv_row + 2), b)
+    sfpstore(sfpmad(sfpload(oa_row), a, pe), oa_row)
+    sfpstore(sfpmad(sfpload(oa_row + 2), a, po), oa_row + 2)
+
+@sfpu(offsets=('row_a', 'row_b'))
+def at_sfpu_binop_add(row_a, row_b):
+    sfpstore(sfpadd(sfpload(row_a), sfpload(row_b)), row_a)
+    sfpstore(sfpadd(sfpload(row_a + 2), sfpload(row_b + 2)), row_a + 2)
+
+@sfpu(offsets=('row_a', 'row_b'))
+def at_sfpu_binop_sub(row_a, row_b):
+    sfpstore(sfpadd(sfpload(row_a), sfpload(row_b), negate_b=True), row_a)
+    sfpstore(sfpadd(sfpload(row_a + 2), sfpload(row_b + 2), negate_b=True), row_a + 2)
+
+@sfpu(offsets=('row_a', 'row_b'))
+def at_sfpu_binop_mul(row_a, row_b):
+    sfpstore(sfpmul(sfpload(row_a), sfpload(row_b)), row_a)
+    sfpstore(sfpmul(sfpload(row_a + 2), sfpload(row_b + 2)), row_a + 2)
+
 {attn_defs}
 """
     host_extra = """
