@@ -16,21 +16,22 @@
 
 ---
 
-## Benchmark Results on Blackhole p150b
+## Benchmark & v2.0 Roadmap Scoreboard (Blackhole p150b)
 
-We compared `tt-auturbo` with `tt-nn` Traced on one Tenstorrent Blackhole p150b chip (`120` Tensix tiles at `1.35 GHz`, batch 1). Both runs used identical PyTorch weights and inputs. Every `tt-auturbo` run matched its host proxy with `0` bit diffs.
+We benchmarked `tt-auturbo` head-to-head against `tt-nn` Traced across all 5 unmodified full-scale production models (`12` stages, `BFP8/HiFi2`, `10` iters) on one Tenstorrent Blackhole p150b chip (`120` Tensix tiles @ `1.35 GHz`, batch 1). Both stacks run identical PyTorch weights and inputs, and every `tt-auturbo` stage matches its C++20 host proxy with `0` bit diffs.
 
-### Full-Scale Production Models (`benchmarks/bench_real5.py`, All 5 Models / 12 Stages, `BFP8/HiFi2`)
+### Full-Scale End-to-End Scoreboard (`benchmarks/bench_real5.py`, All 5 Models / 12 Stages)
 
-| Full-Scale Real Model | Active Params | `tt-nn` Traced (Dev / **E2E med**) | `tt-auturbo` (Dev / **E2E med**) | **E2E Speedup** | Rate | Min Stage PCC (`tt-auturbo`) | Bit Diffs |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **YOLOX-S (640×640)** | 8.97M | 10.45 / **26.58 ms** | **6.41 / 8.69 ms** | **3.06x** | **115.1 Hz** | **0.99997** | **0** |
-| **METEOR 2 (8×1152×648 + BEV)** | 19.53M | 120.35 / **1,109.48 ms** | 190.22 / **494.24 ms** | **2.24x** | **2.02 Hz** | **0.99995** | **0** |
-| **BEVFormer-Small (6×1280×736)** | 59.41M | 2,808.65 / **5,570.98 ms** | 5,194.48 / **5,214.73 ms** | **1.07x** | **0.19 Hz** | **0.99987** | **0** |
-| **Pi-0.5 (3.617B, 2cam H50 N10)** | 2.83B | 269.27 / **302.47 ms** | **261.25 / 295.89 ms** | **1.02x** | **3.38 Hz** | **0.99855** | **0** |
-| **GR00T-N1.7-3B (2cam×2f, 4-step H40)** | 2.52B | 292.31 / **341.68 ms** | **283.63 / 298.51 ms** | **1.14x** | **3.35 Hz** | **0.99948** | **0** |
+| Full-Scale Real Model | Active Params / FLOPs | `tt-nn` Traced `BFP8` (Dev / **E2E**) | **`tt-auturbo` Current** `BFP8` (Dev / **E2E**) | **E2E vs `tt-nn`** | Min PCC / Bit Diffs | Published Hand-Tuned MK (Dev) | **M7 / Phase A Target** (`BFP8/4`) | **M8 / Phase B Target** (Co-Design) | Physical SoL (`BFP8` / `BFP4`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **YOLOX-S (`640×640`)** | 8.97M / 0.027 TF | 10.45 / **26.58 ms** | **6.41 / 8.69 ms** (`115.1 Hz`) | **3.06x** | **0.99997** / **0** | `~3.5 ms` *(ttnn est)* | **0.30–0.50 ms** | **0.15–0.25 ms** | 0.08 / 0.04 ms |
+| **METEOR 2 (`8×1152×648 + BEV`)** | 19.53M / 1.43 TF | 120.35 / **1,109.48 ms** | 190.22 / **494.24 ms** (`2.02 Hz`) | **2.24x** | **0.99995** / **0** | `26.7 ms` (`MK`) | **5.0–7.5 ms** | **2.4–3.5 ms** | 4.32 / 2.16 ms |
+| **BEVFormer-Small (`6×1280×736`)** | 59.41M / 1.94 TF | 2,808.65 / **5,570.98 ms** | 5,194.48 / **5,214.73 ms** (`0.19 Hz`) | **1.07x** | **0.99987** / **0** | `49.3 ms` (`fast`) | **7.5–10.5 ms** | **3.8–5.0 ms** | 5.86 / 2.93 ms |
+| **Pi-0.5 (`3.617B`, `2cam H50 N10`)** | 2.83B / 3.81 TF | 269.27 / **302.47 ms** | **261.25 / 295.89 ms** (`3.38 Hz`) | **1.02x** *(Dev 1.03x)* | **0.99855** / **0** | `48.4 ms` (`tt-lab`) | **12.0–16.0 ms** | **5.0–7.0 ms** | 14.87 / 6.79 ms |
+| **Pi-0.5 LIBERO (`2cam H10 N3`)** | 2.83B / 2.48 TF | — | *(M6 multi-bucket)* | — | — | `27.2 ms` (`tt-lab fast`) | **7.5–10.5 ms** | **2.7–4.0 ms** | 9.03 / 4.26 ms |
+| **GR00T-N1.7-3B (`2cam×2f`, `H40×4`)** | 2.52B / 2.90 TF | 292.31 / **341.68 ms** | **283.63 / 298.51 ms** (`3.35 Hz`) | **1.14x** *(Dev 1.03x)* | **0.99948** / **0** | `52.4 ms` (`trace`) | **11.5–15.5 ms** | **4.8–6.5 ms** | 15.63 / 7.63 ms |
 
-See [docs/benchmarks.md](docs/benchmarks.md) for per-stage breakdowns, model definitions, and reproduction steps.
+See [docs/benchmarks.md](docs/benchmarks.md) for per-stage breakdowns and reproduction commands, and [docs/roadmap-v2.md](docs/roadmap-v2.md) for the complete M1–M8 engineering roadmap (serving, Hugging Face distribution, Phase A/B targets, and formal verification).
 
 ---
 
@@ -100,7 +101,7 @@ Read the developer guides in `docs/` for technical details and workflows:
 - [Blackhole p150 Hardware Guide](docs/hardware-blackhole-p150.md) — Static L1 map, five-core ABI, and silicon hazards.
 - [Benchmarks](docs/benchmarks.md) — Benchmark methodology, submodule scopes, and full Blackhole p150b results.
 - [Adding a Hardware Target](docs/adding-a-target.md) — Step-by-step guide to support new Tenstorrent chips.
-- [End-to-End v2.0 Roadmap](docs/roadmap-v2.md) — Four-milestone plan for full-model, low-latency end-to-end compilation.
+- [End-to-End v2.0 Roadmap](docs/roadmap-v2.md) — Complete M1–M8 roadmap covering serving, multi-bucket Hugging Face packaging, Phase A/B kernel targets, and formal verification.
 
 ---
 
